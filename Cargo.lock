@@ -637,6 +637,7 @@ dependencies = [
  "glam",
  "log",
  "pretty_env_logger",
+ "proptest",
  "raw-window-handle",
  "shaderc",
  "thiserror 2.0.12",
