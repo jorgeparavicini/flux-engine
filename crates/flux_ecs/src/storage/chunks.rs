@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Dense index of a chunk within a world. Ids are recycled after
 /// [`Chunks::destroy`]; holding one across a destroy is invalid.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
-pub(crate) struct ChunkId(pub(crate) u32);
+pub struct ChunkId(pub(crate) u32);
 
 /// Metadata for every chunk in a world, indexed by [`ChunkId`].
 ///
@@ -15,7 +15,7 @@ pub(crate) struct ChunkId(pub(crate) u32);
 /// owner of both is responsible for destroying all live chunks before
 /// dropping the allocator.
 #[derive(Default)]
-pub(crate) struct Chunks {
+pub struct Chunks {
     /// Pointer to the chunk's 16 KiB block; valid while the chunk is live.
     base: Vec<NonNull<u8>>,
     /// Occupied rows. Rows `0..len` are initialized in every column.
@@ -150,10 +150,9 @@ impl Chunks {
 
     /// Whether `row`'s bit is set in `column`'s enabled mask (true if no mask).
     pub fn is_enabled(&self, id: ChunkId, column: usize, row: u16) -> bool {
-        match self.enabled.get(&(id, column)) {
-            Some(mask) => mask[row as usize / 64] & (1 << (row % 64)) != 0,
-            None => true,
-        }
+        self.enabled
+            .get(&(id, column))
+            .is_none_or(|mask| mask[usize::from(row) / 64] & (1 << (row % 64)) != 0)
     }
 
     /// Sets `row`'s enabled bit in `column`, materializing an all-enabled mask
@@ -186,7 +185,7 @@ impl Chunks {
     /// Copies `from`'s enabled bit into `to` for every mask on `chunk`
     /// (swap-remove maintenance).
     pub fn move_enabled_bit(&mut self, chunk: ChunkId, from: u16, to: u16) {
-        for (&(c, _), mask) in self.enabled.iter_mut() {
+        for (&(c, _), mask) in &mut self.enabled {
             if c != chunk {
                 continue;
             }
@@ -221,7 +220,7 @@ impl Chunks {
 
     /// Marks `row` enabled in every mask on `chunk` (new-row default).
     pub fn enable_row(&mut self, chunk: ChunkId, row: u16) {
-        for (&(c, _), mask) in self.enabled.iter_mut() {
+        for (&(c, _), mask) in &mut self.enabled {
             if c == chunk {
                 mask[row as usize / 64] |= 1 << (row % 64);
             }
@@ -363,15 +362,19 @@ mod tests {
         chunks.destroy(&mut alloc, b);
         chunks.destroy(&mut alloc, c);
 
-        let d = chunks.create(&mut alloc, ARCH_A, 1);
-        let e = chunks.create(&mut alloc, ARCH_A, 1);
-        let f = chunks.create(&mut alloc, ARCH_A, 1);
-        let mut reused = [d, e];
-        reused.sort();
+        let reused_first = chunks.create(&mut alloc, ARCH_A, 1);
+        let reused_second = chunks.create(&mut alloc, ARCH_A, 1);
+        let grown = chunks.create(&mut alloc, ARCH_A, 1);
+        let mut reused = [reused_first, reused_second];
+        reused.sort_unstable();
         assert_eq!(reused, [ChunkId(1), ChunkId(2)], "freed ids reused first");
-        assert_eq!(f, ChunkId(3), "growth only after the free list is drained");
+        assert_eq!(
+            grown,
+            ChunkId(3),
+            "growth only after the free list is drained"
+        );
 
-        for id in [a, d, e, f] {
+        for id in [a, reused_first, reused_second, grown] {
             chunks.destroy(&mut alloc, id);
         }
         assert_eq!(alloc.live(), 0);

@@ -240,13 +240,17 @@ fn one_hundred_thousand_world_ops() {
     for step in 0..OPS {
         let r = next();
         let i = (r >> 32) as usize;
+        // The low 32 bits, and two shifted spans that stay below 2^63.
+        let low = u32::try_from(r & u64::from(u32::MAX)).expect("masked to 32 bits");
+        let mid = i64::try_from(r >> 16).expect("below 2^48");
+        let high = i64::try_from(r >> 8).expect("below 2^56");
         let op = match r % 14 {
             0 | 1 => Op::Spawn(Shape::Empty),
-            2 | 3 => Op::Spawn(Shape::Both(r as u32, (r >> 16) as i64)),
-            4 => Op::Spawn(Shape::A(r as u32)),
+            2 | 3 => Op::Spawn(Shape::Both(low, mid)),
+            4 => Op::Spawn(Shape::A(low)),
             5 => Op::Despawn(i),
-            6 | 7 => Op::InsertA(i, r as u32),
-            8 => Op::InsertB(i, (r >> 8) as i64),
+            6 | 7 => Op::InsertA(i, low),
+            8 => Op::InsertB(i, high),
             9 => Op::RemoveA(i),
             10 => Op::RemoveB(i),
             11 | 12 => Op::Relate(i, (r >> 48) as usize),

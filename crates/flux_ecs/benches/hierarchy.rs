@@ -27,7 +27,7 @@ fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
         for col in 0..4 {
             let mut sum = 0.0;
             for k in 0..4 {
-                sum += a[row * 4 + k] * b[k * 4 + col];
+                sum = a[row * 4 + k].mul_add(b[k * 4 + col], sum);
             }
             out[row * 4 + col] = sum;
         }
@@ -54,7 +54,7 @@ fn build() -> (World, Vec<Entity>, HashMap<Entity, Vec<Entity>>) {
     let mut children: HashMap<Entity, Vec<Entity>> = HashMap::new();
 
     let local = |i: usize| {
-        let t = (i % 97) as f32 * 0.01;
+        let t = f32::from(u8::try_from(i % 97).expect("below 97")) * 0.01;
         let mut m = IDENTITY;
         m[3] = t;
         m[7] = t * 0.5;

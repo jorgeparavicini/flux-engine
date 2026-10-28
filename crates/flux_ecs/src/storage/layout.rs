@@ -5,9 +5,9 @@ use crate::storage::alloc::{CHUNK_ALIGN, CHUNK_SIZE};
 /// Offset sentinel for zero-sized components: present in the signature,
 /// but owning no bytes in the chunk. Never a valid offset, since real
 /// offsets are bounded by `CHUNK_SIZE`.
-pub(crate) const NO_COLUMN: u32 = u32::MAX;
+pub const NO_COLUMN: u32 = u32::MAX;
 
-/// Byte map of one archetype's chunks: where each SoA column starts and how
+/// Byte map of one archetype's chunks: where each `SoA` column starts and how
 /// many rows fit. Computed once per archetype; identical for all its chunks.
 pub struct ArchetypeLayout {
     /// Rows per chunk; ≥ 1.
@@ -114,9 +114,9 @@ impl ArchetypeLayout {
                     break;
                 }
                 if column.index == ENTITY_COLUMN {
-                    entity_offset = cursor as u32;
+                    entity_offset = chunk_offset(cursor);
                 } else {
-                    offsets[column.index] = cursor as u32;
+                    offsets[column.index] = chunk_offset(cursor);
                 }
                 cursor += column.size * capacity;
             }
@@ -133,6 +133,11 @@ impl ArchetypeLayout {
             entity_offset,
         })
     }
+}
+
+/// A byte offset inside a chunk, as the layout stores it.
+fn chunk_offset(cursor: usize) -> u32 {
+    u32::try_from(cursor).expect("offsets inside a chunk fit u32")
 }
 
 #[cfg(test)]
@@ -205,7 +210,7 @@ mod tests {
         r
     }
 
-    fn ids(r: &mut Registry, keys: &[ComponentKey]) -> Vec<ComponentId> {
+    fn ids(r: &Registry, keys: &[ComponentKey]) -> Vec<ComponentId> {
         // Look ids up via a fresh sorted list; test helper only.
         let mut out: Vec<ComponentId> = keys
             .iter()
@@ -257,7 +262,7 @@ mod tests {
                 "column at {off} overruns the chunk"
             );
         }
-        spans.sort();
+        spans.sort_unstable();
         for pair in spans.windows(2) {
             assert!(
                 pair[0].0 + pair[0].1 <= pair[1].0,
@@ -289,8 +294,8 @@ mod tests {
     fn single_u32_component_reaches_5461_rows() {
         // stride = 8 (Entity) + 4 = 12; 65536 / 12 = 5461. Pins maximality:
         // an off-by-one in the capacity solve moves this number.
-        let mut r = registry();
-        let sig = ids(&mut r, &[B4::KEY]);
+        let r = registry();
+        let sig = ids(&r, &[B4::KEY]);
         let layout = ArchetypeLayout::new(&sig, &r).unwrap();
         assert_valid(&layout, &r);
         assert_eq!(layout.capacity, 5461);
@@ -299,8 +304,8 @@ mod tests {
     #[test]
     fn align16_component_reaches_2730_rows() {
         // stride = 8 + 16 = 24; 65536 / 24 = 2730.
-        let mut r = registry();
-        let sig = ids(&mut r, &[A16::KEY]);
+        let r = registry();
+        let sig = ids(&r, &[A16::KEY]);
         let layout = ArchetypeLayout::new(&sig, &r).unwrap();
         assert_valid(&layout, &r);
         assert_eq!(layout.capacity, 2730);
@@ -308,9 +313,9 @@ mod tests {
 
     #[test]
     fn mixed_alignment_archetype_is_valid_and_tight() {
-        let mut r = registry();
+        let r = registry();
         let sig = ids(
-            &mut r,
+            &r,
             &[
                 B1::KEY,
                 B2::KEY,
@@ -335,10 +340,9 @@ mod tests {
 
     #[test]
     fn zsts_occupy_no_space_and_do_not_reduce_capacity() {
-        let mut r = registry();
-        let with =
-            ArchetypeLayout::new(&ids(&mut r, &[B4::KEY, Zst::KEY, Tagged::KEY]), &r).unwrap();
-        let without = ArchetypeLayout::new(&ids(&mut r, &[B4::KEY]), &r).unwrap();
+        let r = registry();
+        let with = ArchetypeLayout::new(&ids(&r, &[B4::KEY, Zst::KEY, Tagged::KEY]), &r).unwrap();
+        let without = ArchetypeLayout::new(&ids(&r, &[B4::KEY]), &r).unwrap();
         assert_valid(&with, &r);
         assert_eq!(
             with.capacity, without.capacity,
@@ -431,13 +435,13 @@ mod tests {
         #[test]
         #[cfg_attr(miri, ignore = "proptest is too slow under miri; deterministic tests cover the invariants")]
         fn every_subset_of_the_menagerie_yields_a_valid_layout(mask in 0u16..1024) {
-            let mut r = registry();
+            let r = registry();
             let all = [B1::KEY, B2::KEY, B3::KEY, B4::KEY, B8::KEY, B12::KEY, A16::KEY, A64::KEY, Zst::KEY, Tagged::KEY];
             let picked: Vec<_> = all.iter().enumerate()
                 .filter(|(i, _)| mask & (1 << i) != 0)
                 .map(|(_, k)| *k)
                 .collect();
-            let sig = ids(&mut r, &picked);
+            let sig = ids(&r, &picked);
             let layout = ArchetypeLayout::new(&sig, &r).unwrap();
             assert_valid(&layout, &r);
         }

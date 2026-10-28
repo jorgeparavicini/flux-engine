@@ -8,25 +8,24 @@ use crate::{Component, Entity};
 
 /// Allocates a row for `entity` in `arch`: reuses `non_full`, else creates
 /// a chunk (registering it with `arch_id`). Writes the entity column and
-/// bumps len + order_version.
+/// bumps len + `order_version`.
 ///
 /// Safety: after return, every sized column of the row is uninitialized;
 /// the caller must fully initialize them before the row is read or removed
 /// with `drop_values`.
-pub(crate) unsafe fn alloc_row(
+pub unsafe fn alloc_row(
     arch: &mut Archetype,
     arch_id: ArchetypeId,
     chunks: &mut Chunks,
     alloc: &mut ChunkAlloc,
     entity: Entity,
 ) -> (ChunkId, u16) {
-    let chunk = match arch.non_full {
-        Some(chunk) => chunk,
-        None => {
-            let chunk = chunks.create(alloc, arch_id, arch.layout.components.len());
-            arch.chunks.push(chunk);
-            chunk
-        }
+    let chunk = if let Some(chunk) = arch.non_full {
+        chunk
+    } else {
+        let chunk = chunks.create(alloc, arch_id, arch.layout.components.len());
+        arch.chunks.push(chunk);
+        chunk
     };
     let row = chunks.len(chunk);
     let ptr = unsafe { entity_slot_ptr(chunks, &arch.layout, chunk, row) };
@@ -39,7 +38,7 @@ pub(crate) unsafe fn alloc_row(
 }
 
 /// The entity stored at (`chunk`, `row`). Safety: row < len.
-pub(crate) unsafe fn entity_at(
+pub unsafe fn entity_at(
     chunks: &Chunks,
     layout: &ArchetypeLayout,
     chunk: ChunkId,
@@ -65,11 +64,11 @@ unsafe fn entity_slot_ptr(
 
 /// Moves the value at `src` into column `column` at `row`. Ownership
 /// transfers; the caller must not drop or reuse the source value.
-/// Zero-sized columns (offset NO_COLUMN) are a no-op.
+/// Zero-sized columns (offset `NO_COLUMN`) are a no-op.
 ///
 /// Safety: `src` reads `size_of(component)` bytes; row < len; the slot is
 /// treated as uninitialized (no drop of a previous value).
-pub(crate) unsafe fn write_component(
+pub unsafe fn write_component(
     chunks: &Chunks,
     layout: &ArchetypeLayout,
     reg: &Registry,
@@ -96,7 +95,7 @@ pub(crate) unsafe fn write_component(
 /// dangling-but-aligned pointer for zero-sized columns.
 /// Safety: chunk belongs to an archetype described by `layout`; row < len;
 /// column indexes the signature.
-pub(crate) unsafe fn component_ptr(
+pub unsafe fn component_ptr(
     chunks: &Chunks,
     layout: &ArchetypeLayout,
     reg: &Registry,
@@ -117,15 +116,15 @@ pub(crate) unsafe fn component_ptr(
     }
 }
 
-/// Removes a row. If `drop_values`, runs each column's drop_fn on the
+/// Removes a row. If `drop_values`, runs each column's `drop_fn` on the
 /// removed values; otherwise ownership has already moved elsewhere. If the
 /// removed row was not the tail, the tail row (every column + entity) is
 /// moved into its place and that entity is returned; the caller must
 /// update its slot. An emptied chunk is destroyed and removed from `arch`.
 ///
 /// Safety: row < len; the row's sized columns are initialized (when
-/// drop_values) or already moved out (when not).
-pub(crate) unsafe fn swap_remove_row(
+/// `drop_values`) or already moved out (when not).
+pub unsafe fn swap_remove_row(
     arch: &mut Archetype,
     chunks: &mut Chunks,
     alloc: &mut ChunkAlloc,
@@ -143,13 +142,15 @@ pub(crate) unsafe fn swap_remove_row(
                     drop_fn(
                         component_ptr(chunks, &arch.layout, reg, chunk, column, row),
                         1,
-                    )
+                    );
                 };
             }
         }
     }
 
-    let swapped = if row != last {
+    let swapped = if row == last {
+        None
+    } else {
         for (column, component_id) in arch.layout.components.iter().enumerate() {
             if arch.layout.offsets[column] == NO_COLUMN {
                 continue;
@@ -167,8 +168,6 @@ pub(crate) unsafe fn swap_remove_row(
         unsafe { entity_slot_ptr(chunks, &arch.layout, chunk, row).write(entity) };
         chunks.move_enabled_bit(chunk, last, row);
         Some(entity)
-    } else {
-        None
     };
 
     chunks.set_len(chunk, last);
@@ -199,14 +198,14 @@ pub(crate) unsafe fn swap_remove_row(
 /// destination (chunk, row) and the entity swapped into the vacated src row,
 /// if any.
 ///
-/// Safety: `src_arch`/`dst_arch` are distinct archetypes; src_row < len;
+/// Safety: `src_arch`/`dst_arch` are distinct archetypes; `src_row` < len;
 /// the source row is fully initialized, except that when `drop_source_only`
 /// is false every source-only value must already have been moved out.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal primitive behind the World API, which owns every argument"
 )]
-pub(crate) unsafe fn move_row(
+pub unsafe fn move_row(
     src_arch: &mut Archetype,
     dst_arch: &mut Archetype,
     dst_id: ArchetypeId,
@@ -254,7 +253,7 @@ pub(crate) unsafe fn move_row(
                     drop_fn(
                         component_ptr(chunks, &src_arch.layout, reg, src_chunk, src_col, src_row),
                         1,
-                    )
+                    );
                 };
             }
             src_col += 1;
@@ -275,7 +274,7 @@ pub(crate) unsafe fn move_row(
 ///
 /// `chunk` belongs to an archetype described by `layout`; `column` indexes
 /// the signature; rows `0..len` are initialized.
-pub(crate) unsafe fn column<'w, T: Component>(
+pub unsafe fn column<'w, T: Component>(
     chunks: &'w Chunks,
     layout: &ArchetypeLayout,
     reg: &Registry,
@@ -313,7 +312,7 @@ pub(crate) unsafe fn column<'w, T: Component>(
     clippy::mut_from_ref,
     reason = "provenance is the raw allocation; aliasing is excluded by grant claims"
 )]
-pub(crate) unsafe fn column_mut<'w, T: Component>(
+pub unsafe fn column_mut<'w, T: Component>(
     chunks: &'w Chunks,
     layout: &ArchetypeLayout,
     reg: &Registry,
@@ -342,13 +341,18 @@ pub(crate) unsafe fn column_mut<'w, T: Component>(
 ///
 /// `chunk` belongs to an archetype described by `layout`; rows `0..len` are
 /// initialized.
-pub(crate) unsafe fn entity_column<'w>(
+pub unsafe fn entity_column<'w>(
     chunks: &'w Chunks,
     layout: &ArchetypeLayout,
     chunk: ChunkId,
 ) -> &'w [Entity] {
     let len = chunks.len(chunk) as usize;
     unsafe { std::slice::from_raw_parts(entity_slot_ptr(chunks, layout, chunk, 0), len) }
+}
+
+/// A row position inside a chunk; chunk capacities keep every row in `u16`.
+fn row_index(position: usize) -> u16 {
+    u16::try_from(position).expect("chunk rows fit u16")
 }
 
 /// Bulk-moves every row of `src_chunk` into `dst_arch`, appending them and
@@ -362,7 +366,7 @@ pub(crate) unsafe fn entity_column<'w>(
 /// `src_chunk` belongs to an archetype whose signature is a subset of
 /// `dst_arch`'s (an insert), and its rows are fully initialized.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn move_full_chunk(
+pub unsafe fn move_full_chunk(
     src_layout: &ArchetypeLayout,
     dst_arch: &mut Archetype,
     dst_id: ArchetypeId,
@@ -389,8 +393,8 @@ pub(crate) unsafe fn move_full_chunk(
 
         // Copy the entity column range.
         unsafe {
-            let src = entity_slot_ptr(chunks, src_layout, src_chunk, moved as u16).cast_const();
-            let dst = entity_slot_ptr(chunks, &dst_arch.layout, dst_chunk, dst_start as u16);
+            let src = entity_slot_ptr(chunks, src_layout, src_chunk, row_index(moved)).cast_const();
+            let dst = entity_slot_ptr(chunks, &dst_arch.layout, dst_chunk, row_index(dst_start));
             std::ptr::copy_nonoverlapping(src, dst, run);
         }
         // Copy each intersection column range (two-pointer merge of signatures).
@@ -402,14 +406,14 @@ pub(crate) unsafe fn move_full_chunk(
                     let size = reg.info(src_sig[i]).size;
                     unsafe {
                         let src =
-                            component_ptr(chunks, src_layout, reg, src_chunk, i, moved as u16);
+                            component_ptr(chunks, src_layout, reg, src_chunk, i, row_index(moved));
                         let dst = component_ptr(
                             chunks,
                             &dst_arch.layout,
                             reg,
                             dst_chunk,
                             j,
-                            dst_start as u16,
+                            row_index(dst_start),
                         );
                         std::ptr::copy_nonoverlapping(src, dst, size * run);
                     }
@@ -417,8 +421,8 @@ pub(crate) unsafe fn move_full_chunk(
                 if reg.info(src_sig[i]).toggleable {
                     for k in 0..run {
                         chunks.transfer_enabled_bit(
-                            (src_chunk, i, (moved + k) as u16),
-                            (dst_chunk, j, (dst_start + k) as u16),
+                            (src_chunk, i, row_index(moved + k)),
+                            (dst_chunk, j, row_index(dst_start + k)),
                             dst_arch.layout.capacity,
                         );
                     }
@@ -432,9 +436,9 @@ pub(crate) unsafe fn move_full_chunk(
             }
         }
         for k in 0..run {
-            out.push((dst_chunk, (dst_start + k) as u16));
+            out.push((dst_chunk, row_index(dst_start + k)));
         }
-        chunks.set_len(dst_chunk, (dst_start + run) as u16);
+        chunks.set_len(dst_chunk, row_index(dst_start + run));
         chunks.bump_order_version(dst_chunk);
         dst_arch.non_full = (chunks.len(dst_chunk) < dst_arch.layout.capacity).then_some(dst_chunk);
         moved += run;
@@ -565,8 +569,8 @@ mod tests {
                     col,
                     row,
                     (&raw const value).cast(),
-                )
-            };
+                );
+            }
             forget(value);
         }
 
@@ -774,7 +778,13 @@ mod tests {
                 unsafe { alloc_row(&mut arch, ARCH, &mut bench.chunks, &mut bench.alloc, entity) };
             unsafe {
                 bench.write_val(&arch.layout, c, a_col, row, A(i * 10));
-                bench.write_val(&arch.layout, c, b_col, row, B(i as u16));
+                bench.write_val(
+                    &arch.layout,
+                    c,
+                    b_col,
+                    row,
+                    B(u16::try_from(i).expect("fixture rows fit u16")),
+                );
             }
             chunk = c;
             entities.push(entity);
@@ -940,7 +950,7 @@ mod tests {
                 true,
             )
         };
-        assert!(arch.chunks.is_empty());
+        assert_eq!(arch.chunks, [] as [ChunkId; 0]);
         assert_eq!(
             arch.non_full, None,
             "non_full must not dangle to a destroyed chunk"

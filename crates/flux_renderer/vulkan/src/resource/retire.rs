@@ -63,7 +63,7 @@ pub struct Retirer(Sender<Retired>);
 
 impl Retirer {
     #[cfg(test)]
-    pub(crate) fn for_tests(sender: Sender<Retired>) -> Self {
+    pub(crate) const fn for_tests(sender: Sender<Retired>) -> Self {
         Self(sender)
     }
 

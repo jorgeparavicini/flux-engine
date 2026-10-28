@@ -63,6 +63,7 @@ pub struct WorldCells<'w> {
 
 impl World {
     /// Creates an empty world.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -242,6 +243,7 @@ impl World {
     }
 
     /// The number of `R` edges from `entity` up to a root (`0` if it has none).
+    #[must_use]
     pub fn depth<R: Relation>(&self, entity: Entity) -> u32 {
         let mut depth = 0;
         let mut visited = HashSet::new();
@@ -274,6 +276,7 @@ impl World {
     }
 
     /// The target of `entity`'s `R` relation, if it has one.
+    #[must_use]
     pub fn related<R: Relation>(&self, entity: Entity) -> Option<Entity> {
         let id = self.relation_id_on::<R>(entity)?;
         self.registry.info(id).relation.map(|r| r.target)
@@ -281,15 +284,15 @@ impl World {
 
     /// Every entity related to `target` under `R`, in ascending order. For
     /// `ChildOf` these are `target`'s children.
+    #[must_use]
     pub fn related_to<R: Relation>(&self, target: Entity) -> Vec<Entity> {
-        match self.registry.lookup_pair(R::KEY, target) {
-            Some(id) => {
+        self.registry
+            .lookup_pair(R::KEY, target)
+            .map_or_else(Vec::new, |id| {
                 let mut holders = self.holders_of(id);
                 holders.sort_unstable();
                 holders
-            }
-            None => Vec::new(),
-        }
+            })
     }
 
     /// The signature id of `entity`'s `R` pair, if present.
@@ -317,15 +320,14 @@ impl World {
         combine: impl Fn(&W, &L) -> W + Sync,
     ) {
         let levels = self.hierarchy_levels().to_vec();
-        let this: &World = self;
+        let this: &Self = self;
         let (root, combine) = (&root, &combine);
         for (depth, level) in levels.iter().enumerate() {
             if level.is_empty() {
                 continue;
             }
             let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
+                .map_or(1, std::num::NonZero::get)
                 .min(level.len());
             let group = level.len().div_ceil(threads);
             std::thread::scope(|scope| {
@@ -436,7 +438,7 @@ impl World {
     fn collect_childof_edges(&self) -> Vec<(Entity, Entity)> {
         let mut edges = Vec::new();
         for a in 0..self.archetypes.len() {
-            let arch = self.archetypes.get(ArchetypeId(a as u32));
+            let arch = self.archetypes.get(ArchetypeId::from_index(a));
             let parent = arch.signature().iter().find_map(|&id| {
                 let rel = self.registry.info(id).relation?;
                 (rel.relation == ChildOf::KEY).then_some(rel.target)
@@ -458,7 +460,7 @@ impl World {
     fn holders_of(&self, id: ComponentId) -> Vec<Entity> {
         let mut out = Vec::new();
         for a in 0..self.archetypes.len() {
-            let arch = self.archetypes.get(ArchetypeId(a as u32));
+            let arch = self.archetypes.get(ArchetypeId::from_index(a));
             if arch.signature().binary_search(&id).is_err() {
                 continue;
             }
@@ -560,17 +562,20 @@ impl World {
     }
 
     /// Whether `entity` refers to a live entity.
+    #[must_use]
     pub fn is_alive(&self, entity: Entity) -> bool {
         self.entities.is_alive(entity)
     }
 
     /// Number of live entities.
-    pub fn len(&self) -> usize {
+    #[must_use]
+    pub const fn len(&self) -> usize {
         self.entities.live_count()
     }
 
     /// Whether the world has no live entities.
-    pub fn is_empty(&self) -> bool {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
@@ -605,6 +610,7 @@ impl World {
     }
 
     /// Whether `entity` has an enabled `T`. False if dead, absent, or disabled.
+    #[must_use]
     pub fn is_enabled<T: Component>(&self, entity: Entity) -> bool {
         match self.locate::<T>(entity) {
             Some((chunk, row, column, _)) => self.chunks.is_enabled(chunk, column, row),
@@ -615,6 +621,7 @@ impl World {
     /// A reference to `entity`'s `T`.
     ///
     /// None if the entity is dead or does not have the component.
+    #[must_use]
     pub fn get<T: Component>(&self, entity: Entity) -> Option<&T> {
         let (chunk, row, column, arch_id) = self.locate::<T>(entity)?;
         let arch = self.archetypes.get(arch_id);
@@ -657,6 +664,7 @@ impl World {
     }
 
     /// Whether `entity` is alive and has a `T`.
+    #[must_use]
     pub fn has<T: Component>(&self, entity: Entity) -> bool {
         self.locate::<T>(entity).is_some()
     }
@@ -665,6 +673,11 @@ impl World {
     /// dropping the old value.
     ///
     /// Returns false on a dead or stale handle; the value is dropped.
+    ///
+    /// # Panics
+    ///
+    /// Only if the world's internal bookkeeping is inconsistent, which is a
+    /// bug in this crate.
     pub fn insert<T: Component>(&mut self, entity: Entity, value: T) -> bool {
         let Some(slot) = self.entities.slot(entity) else {
             return false;
@@ -740,6 +753,11 @@ impl World {
     /// Entities that are dead, or already have `T`, fall back to the
     /// per-entity path. Equivalent in effect to calling [`insert`](Self::insert)
     /// on each item.
+    ///
+    /// # Panics
+    ///
+    /// Only if the world's internal bookkeeping is inconsistent, which is a
+    /// bug in this crate.
     pub fn insert_batch<T: Component>(&mut self, items: impl IntoIterator<Item = (Entity, T)>) {
         let id = self.registry.register::<T>();
         let mut groups: std::collections::HashMap<ArchetypeId, Vec<(Entity, T)>> =
@@ -787,12 +805,11 @@ impl World {
                     std::collections::HashMap::with_capacity(items.len());
                 let mut deduped: Vec<(Entity, T)> = Vec::with_capacity(items.len());
                 for (entity, value) in items {
-                    match seen.get(&entity) {
-                        Some(&idx) => deduped[idx] = (entity, value),
-                        None => {
-                            seen.insert(entity, deduped.len());
-                            deduped.push((entity, value));
-                        }
+                    if let Some(&idx) = seen.get(&entity) {
+                        deduped[idx] = (entity, value);
+                    } else {
+                        seen.insert(entity, deduped.len());
+                        deduped.push((entity, value));
                     }
                 }
                 items = deduped;
@@ -901,6 +918,11 @@ impl World {
     /// Takes `T` off `entity` and returns it.
     ///
     /// None if the entity is dead or does not have the component.
+    ///
+    /// # Panics
+    ///
+    /// Only if the world's internal bookkeeping is inconsistent, which is a
+    /// bug in this crate.
     pub fn remove<T: Component>(&mut self, entity: Entity) -> Option<T> {
         let mut located = self.locate::<T>(entity)?;
         let id = self.registry.lookup(T::KEY).expect("located above");
@@ -964,6 +986,7 @@ impl World {
     }
 
     /// The world's single `T`, if one was inserted.
+    #[must_use]
     pub fn singleton<T: Component>(&self) -> Option<&T> {
         let entity = *self.singletons.get(&T::KEY)?;
         self.get::<T>(entity)
@@ -1077,7 +1100,7 @@ impl World {
             assert!(
                 !D::ACCESS.self_conflicting(),
                 "query aliases a component mutably"
-            )
+            );
         }
         self.version += 1;
         let last_seen = state.advance_cursor(self.version);
@@ -1097,12 +1120,12 @@ impl World {
         system.run(self);
     }
 
-    pub(crate) fn bump_version(&mut self) -> u64 {
+    pub(crate) const fn bump_version(&mut self) -> u64 {
         self.version += 1;
         self.version
     }
 
-    pub(crate) fn cells(&self) -> WorldCells<'_> {
+    pub(crate) const fn cells(&self) -> WorldCells<'_> {
         WorldCells {
             chunks: &self.chunks,
             archetypes: &self.archetypes,
@@ -1167,7 +1190,7 @@ impl Drop for World {
     /// Drops every live component value and releases all chunks.
     fn drop(&mut self) {
         for index in 0..self.archetypes.len() {
-            let arch_id = ArchetypeId(index as u32);
+            let arch_id = ArchetypeId::from_index(index);
             let chunk_ids = self.archetypes.get(arch_id).chunks.clone();
             for chunk in chunk_ids {
                 let arch = self.archetypes.get(arch_id);
@@ -1350,7 +1373,9 @@ mod tests {
     #[test]
     fn despawn_updates_the_swapped_entitys_slot() {
         let mut w = World::new();
-        let entities: Vec<_> = (0..5u64).map(|i| w.spawn((A(i), B(i as u16)))).collect();
+        let entities: Vec<_> = (0..5u64)
+            .map(|i| w.spawn((A(i), B(u16::try_from(i).expect("fixture rows fit u16")))))
+            .collect();
         // Removing a middle entity relocates the tail row; every survivor must
         // still resolve to its own values afterwards.
         assert!(w.despawn(entities[1]));
@@ -1359,7 +1384,10 @@ mod tests {
                 assert!(!w.is_alive(*e));
             } else {
                 assert_eq!(w.get::<A>(*e), Some(&A(i as u64)), "entity {i} slot intact");
-                assert_eq!(w.get::<B>(*e), Some(&B(i as u16)));
+                assert_eq!(
+                    w.get::<B>(*e),
+                    Some(&B(u16::try_from(i).expect("fixture rows fit u16")))
+                );
             }
         }
     }
@@ -1460,11 +1488,16 @@ mod tests {
     #[test]
     fn remove_updates_the_swapped_entitys_slot() {
         let mut w = World::new();
-        let entities: Vec<_> = (0..4u64).map(|i| w.spawn((A(i), B(i as u16)))).collect();
+        let entities: Vec<_> = (0..4u64)
+            .map(|i| w.spawn((A(i), B(u16::try_from(i).expect("fixture rows fit u16")))))
+            .collect();
         assert_eq!(w.remove::<B>(entities[0]), Some(B(0)));
         for (i, e) in entities.iter().enumerate().skip(1) {
             assert_eq!(w.get::<A>(*e), Some(&A(i as u64)), "survivor {i} intact");
-            assert_eq!(w.get::<B>(*e), Some(&B(i as u16)));
+            assert_eq!(
+                w.get::<B>(*e),
+                Some(&B(u16::try_from(i).expect("fixture rows fit u16")))
+            );
         }
         assert_eq!(w.get::<A>(entities[0]), Some(&A(0)));
     }
@@ -1700,7 +1733,7 @@ mod tests {
         const ON_REMOVE: Option<Hook> = Some(|w, es| {
             REMOVED.with(|l| l.borrow_mut().push(es.to_vec()));
             for &e in es {
-                if let Some(t) = w.get::<Tracked>(e) {
+                if let Some(t) = w.get::<Self>(e) {
                     REMOVE_SAW.with(|v| v.borrow_mut().push(t.0));
                 }
             }
@@ -1759,9 +1792,9 @@ mod tests {
             "one slice for the whole batch, not one per entity"
         );
         let mut got = added[0].clone();
-        got.sort_by_key(Entity::index);
-        let mut want = entities.clone();
-        want.sort_by_key(Entity::index);
+        got.sort_by_key(|entity| entity.index());
+        let mut want = entities;
+        want.sort_by_key(|entity| entity.index());
         assert_eq!(got, want);
     }
 
@@ -1972,7 +2005,7 @@ mod tests {
         let mut expected = vec![c1, c2];
         expected.sort_unstable();
         assert_eq!(world.related_to::<ChildOf>(parent), expected);
-        assert!(world.related_to::<ChildOf>(unrelated).is_empty());
+        assert_eq!(world.related_to::<ChildOf>(unrelated), [] as [Entity; 0]);
     }
 
     #[test]

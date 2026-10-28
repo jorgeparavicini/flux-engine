@@ -23,7 +23,7 @@ pub struct RefinedAccess {
 impl RefinedAccess {
     /// Whether two refined accesses conflict: a shared component with a write,
     /// over intersecting archetype sets.
-    pub(crate) fn conflicts_with(&self, other: &RefinedAccess) -> bool {
+    pub(crate) fn conflicts_with(&self, other: &Self) -> bool {
         for a in &self.terms {
             for b in &other.terms {
                 if a.key == b.key
@@ -148,7 +148,7 @@ where
 /// its runs, independent between system instances.
 pub struct Local<'s, T>(&'s mut T);
 
-impl<'s, T> Deref for Local<'s, T> {
+impl<T> Deref for Local<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
@@ -156,7 +156,7 @@ impl<'s, T> Deref for Local<'s, T> {
     }
 }
 
-impl<'s, T> DerefMut for Local<'s, T> {
+impl<T> DerefMut for Local<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.0
     }
@@ -375,7 +375,7 @@ unsafe impl<T: Component> SystemParam for Single<'_, &mut T> {
     }
 }
 
-unsafe impl<'a, T: Component> SystemParam for Option<Single<'a, &T>> {
+unsafe impl<T: Component> SystemParam for Option<Single<'_, &T>> {
     const ACCESS: AccessList = AccessList::read(T::KEY);
     type State = QueryState<&'static T>;
     type Item<'w, 's> = Option<Single<'w, &'w T>>;
@@ -411,7 +411,7 @@ unsafe impl<'a, T: Component> SystemParam for Option<Single<'a, &T>> {
     }
 }
 
-unsafe impl<'a, T: Component> SystemParam for Option<Single<'a, &mut T>> {
+unsafe impl<T: Component> SystemParam for Option<Single<'_, &mut T>> {
     const ACCESS: AccessList = AccessList::write(T::KEY);
     type State = QueryState<&'static mut T>;
     type Item<'w, 's> = Option<Single<'w, &'w mut T>>;

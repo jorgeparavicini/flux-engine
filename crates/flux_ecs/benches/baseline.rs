@@ -1,4 +1,4 @@
-//! Speed-of-light baseline: a hand-written SoA loop over plain `Vec`s.
+//! Speed-of-light baseline: a hand-written `SoA` loop over plain `Vec`s.
 //! Every iteration benchmark in this crate reports its ratio against this
 //! number; the ratio is the figure that matters, not the absolute time.
 
@@ -7,9 +7,20 @@ use std::hint::black_box;
 
 const N: usize = 1_000_000;
 
+/// An arbitrary starting position for entity `i`; the values do not affect
+/// the work measured.
+fn position(i: usize) -> f32 {
+    f32::from(u16::try_from(i % 1024).expect("below 1024"))
+}
+
+/// One of seven velocities, cycling with `i`.
+fn velocity(i: usize) -> f32 {
+    f32::from(u8::try_from(i % 7).expect("below 7"))
+}
+
 fn baseline(c: &mut Criterion) {
-    let mut pos: Vec<f32> = (0..N).map(|i| i as f32).collect();
-    let vel: Vec<f32> = (0..N).map(|i| (i % 7) as f32).collect();
+    let mut pos: Vec<f32> = (0..N).map(position).collect();
+    let vel: Vec<f32> = (0..N).map(velocity).collect();
     let dt = 1.0 / 60.0_f32;
 
     c.bench_function("baseline/simple_iter_1M", |b| {

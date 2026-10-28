@@ -199,7 +199,7 @@ fn record_command_buffer(
         device.cmd_bind_descriptor_sets(
             command_buffer,
             vk::PipelineBindPoint::GRAPHICS,
-            pipeline.pipeline_layout,
+            pipeline.layout,
             0,
             &[descriptors.descriptor_sets[frame.image_index as usize]],
             &[],

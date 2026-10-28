@@ -37,18 +37,19 @@ fn create_descriptor_pool(
     device: &RenderDevice,
     image_count: usize,
 ) -> Result<vk::DescriptorPool, vk::Result> {
+    let image_count = u32::try_from(image_count).expect("Vulkan counts swapchain images in u32");
     let ubo_size = vk::DescriptorPoolSize::default()
         .ty(vk::DescriptorType::UNIFORM_BUFFER)
-        .descriptor_count(image_count as u32);
+        .descriptor_count(image_count);
 
     let sampler_size = vk::DescriptorPoolSize::default()
         .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-        .descriptor_count(image_count as u32);
+        .descriptor_count(image_count);
 
     let pool_sizes = &[ubo_size, sampler_size];
     let info = vk::DescriptorPoolCreateInfo::default()
         .pool_sizes(pool_sizes)
-        .max_sets(image_count as u32);
+        .max_sets(image_count);
 
     unsafe { device.create_descriptor_pool(&info, None) }
 }
@@ -91,13 +92,11 @@ pub fn destroy_descriptors(
     device: Single<&RenderDevice>,
     descriptors: Single<&Descriptors>,
     mut commands: Commands,
-) -> Result<(), RendererError> {
+) {
     debug!("Destroying descriptor pool");
     unsafe {
         device.destroy_descriptor_pool(descriptors.descriptor_pool, None);
     }
 
     commands.remove_singleton::<Descriptors>();
-
-    Ok(())
 }

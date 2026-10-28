@@ -37,7 +37,7 @@ impl<V: Vertex> Debug for Mesh<V> {
             .field("vertices", &self.vertices.len())
             .field(
                 "indices",
-                &self.indices.as_ref().map_or(0, |indices| indices.len()),
+                &self.indices.as_ref().map_or(0, std::vec::Vec::len),
             )
             .finish()
     }

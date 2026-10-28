@@ -24,6 +24,11 @@ pub struct GpuBuffer {
 impl GpuBuffer {
     /// Creates a buffer of `size` bytes bound to freshly allocated memory,
     /// named for captures and validation messages.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the buffer cannot be created, no memory suits it, or the
+    /// memory cannot be bound.
     pub fn new(
         device: &RenderDevice,
         memory: &mut GpuMemory,
@@ -115,7 +120,9 @@ impl GpuBuffer {
         unsafe {
             ptr::copy_nonoverlapping(
                 data.as_ptr(),
-                mapped.as_ptr().add(offset as usize),
+                mapped
+                    .as_ptr()
+                    .add(usize::try_from(offset).expect("a mapped offset fits the address space")),
                 data.len(),
             );
         }
@@ -137,7 +144,8 @@ impl GpuBuffer {
             panic!("read_all requires host-visible memory; this buffer has no mapping");
         };
 
-        let mut dst = vec![0u8; self.size as usize];
+        let mut dst =
+            vec![0u8; usize::try_from(self.size).expect("a mapped buffer fits the address space")];
         unsafe {
             ptr::copy_nonoverlapping(mapped.as_ptr(), dst.as_mut_ptr(), dst.len());
         }

@@ -35,7 +35,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut world = World::new();
 
     let event_loop = EventLoop::new().unwrap();
-    let window = event_loop.create_window(Default::default()).unwrap();
+    let window = event_loop
+        .create_window(winit::window::Window::default_attributes())
+        .unwrap();
     let surface_provider = WinitSurfaceProvider { window };
     let surface_provider_resource = PresentTarget {
         provider: Box::new(surface_provider),

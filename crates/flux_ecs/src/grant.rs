@@ -20,7 +20,7 @@ pub struct AccessGrant {
 }
 
 impl AccessGrant {
-    pub fn new(allowed: AccessList) -> Self {
+    pub const fn new(allowed: AccessList) -> Self {
         Self {
             allowed,
             version: 0,
@@ -29,7 +29,7 @@ impl AccessGrant {
         }
     }
 
-    pub fn at_version(allowed: AccessList, version: u64) -> Self {
+    pub const fn at_version(allowed: AccessList, version: u64) -> Self {
         Self {
             allowed,
             version,
@@ -70,7 +70,7 @@ impl AccessGrant {
         self.spent.retain(|(c, _)| *c != chunk);
     }
 
-    pub fn version(&self) -> u64 {
+    pub const fn version(&self) -> u64 {
         self.version
     }
 }
@@ -178,7 +178,7 @@ mod tests {
     }
 
     impl Bench {
-        fn new(n: u64) -> Self {
+        fn new(count: u64) -> Self {
             let mut reg = Registry::new();
             let a = reg.register::<A>();
             let b = reg.register::<B>();
@@ -190,29 +190,29 @@ mod tests {
             let sig = arch.signature().to_vec();
             let a_col = sig.iter().position(|c| *c == a).unwrap();
             let b_col = sig.iter().position(|c| *c == b).unwrap();
-            for i in 0..n {
-                let e = entities.alloc();
-                let (c, row) = unsafe {
-                    ops::alloc_row(&mut arch, ArchetypeId(0), &mut chunks, &mut alloc, e)
+            for i in 0..count {
+                let entity = entities.alloc();
+                let (row_chunk, row) = unsafe {
+                    ops::alloc_row(&mut arch, ArchetypeId(0), &mut chunks, &mut alloc, entity)
                 };
-                chunk = c;
+                chunk = row_chunk;
                 unsafe {
                     let av = A(i);
                     ops::write_component(
                         &chunks,
                         &arch.layout,
                         &reg,
-                        c,
+                        row_chunk,
                         a_col,
                         row,
                         (&raw const av).cast(),
                     );
-                    let bv = B(i as u16);
+                    let bv = B(u16::try_from(i).expect("fixture rows fit u16"));
                     ops::write_component(
                         &chunks,
                         &arch.layout,
                         &reg,
-                        c,
+                        row_chunk,
                         b_col,
                         row,
                         (&raw const bv).cast(),

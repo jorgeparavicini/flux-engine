@@ -117,7 +117,8 @@ impl QueueFamilyIndices {
                             unsafe {
                                 loader.get_physical_device_surface_support(
                                     physical_device,
-                                    index as u32,
+                                    u32::try_from(index)
+                                        .expect("Vulkan counts queue families in u32"),
                                     surface,
                                 )
                             },
@@ -161,10 +162,15 @@ fn choose_families(
     let transfer = dedicated_transfer.unwrap_or(graphics);
 
     Some(QueueFamilyIndices {
-        graphics: graphics as u32,
-        present: present as u32,
-        transfer: transfer as u32,
+        graphics: family_index(graphics),
+        present: family_index(present),
+        transfer: family_index(transfer),
     })
+}
+
+/// A queue family's position in Vulkan's own `u32`-counted list.
+fn family_index(position: usize) -> u32 {
+    u32::try_from(position).expect("Vulkan counts queue families in u32")
 }
 
 /// Selects the best suitable physical device for `surface`, or for headless

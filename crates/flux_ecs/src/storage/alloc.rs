@@ -54,13 +54,13 @@ impl ChunkAlloc {
 
     /// Blocks currently handed out.
     #[cfg(test)]
-    pub fn live(&self) -> usize {
+    pub const fn live(&self) -> usize {
         self.live
     }
 
     /// Highest [`live`](Self::live) ever observed.
     #[cfg(test)]
-    pub fn peak(&self) -> usize {
+    pub const fn peak(&self) -> usize {
         self.peak
     }
 }
@@ -109,13 +109,18 @@ mod tests {
         // really is CHUNK_SIZE bytes with valid provenance.
         unsafe {
             for i in 0..CHUNK_SIZE {
-                p.as_ptr().add(i).write((i % 251) as u8);
+                p.as_ptr().add(i).write(pattern(i));
             }
             for i in 0..CHUNK_SIZE {
-                assert_eq!(p.as_ptr().add(i).read(), (i % 251) as u8);
+                assert_eq!(p.as_ptr().add(i).read(), pattern(i));
             }
             a.dealloc(p);
         }
+    }
+
+    /// A byte pattern that changes along a block, so misplaced bytes show.
+    fn pattern(i: usize) -> u8 {
+        u8::try_from(i % 251).expect("below 251")
     }
 
     #[test]
@@ -123,12 +128,12 @@ mod tests {
         let mut a = ChunkAlloc::default();
         let blocks: Vec<_> = (0..8u8).map(|_| a.alloc()).collect();
         unsafe {
-            for (tag, p) in blocks.iter().enumerate() {
-                std::ptr::write_bytes(p.as_ptr(), tag as u8, CHUNK_SIZE);
+            for (tag, p) in (0u8..).zip(&blocks) {
+                std::ptr::write_bytes(p.as_ptr(), tag, CHUNK_SIZE);
             }
-            for (tag, p) in blocks.iter().enumerate() {
-                assert_eq!(p.as_ptr().read(), tag as u8);
-                assert_eq!(p.as_ptr().add(CHUNK_SIZE - 1).read(), tag as u8);
+            for (tag, p) in (0u8..).zip(&blocks) {
+                assert_eq!(p.as_ptr().read(), tag);
+                assert_eq!(p.as_ptr().add(CHUNK_SIZE - 1).read(), tag);
             }
             for p in blocks {
                 a.dealloc(p);
@@ -218,7 +223,7 @@ mod tests {
         let mut addresses = HashSet::new();
         for _ in 0..2_000 {
             if next() % 3 == 0 && !held.is_empty() {
-                let i = (next() as usize) % held.len();
+                let i = usize::try_from(next() % held.len() as u64).expect("below held.len()");
                 unsafe { a.dealloc(held.swap_remove(i)) };
             } else {
                 let p = a.alloc();
@@ -232,7 +237,7 @@ mod tests {
             assert_eq!(a.live(), held.len(), "live == blocks currently held");
             assert!(a.peak() >= a.live());
         }
-        for p in held.drain(..) {
+        for p in held {
             unsafe { a.dealloc(p) };
         }
         assert_eq!(a.live(), 0);

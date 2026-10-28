@@ -47,6 +47,7 @@ pub struct Schedule {
 
 impl Schedule {
     /// Creates an empty schedule.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -57,6 +58,7 @@ impl Schedule {
         system: impl IntoSystem<M, System: Send + 'static>,
     ) -> SystemConfig<'_> {
         self.order = None;
+        let index = self.entries.len();
         self.entries.push(Entry {
             system: Box::new(system.into_system()),
             label: None,
@@ -65,7 +67,7 @@ impl Schedule {
             conditions: Vec::new(),
             ran: false,
         });
-        SystemConfig(self.entries.last_mut().expect("system just added"))
+        SystemConfig(&mut self.entries[index])
     }
 
     /// Runs every system whose conditions all hold, in the compiled order.
@@ -95,6 +97,11 @@ impl Schedule {
     /// order regardless of thread timing. Commands apply at wave boundaries,
     /// so a system observing another's deferred change must be ordered after
     /// it.
+    ///
+    /// # Panics
+    ///
+    /// On ordering cycles, and on constraints naming a label no system
+    /// carries.
     pub fn run_parallel(&mut self, world: &mut World) {
         self.compile();
         let order = self.order.clone().expect("compiled");
@@ -270,9 +277,6 @@ impl Schedule {
     /// Pairs with conflicting access and no path between them in the edge
     /// graph, in either direction.
     fn find_ambiguities(&self, successors: &[Vec<usize>]) -> Vec<Ambiguity> {
-        let n = self.entries.len();
-
-        let mut reachable = vec![vec![false; n]; n];
         fn mark(from: usize, at: usize, successors: &[Vec<usize>], reachable: &mut [Vec<bool>]) {
             for &next in &successors[at] {
                 if !reachable[from][next] {
@@ -281,6 +285,9 @@ impl Schedule {
                 }
             }
         }
+
+        let n = self.entries.len();
+        let mut reachable = vec![vec![false; n]; n];
 
         for index in 0..n {
             mark(index, index, successors, &mut reachable);
@@ -310,7 +317,7 @@ impl Schedule {
                         first: self.entries[first].system.name().to_string(),
                         second: self.entries[second].system.name().to_string(),
                         key,
-                    })
+                    });
                 }
             }
         }
@@ -323,7 +330,7 @@ pub struct SystemConfig<'a>(&'a mut Entry);
 
 impl SystemConfig<'_> {
     /// Names this system.
-    pub fn label(self, label: SystemLabel) -> Self {
+    pub const fn label(self, label: SystemLabel) -> Self {
         self.0.label = Some(label);
         self
     }
@@ -516,7 +523,7 @@ mod tests {
             .run_if(|w: &World| w.singleton::<Flag>().unwrap().0);
         let mut w = world();
         schedule.run(&mut w);
-        assert!(trace(&w).is_empty());
+        assert_eq!(trace(&w), [] as [&str; 0]);
     }
 
     #[test]
@@ -613,7 +620,7 @@ mod tests {
         let mut w = parallel_world();
         schedule.run_parallel(&mut w);
         let mut t = trace(&w);
-        t.sort();
+        t.sort_unstable();
         assert_eq!(t, vec!["a", "b", "c"], "each system ran exactly once");
     }
 
@@ -774,11 +781,11 @@ mod tests {
         // runs; the hash must be identical every time despite thread timing.
         fn hasher(world: &mut World) -> u64 {
             let mut st = QueryState::<&N>::new();
-            let mut h = 1469598103934665603u64;
+            let mut h = 1_469_598_103_934_665_603_u64;
             for c in world.query(&mut st).chunks() {
                 for n in c {
                     h ^= n.0;
-                    h = h.wrapping_mul(1099511628211);
+                    h = h.wrapping_mul(1_099_511_628_211);
                 }
             }
             h

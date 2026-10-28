@@ -27,7 +27,7 @@ impl Relation for ChildOf {
 
 /// What a relation-pair component id stands for.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) struct RelationTarget {
+pub struct RelationTarget {
     pub relation: ComponentKey,
     pub target: Entity,
 }

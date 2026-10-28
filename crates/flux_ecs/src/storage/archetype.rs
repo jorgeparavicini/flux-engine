@@ -4,10 +4,21 @@ use crate::storage::layout::{ArchetypeLayout, LayoutError};
 use std::collections::HashMap;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
-pub(crate) struct ArchetypeId(pub(crate) u32);
+pub struct ArchetypeId(pub(crate) u32);
+
+impl ArchetypeId {
+    /// The id of the archetype at `index` in creation order.
+    ///
+    /// # Panics
+    ///
+    /// Panics past `u32::MAX` archetypes.
+    pub(crate) fn from_index(index: usize) -> Self {
+        Self(u32::try_from(index).expect("archetype ids fit u32"))
+    }
+}
 
 /// One archetype: the storage for all entities sharing a component signature.
-pub(crate) struct Archetype {
+pub struct Archetype {
     /// Byte map shared by every chunk of this archetype.
     pub layout: ArchetypeLayout,
     /// The chunks holding this archetype's entities.
@@ -49,7 +60,7 @@ impl Archetype {
 
 /// Index of every archetype in a world, keyed by signature.
 #[derive(Default)]
-pub(crate) struct Archetypes {
+pub struct Archetypes {
     list: Vec<Archetype>,
     by_signature: HashMap<Box<[ComponentId]>, ArchetypeId>,
     generation: u32,
@@ -107,19 +118,19 @@ impl Archetypes {
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.list.len()
     }
 
     #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.list.is_empty()
     }
 
     /// Increases exactly when an archetype is created. Compare a remembered
     /// value against the current one to detect archetypes added since.
     #[cfg(test)]
-    pub fn generation(&self) -> u32 {
+    pub const fn generation(&self) -> u32 {
         self.generation
     }
 }
@@ -243,7 +254,7 @@ mod tests {
         let at = arch.get(id);
         assert_eq!(at.signature(), &[a, b]);
         assert!(at.layout.capacity >= 1);
-        assert!(at.chunks.is_empty());
+        assert_eq!(at.chunks, [] as [ChunkId; 0]);
         assert!(at.non_full.is_none());
         assert!(at.edge_add.is_empty());
         assert!(at.edge_remove.is_empty());

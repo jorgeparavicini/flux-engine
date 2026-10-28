@@ -41,6 +41,7 @@ impl Drop for RegionGuard {
     }
 }
 
+#[must_use]
 pub fn get_current_region() -> Region {
     CURRENT_REGION.with(|r| *r.borrow())
 }

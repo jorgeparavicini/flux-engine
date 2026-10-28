@@ -30,12 +30,12 @@ pub const FL_COUNT: usize = 64;
 pub fn mapping(size: u64) -> (usize, usize) {
     assert!(size > 0, "no size class holds empty blocks");
     if size < SL_COUNT as u64 {
-        return (0, size as usize);
+        return (0, class_index(size));
     }
 
     let fl = size.ilog2();
     let sl = (size ^ (1 << fl)) >> (fl - SL_LOG2);
-    (fl as usize, sl as usize)
+    (fl as usize, class_index(sl))
 }
 
 /// The first size class whose every block can hold `size` bytes: rounds
@@ -48,22 +48,27 @@ pub fn mapping(size: u64) -> (usize, usize) {
 pub fn mapping_search(size: u64) -> (usize, usize) {
     assert!(size > 0, "no size class holds empty blocks");
     if size < SL_COUNT as u64 {
-        return (0, size as usize);
+        return (0, class_index(size));
     }
 
     let class_width = 1 << (size.ilog2() - SL_LOG2);
     mapping(size + class_width - 1)
 }
 
+/// A second-level index, always below [`SL_COUNT`], as an array index.
+fn class_index(value: u64) -> usize {
+    usize::try_from(value).expect("second-level indices are below SL_COUNT")
+}
+
 /// The smallest size filed under class `(fl, sl)`: the inverse of
 /// [`mapping`] at class boundaries.
-#[must_use]
-pub const fn class_start(fl: usize, sl: usize) -> u64 {
+#[cfg(test)]
+const fn class_start(fl: usize, sl: usize) -> u64 {
     if fl == 0 {
         return sl as u64;
     }
 
-    (1 << fl) | ((sl as u64) << (fl as u32 - SL_LOG2))
+    (1 << fl) | ((sl as u64) << (fl - SL_LOG2 as usize))
 }
 
 /// A live range handed out by [`Tlsf::alloc`]. Not `Clone`: returning it
@@ -399,11 +404,11 @@ impl Tlsf {
     /// The first non-empty class at or after `(fl, sl)`: the rest of level
     /// `fl` from `sl` up, else the lowest class of the next non-empty level.
     fn find_free_class(&self, fl: usize, sl: usize) -> Option<(usize, usize)> {
-        if let Some(sl) = next_bit_set(u64::from(self.sl_bitmaps[fl]), sl as u32) {
-            return Some((fl, sl as usize));
+        if let Some(sl) = next_bit_set(u64::from(self.sl_bitmaps[fl]), sl) {
+            return Some((fl, sl));
         }
 
-        let fl = next_bit_set(self.fl_bitmap, fl as u32 + 1)? as usize;
+        let fl = next_bit_set(self.fl_bitmap, fl + 1)?;
         Some((fl, self.sl_bitmaps[fl].trailing_zeros() as usize))
     }
 
@@ -522,12 +527,16 @@ impl Tlsf {
 }
 
 #[inline]
-const fn next_bit_set(bits: u64, from: u32) -> Option<u32> {
-    let masked = bits & u64::MAX.unbounded_shl(from);
+/// The index of the lowest set bit of `bits` at or above `from`.
+const fn next_bit_set(bits: u64, from: usize) -> Option<usize> {
+    if from >= u64::BITS as usize {
+        return None;
+    }
+    let masked = bits & (u64::MAX << from);
     if masked == 0 {
         None
     } else {
-        Some(masked.trailing_zeros())
+        Some(masked.trailing_zeros() as usize)
     }
 }
 

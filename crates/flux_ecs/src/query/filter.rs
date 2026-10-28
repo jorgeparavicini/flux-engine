@@ -17,6 +17,7 @@ pub trait QueryFilter {
     fn filter_matches(signature: &[ComponentId], reg: &Registry) -> bool;
 
     #[allow(unused_variables)]
+    #[must_use]
     fn keep_chunk(view: &ChunkView<'_>, last_seen: u64) -> bool {
         true
     }
@@ -202,13 +203,13 @@ mod tests {
         w.spawn((A(1),));
         let mut state = QueryState::<&A, Without<B>>::new();
         assert_eq!(
-            w.query(&mut state).chunks().map(|a| a.len()).sum::<usize>(),
+            w.query(&mut state).chunks().map(<[A]>::len).sum::<usize>(),
             1
         );
 
         w.spawn((A(2), B(0))); // new archetype AFTER first use; filtered out
         w.spawn((A(4),)); // same archetype as the first: no new match entry
-        let rows: usize = w.query(&mut state).chunks().map(|a| a.len()).sum();
+        let rows: usize = w.query(&mut state).chunks().map(<[A]>::len).sum();
         assert_eq!(
             rows, 2,
             "unfiltered rows appear, the filtered archetype never does"

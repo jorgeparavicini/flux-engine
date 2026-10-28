@@ -200,7 +200,7 @@ where
             assert!(
                 !Params::ACCESS.self_conflicting(),
                 "system parameters alias a component mutably"
-            )
+            );
         }
         FunctionSystem {
             func: self,
@@ -414,7 +414,8 @@ mod tests {
                 source.for_each(|a| sum += a.0);
                 sum
             };
-            sink.for_each(|b| b.0 = total as u16);
+            let total = u16::try_from(total).expect("the test sum fits u16");
+            sink.for_each(|b| b.0 = total);
         }
         let mut world = World::new();
         world.spawn((A(3),));

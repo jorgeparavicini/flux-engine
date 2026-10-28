@@ -19,6 +19,7 @@ pub struct RefWorld {
 }
 
 impl RefWorld {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -70,6 +71,7 @@ impl RefWorld {
     }
 
     /// The number of `R` edges from `entity` up to a root.
+    #[must_use]
     pub fn depth<R: Relation>(&self, entity: Entity) -> u32 {
         let mut depth = 0;
         let mut visited = HashSet::new();
@@ -107,37 +109,40 @@ impl RefWorld {
             .is_some()
     }
 
+    #[must_use]
     pub fn related<R: Relation>(&self, entity: Entity) -> Option<Entity> {
         self.relations.get(&entity)?.get(&R::KEY).copied()
     }
 
+    #[must_use]
     pub fn is_alive(&self, entity: Entity) -> bool {
         self.entities.is_alive(entity)
     }
 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.data.len()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
 
     pub fn insert<T: Component>(&mut self, entity: Entity, value: T) -> bool {
-        match self.data.get_mut(&entity) {
-            Some(bag) => {
-                bag.insert(TypeId::of::<T>(), Box::new(value));
-                true
-            }
-            None => false,
-        }
+        let Some(bag) = self.data.get_mut(&entity) else {
+            return false;
+        };
+        bag.insert(TypeId::of::<T>(), Box::new(value));
+        true
     }
 
     pub fn remove<T: Component>(&mut self, entity: Entity) -> Option<T> {
         let boxed = self.data.get_mut(&entity)?.remove(&TypeId::of::<T>())?;
-        Some(*boxed.downcast::<T>().expect("keyed by TypeId"))
+        boxed.downcast::<T>().ok().map(|value| *value)
     }
 
+    #[must_use]
     pub fn get<T: Component>(&self, entity: Entity) -> Option<&T> {
         self.data
             .get(&entity)?
@@ -152,16 +157,19 @@ impl RefWorld {
             .downcast_mut()
     }
 
+    #[must_use]
     pub fn has<T: Component>(&self, entity: Entity) -> bool {
         self.get::<T>(entity).is_some()
     }
 
+    #[must_use]
     pub fn entities(&self) -> Vec<Entity> {
         let mut entities = self.data.keys().copied().collect::<Vec<_>>();
         entities.sort();
         entities
     }
 
+    #[must_use]
     pub fn entities_with<T: Component>(&self) -> Vec<Entity> {
         let mut entities = self
             .data
@@ -231,7 +239,7 @@ mod tests {
         let w = RefWorld::new();
         assert_eq!(w.len(), 0);
         assert!(w.is_empty());
-        assert!(w.entities().is_empty());
+        assert_eq!(w.entities(), [] as [Entity; 0]);
         let d = RefWorld::default();
         assert!(d.is_empty());
     }
@@ -255,7 +263,7 @@ mod tests {
         assert!(!w.is_alive(e));
         assert_eq!(w.len(), 0);
         assert!(!w.despawn(e), "second despawn is a no-op");
-        assert!(w.entities().is_empty());
+        assert_eq!(w.entities(), [] as [Entity; 0]);
     }
 
     #[test]
@@ -530,24 +538,24 @@ mod tests {
 
     #[test]
     fn entities_with_filters_by_component_and_is_sorted() {
-        let mut w = RefWorld::new();
-        let a = w.spawn();
-        let b = w.spawn();
-        let c = w.spawn();
-        let d = w.spawn();
-        w.insert(a, Pos(0, 0));
-        w.insert(c, Pos(0, 0));
-        w.insert(c, Vel(0));
-        w.insert(d, Vel(0));
-        assert_eq!(w.entities_with::<Pos>(), vec![a, c]);
-        assert_eq!(w.entities_with::<Vel>(), vec![c, d]);
-        assert!(w.entities_with::<Marker>().is_empty());
+        let mut world = RefWorld::new();
+        let a = world.spawn();
+        let b = world.spawn();
+        let c = world.spawn();
+        let d = world.spawn();
+        world.insert(a, Pos(0, 0));
+        world.insert(c, Pos(0, 0));
+        world.insert(c, Vel(0));
+        world.insert(d, Vel(0));
+        assert_eq!(world.entities_with::<Pos>(), vec![a, c]);
+        assert_eq!(world.entities_with::<Vel>(), vec![c, d]);
+        assert_eq!(world.entities_with::<Marker>(), [] as [Entity; 0]);
         let _ = b;
 
-        w.remove::<Pos>(c);
-        assert_eq!(w.entities_with::<Pos>(), vec![a]);
-        w.despawn(d);
-        assert_eq!(w.entities_with::<Vel>(), vec![c]);
+        world.remove::<Pos>(c);
+        assert_eq!(world.entities_with::<Pos>(), vec![a]);
+        world.despawn(d);
+        assert_eq!(world.entities_with::<Vel>(), vec![c]);
     }
 
     // ------------------------------------------------------------- invariants
@@ -582,8 +590,8 @@ mod tests {
             let mut w = RefWorld::new();
             let mut log: Vec<Entity> = Vec::new();
             let mut live: HashSet<Entity> = HashSet::new();
-            let mut pos: HashMap<Entity, i32> = Default::default();
-            let mut vel: HashMap<Entity, i32> = Default::default();
+            let mut pos: HashMap<Entity, i32> = HashMap::new();
+            let mut vel: HashMap<Entity, i32> = HashMap::new();
 
             for op in ops {
                 let pick = |i: usize, log: &Vec<Entity>| log.get(i % log.len().max(1)).copied();

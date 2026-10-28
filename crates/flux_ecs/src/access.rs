@@ -9,7 +9,7 @@ pub struct AccessTerm {
 
 impl AccessTerm {
     /// Placeholder for unused list slots; never read.
-    const FILLER: AccessTerm = AccessTerm {
+    const FILLER: Self = Self {
         key: ComponentKey::from_path(""),
         write: false,
     };
@@ -37,11 +37,13 @@ impl AccessList {
     };
 
     /// A list with one read of `key`.
+    #[must_use]
     pub const fn read(key: ComponentKey) -> Self {
         Self::single(key, false)
     }
 
     /// A list with one write of `key`.
+    #[must_use]
     pub const fn write(key: ComponentKey) -> Self {
         Self::single(key, true)
     }
@@ -59,6 +61,7 @@ impl AccessList {
     ///
     /// If the combined length exceeds the fixed capacity. In const context this
     /// is a compile error.
+    #[must_use]
     pub const fn concat(self, other: Self) -> Self {
         assert!(
             self.len + other.len <= MAX_ACCESS,
@@ -75,6 +78,7 @@ impl AccessList {
     }
 
     /// Whether any two of this list's own terms conflict.
+    #[must_use]
     pub const fn self_conflicting(&self) -> bool {
         let mut i = 0;
         while i < self.len {
@@ -91,6 +95,7 @@ impl AccessList {
     }
 
     /// Whether any term of `self` conflicts with any term of `other`.
+    #[must_use]
     pub const fn conflicts_with(&self, other: &Self) -> bool {
         let mut i = 0;
         while i < self.len {
@@ -110,13 +115,16 @@ impl AccessList {
         a.key == b.key && (a.write || b.write)
     }
 
+    #[must_use]
     pub const fn len(&self) -> usize {
         self.len
     }
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
     /// The live terms.
+    #[must_use]
     pub const fn terms(&self) -> &[AccessTerm] {
         self.terms.split_at(self.len).0
     }

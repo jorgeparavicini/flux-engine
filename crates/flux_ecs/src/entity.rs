@@ -8,19 +8,19 @@ pub struct Entity {
 
 impl Entity {
     /// The entity a fresh slot at `index` will produce: generation 1.
-    pub(crate) fn fresh(index: u32) -> Entity {
-        Entity {
+    pub(crate) const fn fresh(index: u32) -> Self {
+        Self {
             index,
             generation: NonZeroU32::MIN,
         }
     }
 
-    pub(crate) const fn index(&self) -> u32 {
+    pub(crate) const fn index(self) -> u32 {
         self.index
     }
 }
 
-pub(crate) struct EntitySlot {
+pub struct EntitySlot {
     /// Odd while the slot is alive, even while dead; compared against the
     /// handle's generation to detect staleness.
     pub generation: NonZeroU32,
@@ -39,10 +39,16 @@ pub struct Entities {
 }
 
 impl Entities {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// A fresh entity, reusing a dead slot when one is free.
+    ///
+    /// # Panics
+    ///
+    /// Panics when every one of the `u32::MAX` entity indices is in use.
     pub fn alloc(&mut self) -> Entity {
         if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
@@ -89,6 +95,7 @@ impl Entities {
         }
     }
 
+    #[must_use]
     pub fn is_alive(&self, entity: Entity) -> bool {
         self.slot(entity).is_some()
     }
@@ -166,7 +173,7 @@ impl Entities {
     }
 
     /// Number of live entities.
-    pub(crate) fn live_count(&self) -> usize {
+    pub(crate) const fn live_count(&self) -> usize {
         self.slots.len() - self.free.len()
     }
 

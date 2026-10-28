@@ -14,6 +14,17 @@ struct Position([f32; 4]);
 #[derive(Component)]
 struct Velocity([f32; 4]);
 
+/// An arbitrary starting position for entity `i`; the values do not affect
+/// the work measured.
+fn position(i: u64) -> f32 {
+    f32::from(u16::try_from(i % 1024).expect("below 1024"))
+}
+
+/// One of seven velocities, cycling with `i`.
+fn velocity(i: u64) -> f32 {
+    f32::from(u8::try_from(i % 7).expect("below 7"))
+}
+
 /// Non-trivial per-row work so the split has something to amortize over.
 #[inline]
 fn integrate(p: &mut Position, v: &Velocity) {
@@ -30,8 +41,7 @@ fn integrate(p: &mut Position, v: &Velocity) {
 fn scaling(c: &mut Criterion) {
     let mut world = World::new();
     for i in 0..N {
-        let f = i as f32;
-        world.spawn((Position([f; 4]), Velocity([(i % 7) as f32; 4])));
+        world.spawn((Position([position(i); 4]), Velocity([velocity(i); 4])));
     }
     let mut serial_state = QueryState::<(&mut Position, &Velocity)>::new();
     let mut par_state = QueryState::<(&mut Position, &Velocity)>::new();

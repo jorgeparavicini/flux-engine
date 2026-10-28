@@ -27,7 +27,7 @@ impl Vertex for CoolVertex {
         let color_attribute = VertexAttribute {
             location: 1,
             format: Float32x3,
-            offset: size_of::<[f32; 3]>() as u32,
+            offset: u32::try_from(size_of::<[f32; 3]>()).expect("a vertex field offset fits u32"),
         };
 
         VertexLayout {
@@ -126,7 +126,8 @@ fn upload_mesh(
             )?;
             Some(IndexBuffer {
                 buffer,
-                count: indices.len() as u32,
+                count: u32::try_from(indices.len())
+                    .expect("index buffers hold at most u32::MAX indices"),
             })
         }
         _ => None,
@@ -134,7 +135,8 @@ fn upload_mesh(
 
     Ok(VulkanMesh {
         vertex_buffer,
-        vertex_count: mesh.vertices.len() as u32,
+        vertex_count: u32::try_from(mesh.vertices.len())
+            .expect("draws address at most u32::MAX vertices"),
         indices,
     })
 }

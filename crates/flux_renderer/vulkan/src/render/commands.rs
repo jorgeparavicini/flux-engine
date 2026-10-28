@@ -72,7 +72,9 @@ pub fn create_command_buffer(
     let allocate_info = vk::CommandBufferAllocateInfo::default()
         .command_pool(command_pools.graphics)
         .level(vk::CommandBufferLevel::PRIMARY)
-        .command_buffer_count(presenter.image_count() as u32);
+        .command_buffer_count(
+            u32::try_from(presenter.image_count()).expect("Vulkan counts swapchain images in u32"),
+        );
 
     let command_buffers = unsafe { device.allocate_command_buffers(&allocate_info)? };
     for (i, buffer) in command_buffers.iter().enumerate() {

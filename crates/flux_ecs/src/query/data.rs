@@ -91,7 +91,7 @@ pub unsafe trait QueryData {
         unsafe { Self::fetch(view, plan, grant) }
     }
 
-    fn row<'w, 'a>(columns: &'a mut Self::Columns<'w>, row: usize) -> Self::Item<'a>;
+    fn row<'a>(columns: &'a mut Self::Columns<'_>, row: usize) -> Self::Item<'a>;
 
     /// Combined enabled mask over `view` for this data's toggleable
     /// components. `None` means every row is enabled; otherwise a set bit
@@ -160,7 +160,7 @@ unsafe impl<T: Component> QueryData for &T {
         unsafe { ops::column::<T>(view.chunks, view.layout, view.reg, view.chunk, plan, grant) }
     }
 
-    fn row<'w, 'a>(columns: &'a mut Self::Columns<'w>, row: usize) -> Self::Item<'a> {
+    fn row<'a>(columns: &'a mut Self::Columns<'_>, row: usize) -> Self::Item<'a> {
         &columns[row]
     }
 
@@ -191,7 +191,7 @@ unsafe impl<T: Component> QueryData for &mut T {
         unsafe { ops::column_mut(view.chunks, view.layout, view.reg, view.chunk, plan, grant) }
     }
 
-    fn row<'w, 'a>(columns: &'a mut Self::Columns<'w>, row: usize) -> Self::Item<'a> {
+    fn row<'a>(columns: &'a mut Self::Columns<'_>, row: usize) -> Self::Item<'a> {
         &mut columns[row]
     }
 
@@ -203,9 +203,9 @@ unsafe impl<T: Component> QueryData for &mut T {
 /// Yields the entity ids of each row; declares no component access.
 unsafe impl QueryData for Entity {
     const ACCESS: AccessList = AccessList::EMPTY;
-    type Columns<'w> = &'w [Entity];
+    type Columns<'w> = &'w [Self];
     type Plan = ();
-    type Item<'a> = Entity;
+    type Item<'a> = Self;
 
     fn matches(_signature: &[ComponentId], _reg: &Registry) -> bool {
         true
@@ -223,7 +223,7 @@ unsafe impl QueryData for Entity {
         unsafe { Some(ops::entity_column(view.chunks, view.layout, view.chunk)) }
     }
 
-    fn row<'w, 'a>(columns: &'a mut Self::Columns<'w>, row: usize) -> Self::Item<'a> {
+    fn row<'a>(columns: &'a mut Self::Columns<'_>, row: usize) -> Self::Item<'a> {
         columns[row]
     }
 }
@@ -262,7 +262,7 @@ unsafe impl<R: Relation> QueryData for Related<R> {
         Some(plan)
     }
 
-    fn row<'w, 'a>(columns: &'a mut Self::Columns<'w>, _row: usize) -> Self::Item<'a> {
+    fn row<'a>(columns: &'a mut Self::Columns<'_>, _row: usize) -> Self::Item<'a> {
         *columns
     }
 }
@@ -306,7 +306,7 @@ unsafe impl<T: Component> QueryData for Option<&T> {
         }
     }
 
-    fn row<'w, 'a>(columns: &'a mut Self::Columns<'w>, row: usize) -> Self::Item<'a> {
+    fn row<'a>(columns: &'a mut Self::Columns<'_>, row: usize) -> Self::Item<'a> {
         columns.map(|col| &col[row])
     }
 }
@@ -342,7 +342,7 @@ macro_rules! tuple_query_data {
             }
 
             #[allow(non_snake_case)]
-            fn row<'w, 'a>(columns: &'a mut Self::Columns<'w>, row: usize) -> Self::Item<'a> {
+            fn row<'a>(columns: &'a mut Self::Columns<'_>, row: usize) -> Self::Item<'a> {
                 let ($($t,)+) = columns;
                 ($($t::row($t, row),)+)
             }
@@ -413,12 +413,12 @@ mod tests {
     }
 
     impl Bench {
-        fn new(n: u64) -> Self {
+        fn new(count: u64) -> Self {
             let mut reg = Registry::new();
             let a = reg.register::<A>();
             let b = reg.register::<B>();
-            let m = reg.register::<Marker>();
-            let mut ids = vec![a, b, m];
+            let marker = reg.register::<Marker>();
+            let mut ids = vec![a, b, marker];
             ids.sort();
             let mut arch = Archetype::new(&ids, &reg).unwrap();
             let mut chunks = Chunks::default();
@@ -431,35 +431,35 @@ mod tests {
                 sig.iter().position(|c| *c == b).unwrap(),
             );
             let mut entities = Vec::new();
-            for i in 0..n {
-                let e = slots.alloc();
-                let (c, row) = unsafe {
-                    ops::alloc_row(&mut arch, ArchetypeId(0), &mut chunks, &mut alloc, e)
+            for i in 0..count {
+                let entity = slots.alloc();
+                let (row_chunk, row) = unsafe {
+                    ops::alloc_row(&mut arch, ArchetypeId(0), &mut chunks, &mut alloc, entity)
                 };
-                chunk = c;
+                chunk = row_chunk;
                 unsafe {
                     let av = A(i);
                     ops::write_component(
                         &chunks,
                         &arch.layout,
                         &reg,
-                        c,
+                        row_chunk,
                         a_col,
                         row,
                         (&raw const av).cast(),
                     );
-                    let bv = B(i as u16);
+                    let bv = B(u16::try_from(i).expect("fixture rows fit u16"));
                     ops::write_component(
                         &chunks,
                         &arch.layout,
                         &reg,
-                        c,
+                        row_chunk,
                         b_col,
                         row,
                         (&raw const bv).cast(),
                     );
                 }
-                entities.push(e);
+                entities.push(entity);
             }
             Self {
                 reg,
@@ -480,7 +480,7 @@ mod tests {
             }
         }
 
-        fn grant_for<D: QueryData>(&self) -> AccessGrant {
+        fn grant_for<D: QueryData>() -> AccessGrant {
             AccessGrant::new(D::ACCESS)
         }
     }
@@ -585,7 +585,7 @@ mod tests {
     #[test]
     fn fetching_reads_the_stored_values() {
         let bench = Bench::new(5);
-        let mut grant = bench.grant_for::<(&A, &B)>();
+        let mut grant = Bench::grant_for::<(&A, &B)>();
         let (a, b) = unsafe { <(&A, &B) as QueryData>::columns(&bench.view(), &mut grant) }
             .expect("grant covers the tuple");
         assert_eq!(a.len(), 5);
@@ -597,16 +597,16 @@ mod tests {
     #[test]
     fn mutable_fetch_writes_land_in_storage() {
         let bench = Bench::new(3);
-        let mut grant = bench.grant_for::<(&mut A, &B)>();
+        let mut grant = Bench::grant_for::<(&mut A, &B)>();
         {
             let (a, b) = unsafe { <(&mut A, &B) as QueryData>::columns(&bench.view(), &mut grant) }
                 .expect("granted");
             for (av, bv) in a.iter_mut().zip(b.iter()) {
-                av.0 += bv.0 as u64 * 100;
+                av.0 += u64::from(bv.0) * 100;
             }
         }
         grant.release_chunk(bench.chunk);
-        let mut read = bench.grant_for::<&A>();
+        let mut read = Bench::grant_for::<&A>();
         let a = unsafe { <&A as QueryData>::columns(&bench.view(), &mut read) }.unwrap();
         assert_eq!(a[2], A(2 + 200));
     }
@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn entity_columns_yield_the_ids() {
         let bench = Bench::new(4);
-        let mut grant = bench.grant_for::<(Entity, &A)>();
+        let mut grant = Bench::grant_for::<(Entity, &A)>();
         let (entities, a) =
             unsafe { <(Entity, &A) as QueryData>::columns(&bench.view(), &mut grant) }
                 .expect("granted");
@@ -655,7 +655,7 @@ mod tests {
     #[test]
     fn zst_columns_fetch_as_full_length_slices() {
         let bench = Bench::new(3);
-        let mut grant = bench.grant_for::<&Marker>();
+        let mut grant = Bench::grant_for::<&Marker>();
         let markers =
             unsafe { <&Marker as QueryData>::columns(&bench.view(), &mut grant) }.expect("granted");
         assert_eq!(markers.len(), 3);
@@ -680,7 +680,7 @@ mod tests {
     #[cfg(debug_assertions)]
     fn second_mutable_fetch_of_a_chunk_is_denied_until_release() {
         let bench = Bench::new(1);
-        let mut grant = bench.grant_for::<&mut A>();
+        let mut grant = Bench::grant_for::<&mut A>();
         let first = unsafe { <&mut A as QueryData>::columns(&bench.view(), &mut grant) };
         assert!(first.is_some());
         let second = unsafe { <&mut A as QueryData>::columns(&bench.view(), &mut grant) };

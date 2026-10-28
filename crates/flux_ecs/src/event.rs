@@ -15,7 +15,7 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One event type's buffer: the retained events plus every reader's cursor.
-pub(crate) struct EventStore<E> {
+pub struct EventStore<E> {
     events: VecDeque<E>,
     /// Sequence number of `events.front()`.
     start: u64,
@@ -67,7 +67,8 @@ impl<E> EventStore<E> {
     /// The events reader `id` has not yet seen, advancing its cursor past them.
     fn read(&self, id: usize) -> impl Iterator<Item = &E> {
         let cursor = &self.cursors[id];
-        let from = (cursor.load(Ordering::Relaxed) - self.start) as usize;
+        let from = usize::try_from(cursor.load(Ordering::Relaxed) - self.start)
+            .expect("buffered events fit in memory");
         cursor.store(self.next_seq(), Ordering::Relaxed);
         self.events.iter().skip(from)
     }
@@ -75,7 +76,7 @@ impl<E> EventStore<E> {
 
 /// Per-world set of event buffers, keyed by event type.
 #[derive(Default)]
-pub(crate) struct EventRegistry {
+pub struct EventRegistry {
     stores: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
 }
 

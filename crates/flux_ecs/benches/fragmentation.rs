@@ -35,13 +35,25 @@ macro_rules! markers {
 }
 markers!(M0, M1, M2, M3, M4, M5, M6, M7, M8);
 
+/// An arbitrary starting position for entity `i`; the values do not affect
+/// the work measured.
+fn position(i: u64) -> f32 {
+    f32::from(u16::try_from(i % 1024).expect("below 1024"))
+}
+
+/// One of seven velocities, cycling with `i`.
+fn velocity(i: u64) -> f32 {
+    f32::from(u8::try_from(i % 7).expect("below 7"))
+}
+
 fn fragmentation(c: &mut Criterion) {
     let mut group = c.benchmark_group("query/fragmented_iter_100k");
     for archetypes in [1u32, 8, 64, 512] {
         let mut world = World::new();
         for i in 0..N {
-            let e = world.spawn((Position(i as f32), Velocity((i % 7) as f32)));
-            add_markers(&mut world, e, (i as u32) % archetypes);
+            let e = world.spawn((Position(position(i)), Velocity(velocity(i))));
+            let i = u32::try_from(i).expect("N fits u32");
+            add_markers(&mut world, e, i % archetypes);
         }
         let mut state = QueryState::<(&mut Position, &Velocity)>::new();
         let dt = 1.0 / 60.0_f32;
@@ -52,7 +64,7 @@ fn fragmentation(c: &mut Criterion) {
                 b.iter(|| {
                     for (pos, vel) in world.query(&mut state).chunks() {
                         for (p, v) in pos.iter_mut().zip(vel.iter()) {
-                            p.0 += v.0 * dt;
+                            p.0 = f32::mul_add(v.0, dt, p.0);
                         }
                     }
                     black_box(&world);

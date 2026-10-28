@@ -20,9 +20,10 @@ pub enum MemoryUsage {
     Readback,
 }
 
-/// How a resource arranges its memory, as far as its neighbors in a shared
-/// block are concerned. `bufferImageGranularity` constrains only linear and
-/// optimal resources sitting side by side, so pools never mix the two.
+/// How a resource arranges its memory, as seen by its neighbors in a block.
+///
+/// `bufferImageGranularity` constrains only linear and optimal resources
+/// sitting side by side, so pools never mix the two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceLayout {
     /// Buffers and linear-tiled images.
@@ -73,6 +74,12 @@ unsafe impl Sync for Allocation {}
 
 /// An allocation strategy: hands out and takes back GPU memory.
 pub trait GpuAllocator {
+    /// Hands out memory serving `request`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no memory type suits the request or the device is out of
+    /// memory.
     fn alloc(&mut self, request: &AllocRequest) -> Result<Allocation, RendererError>;
 
     /// # Safety
@@ -136,7 +143,7 @@ fn first_matching_type(
         .find(|(index, memory_type)| {
             memory_type_bits & (1 << index) != 0 && memory_type.property_flags.contains(wanted)
         })
-        .map(|(index, _)| index as u32)
+        .map(|(index, _)| u32::try_from(index).expect("at most 32 memory types"))
 }
 
 #[cfg(test)]

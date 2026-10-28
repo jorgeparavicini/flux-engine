@@ -28,9 +28,10 @@ impl ComponentKey {
     /// no generic arguments. `#[derive(Component)]` produces this form via
     /// `concat!(module_path!(), "::", "TypeName")`; manual `Component`
     /// implementations must use the same form.
+    #[must_use]
     pub const fn from_path(path: &str) -> Self {
-        const FNV_OFFSET_BASIS: u128 = 0x6c62272e07bb014262b821756295c58d;
-        const FNV_PRIME: u128 = 0x0000000001000000000000000000013B;
+        const FNV_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+        const FNV_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013B;
         let mut hash = FNV_OFFSET_BASIS;
         let bytes = path.as_bytes();
         let mut index = 0;
@@ -105,9 +106,9 @@ mod tests {
     use std::mem::size_of;
 
     // Published FNV-1a 128-bit test vectors (from the FNV reference test suite).
-    const FNV_OFFSET_BASIS: u128 = 0x6c62272e07bb014262b821756295c58d;
-    const FNV_A: u128 = 0xd228cb696f1a8caf78912b704e4a8964;
-    const FNV_FOOBAR: u128 = 0x343e1662793c64bf6f0d3597ba446f18;
+    const FNV_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const FNV_A: u128 = 0xd228_cb69_6f1a_8caf_7891_2b70_4e4a_8964;
+    const FNV_FOOBAR: u128 = 0x343e_1662_793c_64bf_6f0d_3597_ba44_6f18;
 
     #[test]
     fn key_is_16_bytes() {

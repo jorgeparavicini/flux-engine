@@ -28,6 +28,7 @@ impl<D: QueryData, F: QueryFilter> Default for QueryState<D, F> {
 
 impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// Creates a state with no cached matches.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -35,7 +36,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// Appends archetypes created since the last refresh that `D` matches.
     pub(crate) fn refresh(&mut self, archetypes: &Archetypes, reg: &Registry) {
         for index in self.seen..archetypes.len() {
-            let id = ArchetypeId(index as u32);
+            let id = ArchetypeId::from_index(index);
             let signature = archetypes.get(id).signature();
             if D::matches(signature, reg) && F::filter_matches(signature, reg) {
                 self.matched.push(id);
@@ -49,7 +50,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         &self.matched
     }
 
-    pub(crate) fn advance_cursor(&mut self, version: u64) -> u64 {
+    pub(crate) const fn advance_cursor(&mut self, version: u64) -> u64 {
         std::mem::replace(&mut self.last_seen, version)
     }
 }
@@ -155,9 +156,9 @@ mod tests {
             .sum();
         assert_eq!(a_sum, 3, "&A sees both archetypes containing A");
 
-        let mut ab_state = QueryState::<(&A, &B)>::new();
+        let mut pair_state = QueryState::<(&A, &B)>::new();
         let mut pairs = Vec::new();
-        for (a, b) in world.query(&mut ab_state).chunks() {
+        for (a, b) in world.query(&mut pair_state).chunks() {
             for (av, bv) in a.iter().zip(b.iter()) {
                 pairs.push((av.0, bv.0));
             }
@@ -181,7 +182,7 @@ mod tests {
             .chunks()
             .flat_map(|a| a.iter().map(|v| v.0).collect::<Vec<_>>())
             .collect();
-        seen.sort();
+        seen.sort_unstable();
         assert_eq!(
             seen,
             (0..300).collect::<Vec<_>>(),
@@ -193,12 +194,12 @@ mod tests {
     fn mutable_query_updates_every_matched_row() {
         let mut world = World::new();
         for i in 0..10u64 {
-            world.spawn((A(i), B(i as u16)));
+            world.spawn((A(i), B(u16::try_from(i).expect("fixture rows fit u16"))));
         }
         let mut w_state = QueryState::<(&mut A, &B)>::new();
         for (a, b) in world.query(&mut w_state).chunks() {
             for (av, bv) in a.iter_mut().zip(b.iter()) {
-                av.0 += 1000 * bv.0 as u64;
+                av.0 += 1000 * u64::from(bv.0);
             }
         }
         let mut r_state = QueryState::<&A>::new();

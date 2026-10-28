@@ -34,7 +34,7 @@ impl TrackedAllocator {
         }
     }
 
-    fn region_to_index(region: Region) -> usize {
+    const fn region_to_index(region: Region) -> usize {
         match region {
             Region::Graphics => 0,
             Region::Physics => 1,
@@ -58,19 +58,23 @@ impl TrackedAllocator {
 
 unsafe impl GlobalAlloc for TrackedAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let index = Self::region_to_index(get_current_region());
-        self.allocations[index].fetch_add(1, Ordering::SeqCst);
-        self.allocated_bytes[index].fetch_add(layout.size(), Ordering::SeqCst);
+        unsafe {
+            let index = Self::region_to_index(get_current_region());
+            self.allocations[index].fetch_add(1, Ordering::SeqCst);
+            self.allocated_bytes[index].fetch_add(layout.size(), Ordering::SeqCst);
 
-        System.alloc(layout)
+            System.alloc(layout)
+        }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let index = Self::region_to_index(get_current_region());
-        self.allocations[index].fetch_sub(1, Ordering::SeqCst);
-        self.allocated_bytes[index].fetch_sub(layout.size(), Ordering::SeqCst);
+        unsafe {
+            let index = Self::region_to_index(get_current_region());
+            self.allocations[index].fetch_sub(1, Ordering::SeqCst);
+            self.allocated_bytes[index].fetch_sub(layout.size(), Ordering::SeqCst);
 
-        System.dealloc(ptr, layout);
+            System.dealloc(ptr, layout);
+        }
     }
 }
 
@@ -86,6 +90,7 @@ mod tests {
         let _region_guard = crate::RegionGuard::new(Region::Graphics);
         let mut vec = Vec::<i32>::new();
         vec.push(1);
+        std::hint::black_box(&vec);
 
         assert_eq!(ALLOCATOR.get_count(Region::Graphics), allocation_count + 1);
     }

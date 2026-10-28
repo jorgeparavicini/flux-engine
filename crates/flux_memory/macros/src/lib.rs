@@ -14,7 +14,7 @@ struct RegionExpr {
 
 impl Parse for RegionExpr {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        Ok(RegionExpr {
+        Ok(Self {
             path: input.parse()?,
         })
     }
@@ -70,7 +70,7 @@ pub fn memory_region(attr: TokenStream, item: TokenStream) -> TokenStream {
     if let Ok(mut module) = syn::parse::<ItemMod>(item.clone()) {
         if let Some((_, ref mut items)) = module.content {
             let mut visitor = RegionVisitor {
-                region: region.path.clone(),
+                region: region.path,
             };
 
             for item in items.iter_mut() {

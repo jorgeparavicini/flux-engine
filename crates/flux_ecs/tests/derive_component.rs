@@ -62,7 +62,7 @@ mod elsewhere {
     use flux_ecs::{Component, ComponentKey};
 
     /// Reads a KEY from a different module than the one that defined it.
-    pub fn position_key_seen_from_here() -> ComponentKey {
+    pub const fn position_key_seen_from_here() -> ComponentKey {
         super::Position::KEY
     }
 }

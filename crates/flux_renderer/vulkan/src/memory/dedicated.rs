@@ -13,8 +13,9 @@ use crate::memory::allocator::{
     AllocRequest, Allocation, AllocationSource, GpuAllocator, memory_type_for,
 };
 
-/// Allocates one device-memory object per request. Host-visible allocations
-/// are mapped once, persistently. Every allocation must come back through
+/// Allocates one device-memory object per request.
+///
+/// Host-visible allocations are mapped once, persistently. Every allocation must come back through
 /// [`GpuAllocator::free`]; dropping the allocator with live allocations
 /// leaks them and logs how many.
 pub struct DedicatedAllocator {
@@ -26,6 +27,7 @@ pub struct DedicatedAllocator {
 }
 
 impl DedicatedAllocator {
+    #[must_use]
     pub fn new(device: &RenderDevice) -> Self {
         Self {
             device: device.raw_clone(),

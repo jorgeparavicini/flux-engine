@@ -18,17 +18,17 @@ struct Vertex {
 
 #[derive(flux_ecs::Component)]
 pub struct Pipeline {
-    pub pipeline: vk::Pipeline,
+    pub raw: vk::Pipeline,
     // TODO: Not sure if this belongs here
     pub descriptor_set_layout: vk::DescriptorSetLayout,
-    pub pipeline_layout: vk::PipelineLayout,
+    pub layout: vk::PipelineLayout,
 }
 
 impl Deref for Pipeline {
     type Target = vk::Pipeline;
 
     fn deref(&self) -> &Self::Target {
-        &self.pipeline
+        &self.raw
     }
 }
 
@@ -58,7 +58,7 @@ pub fn create_pipeline(
 
     let vertex_binding_descriptions = [vk::VertexInputBindingDescription::default()
         .binding(0)
-        .stride(size_of::<[f32; 6]>() as u32)
+        .stride(u32::try_from(size_of::<[f32; 6]>()).expect("a vertex stride fits u32"))
         .input_rate(vk::VertexInputRate::VERTEX)];
 
     let vertex_attribute_descriptions = [
@@ -73,7 +73,7 @@ pub fn create_pipeline(
             .binding(0)
             .location(1)
             .format(vk::Format::R32G32B32_SFLOAT)
-            .offset(size_of::<[f32; 3]>() as u32),
+            .offset(u32::try_from(size_of::<[f32; 3]>()).expect("a vertex field offset fits u32")),
     ];
 
     let vertex_input_info = vk::PipelineVertexInputStateCreateInfo::default()
@@ -208,9 +208,9 @@ pub fn create_pipeline(
         .set_name(descriptor_set_layout, "forward descriptor set layout");
 
     let pipeline = Pipeline {
-        pipeline: pipelines[0],
+        raw: pipelines[0],
         descriptor_set_layout,
-        pipeline_layout,
+        layout: pipeline_layout,
     };
 
     commands.insert_singleton(pipeline);
@@ -234,14 +234,12 @@ pub fn destroy_pipeline(
     device: Single<&RenderDevice>,
     pipeline: Single<&Pipeline>,
     mut commands: Commands,
-) -> Result<(), vk::Result> {
+) {
     unsafe {
-        device.destroy_pipeline(pipeline.pipeline, None);
+        device.destroy_pipeline(pipeline.raw, None);
         device.destroy_descriptor_set_layout(pipeline.descriptor_set_layout, None);
-        device.destroy_pipeline_layout(pipeline.pipeline_layout, None);
+        device.destroy_pipeline_layout(pipeline.layout, None);
     }
 
     commands.remove_singleton::<Pipeline>();
-
-    Ok(())
 }

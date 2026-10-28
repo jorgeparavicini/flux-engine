@@ -128,7 +128,7 @@ fn destroy_swapchain(swapchain: Single<&Swapchain>, mut commands: Commands) {
     commands.remove_singleton::<Swapchain>();
 }
 
-fn failing_system(_device: Single<&Device>) -> Result<(), MockVkError> {
+const fn failing_system(_device: Single<&Device>) -> Result<(), MockVkError> {
     Err(MockVkError)
 }
 
@@ -275,7 +275,11 @@ fn derived_parameter_structs_behave_like_flat_ones() {
     schedule.run(&mut world);
     assert_eq!(world.singleton::<SyncObjects>().unwrap().frames_rendered, 2);
     let mut meshes = flux_ecs::QueryState::<&VulkanMesh>::new();
-    let n: usize = world.query(&mut meshes).chunks().map(|m| m.len()).sum();
+    let n: usize = world
+        .query(&mut meshes)
+        .chunks()
+        .map(<[VulkanMesh]>::len)
+        .sum();
     assert_eq!(
         n, 2,
         "deferred spawns from the derived Commands field applied"
@@ -303,6 +307,7 @@ fn grouped_parameters_behave_like_flat_ones() {
 
 #[test]
 fn commands_apply_after_the_system_not_during() {
+    const C: SystemLabel = SystemLabel("creates");
     fn creates(mut commands: Commands) {
         commands.insert_singleton(Device(7));
     }
@@ -311,7 +316,6 @@ fn commands_apply_after_the_system_not_during() {
     }
     let mut world = World::new();
     let mut schedule = Schedule::new();
-    const C: SystemLabel = SystemLabel("creates");
     schedule.add(creates).label(C);
     schedule.add(observes).after(C);
     schedule.run(&mut world);
@@ -320,6 +324,7 @@ fn commands_apply_after_the_system_not_during() {
 
 #[test]
 fn command_spawns_become_visible_to_later_systems() {
+    const S: SystemLabel = SystemLabel("spawner");
     fn spawner(mut commands: Commands) {
         commands.spawn((VulkanMesh(1),));
         commands.spawn((VulkanMesh(2),));
@@ -331,7 +336,6 @@ fn command_spawns_become_visible_to_later_systems() {
     }
     let mut world = World::new();
     world.insert_singleton(Device(0));
-    const S: SystemLabel = SystemLabel("spawner");
     let mut schedule = Schedule::new();
     schedule.add(spawner).label(S);
     schedule.add(counter).after(S);
@@ -398,6 +402,9 @@ fn reserved_spawns_survive_interleaved_frees() {
 
 #[test]
 fn a_failed_systems_commands_are_discarded() {
+    fn succeeds(mut commands: Commands) {
+        commands.insert_singleton(Device(2));
+    }
     fn tries(mut commands: Commands) -> Result<(), MockVkError> {
         commands.insert_singleton(Device(1));
         commands.spawn((VulkanMesh(1),));
@@ -416,9 +423,6 @@ fn a_failed_systems_commands_are_discarded() {
     assert_eq!(world.len(), 0, "no spawns from the failed run");
 
     // the queue is empty: a later successful run applies only its own work
-    fn succeeds(mut commands: Commands) {
-        commands.insert_singleton(Device(2));
-    }
     let mut ok = flux_ecs::IntoSystem::into_system(succeeds);
     ok.run(&mut world);
     assert_eq!(world.singleton::<Device>(), Some(&Device(2)));

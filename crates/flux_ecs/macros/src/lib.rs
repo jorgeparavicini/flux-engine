@@ -131,19 +131,10 @@ pub fn derive_system_param(input: TokenStream) -> TokenStream {
             .into();
     };
 
-    /// Rewrites every lifetime in a type to `'static`: parameter access,
-    /// state, and initialization are lifetime-independent.
-    struct Erase;
-    impl syn::visit_mut::VisitMut for Erase {
-        fn visit_lifetime_mut(&mut self, lifetime: &mut syn::Lifetime) {
-            lifetime.ident = syn::Ident::new("static", lifetime.ident.span());
-        }
-    }
-
     let field_names: Vec<_> = fields
         .named
         .iter()
-        .map(|f| f.ident.clone().unwrap())
+        .filter_map(|f| f.ident.clone())
         .collect();
     let erased: Vec<syn::Type> = fields
         .named
@@ -196,4 +187,14 @@ pub fn derive_system_param(input: TokenStream) -> TokenStream {
         }
     }
         .into()
+}
+
+/// Rewrites every lifetime in a type to `'static`: parameter access, state,
+/// and initialization are lifetime-independent.
+struct Erase;
+
+impl syn::visit_mut::VisitMut for Erase {
+    fn visit_lifetime_mut(&mut self, lifetime: &mut syn::Lifetime) {
+        lifetime.ident = syn::Ident::new("static", lifetime.ident.span());
+    }
 }

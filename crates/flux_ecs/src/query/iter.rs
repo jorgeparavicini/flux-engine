@@ -45,8 +45,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
             return;
         }
         let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
+            .map_or(1, std::num::NonZero::get)
             .min(work.len());
         let group = work.len().div_ceil(threads);
         let version = self.grant.version();
@@ -74,7 +73,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
                         if let Some(mut columns) = unsafe { D::fetch(&view, plan, &mut grant) } {
                             let mask = D::enabled_mask(&view);
                             for row in 0..view.len() {
-                                if row_enabled(&mask, row) {
+                                if row_enabled(mask.as_deref(), row) {
                                     f(D::row(&mut columns, row));
                                 }
                             }
@@ -86,7 +85,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     }
 
     /// Iterates the matched chunks, yielding each chunk's columns.
-    pub fn chunks(self) -> ChunkIter<'w, 's, D, F> {
+    #[must_use]
+    pub const fn chunks(self) -> ChunkIter<'w, 's, D, F> {
         ChunkIter {
             query: self,
             archetype_index: 0,
@@ -103,7 +103,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         let mut iter = self.chunks();
         while let Some((mut columns, len, mask)) = iter.next_chunk() {
             for row in 0..len {
-                if row_enabled(&mask, row) {
+                if row_enabled(mask.as_deref(), row) {
                     f(D::row(&mut columns, row));
                 }
             }
@@ -112,11 +112,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
 }
 
 /// Whether `row` is enabled under `mask` (`None` = every row enabled).
-fn row_enabled(mask: &Option<Vec<u64>>, row: usize) -> bool {
-    match mask {
-        None => true,
-        Some(words) => words[row / 64] & (1 << (row % 64)) != 0,
-    }
+fn row_enabled(mask: Option<&[u64]>, row: usize) -> bool {
+    mask.is_none_or(|words| words[row / 64] & (1 << (row % 64)) != 0)
 }
 
 /// Iterator over a query's matched chunks.
@@ -159,14 +156,13 @@ impl<'w, D: QueryData, F: QueryFilter> ChunkIter<'w, '_, D, F> {
                 continue;
             }
 
-            let plan = match self.plan {
-                Some(plan) => plan,
-                None => {
-                    let plan = D::plan(&arch.layout, self.query.reg)
-                        .expect("state only matches archetypes D can serve");
-                    self.plan = Some(plan);
-                    plan
-                }
+            let plan = if let Some(plan) = self.plan {
+                plan
+            } else {
+                let plan = D::plan(&arch.layout, self.query.reg)
+                    .expect("state only matches archetypes D can serve");
+                self.plan = Some(plan);
+                plan
             };
 
             let len = view.len();
@@ -248,7 +244,7 @@ mod tests {
     fn for_each_mutations_land() {
         let mut world = World::new();
         let entities: Vec<_> = (0..5u64)
-            .map(|i| world.spawn((A(i), B(i as u16))))
+            .map(|i| world.spawn((A(i), B(u16::try_from(i).expect("fixture rows fit u16")))))
             .collect();
         let mut writer = QueryState::<(&mut A, &B)>::new();
         world.query(&mut writer).for_each(|(a, b)| {

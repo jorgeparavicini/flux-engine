@@ -2,6 +2,11 @@ use proc_macro::TokenStream;
 use syn::__private::quote;
 use syn::{ItemStruct, parse_macro_input};
 
+/// Derives `Vertex`, generating the vertex layout from the struct's fields.
+///
+/// # Panics
+///
+/// Panics, failing compilation, when a field's type has no vertex format.
 #[proc_macro_derive(Vertex)]
 pub fn derive_vertex(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as ItemStruct);
@@ -16,7 +21,7 @@ pub fn derive_vertex(input: TokenStream) -> TokenStream {
             "[f32; 2]" => "Float32x2",
             "[f32; 3]" => "Float32x3",
             "[f32; 4]" => "Float32x4",
-            invalid_field => panic!("Unsupported field {:?} in Vertex struct", invalid_field),
+            invalid_field => panic!("Unsupported field {invalid_field:?} in Vertex struct"),
         };
 
         let attribute = quote::quote! {

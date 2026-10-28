@@ -6,7 +6,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 /// Hasher for keys that already are hashes: passes the low 64 bits through.
 #[derive(Default)]
-pub(crate) struct KeyHasher(u64);
+pub struct KeyHasher(u64);
 
 impl Hasher for KeyHasher {
     fn finish(&self) -> u64 {
@@ -21,11 +21,13 @@ impl Hasher for KeyHasher {
     }
 
     fn write_u128(&mut self, value: u128) {
-        self.0 = value as u64;
+        let mut low = [0u8; 8];
+        low.copy_from_slice(&value.to_le_bytes()[..8]);
+        self.0 = u64::from_le_bytes(low);
     }
 }
 
-pub(crate) type KeyMap<V> = HashMap<ComponentKey, V, BuildHasherDefault<KeyHasher>>;
+pub type KeyMap<V> = HashMap<ComponentKey, V, BuildHasherDefault<KeyHasher>>;
 
 /// Dense per-world index of a registered component type.
 ///
@@ -35,7 +37,14 @@ pub(crate) type KeyMap<V> = HashMap<ComponentKey, V, BuildHasherDefault<KeyHashe
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ComponentId(pub(crate) u64);
 
-pub(crate) struct ComponentInfo {
+impl ComponentId {
+    /// This id's position in the registry's dense tables.
+    pub(crate) fn index(self) -> usize {
+        usize::try_from(self.0).expect("registered component ids index memory")
+    }
+}
+
+pub struct ComponentInfo {
     pub key: ComponentKey,
     pub name: &'static str,
     pub size: usize,
@@ -73,7 +82,7 @@ impl Registry {
         if let Some(&id) = self.by_key.get(&T::KEY) {
             #[cfg(debug_assertions)]
             {
-                let existing = &self.infos[id.0 as usize];
+                let existing = &self.infos[id.index()];
                 assert_eq!(
                     existing.type_id,
                     std::any::TypeId::of::<T>(),
@@ -160,14 +169,14 @@ impl Registry {
     }
 
     pub(crate) fn info(&self, id: ComponentId) -> &ComponentInfo {
-        &self.infos[id.0 as usize]
+        &self.infos[id.index()]
     }
 
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.infos.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.infos.is_empty()
     }
 }
@@ -314,8 +323,8 @@ mod tests {
         let sparse = r.register::<Sparse>();
         let pinned = r.register::<Pinned>();
         assert_eq!(r.info(tag).size, 0);
-        assert!(r.lookup(Sparse::KEY) == Some(sparse));
-        assert!(r.lookup(Pinned::KEY) == Some(pinned));
+        assert_eq!(r.lookup(Sparse::KEY), Some(sparse));
+        assert_eq!(r.lookup(Pinned::KEY), Some(pinned));
     }
 
     // ------------------------------------------------------------------ drop_fn
@@ -361,8 +370,8 @@ mod tests {
             drop_fn(
                 std::ptr::NonNull::<DropCounter>::dangling().as_ptr().cast(),
                 0,
-            )
-        };
+            );
+        }
         // nothing to assert beyond "no crash / no UB"; miri checks the rest
     }
 
