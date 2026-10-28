@@ -1,13 +1,65 @@
 //! One memory pool's bookkeeping: fixed-size blocks, each suballocated by its
 //! own [`Tlsf`]. Generic over what backs a block, so it runs without Vulkan.
 
-use crate::memory::tlsf::{Tlsf, TlsfAllocation};
+use crate::memory::tlsf::{Tlsf, TlsfAllocation, TlsfStats};
 
 /// A range handed out by [`Pool::alloc`]: which block, and where inside it.
 #[derive(Debug)]
 pub struct PoolAllocation {
     pub block: usize,
     pub range: TlsfAllocation,
+}
+
+/// Usage summed over one or more blocks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    pub blocks: usize,
+    pub capacity: u64,
+    pub used: u64,
+    pub free: u64,
+    /// The largest single free range: the biggest request (before
+    /// alignment) that can be served without adding a block.
+    pub largest_free: u64,
+    pub allocations: usize,
+}
+
+impl PoolStats {
+    /// How much of the free space lies outside the largest free range, in
+    /// percent: 0 while all free space is one run, approaching 100 as it
+    /// scatters into fragments too small to serve large requests.
+    #[must_use]
+    pub const fn fragmentation_percent(&self) -> u64 {
+        match self.largest_free.saturating_mul(100).checked_div(self.free) {
+            Some(largest_share) => 100 - largest_share,
+            None => 0,
+        }
+    }
+
+    /// Both summaries combined, as for totals across blocks or pools.
+    #[must_use]
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            blocks: self.blocks + other.blocks,
+            capacity: self.capacity + other.capacity,
+            used: self.used + other.used,
+            free: self.free + other.free,
+            largest_free: self.largest_free.max(other.largest_free),
+            allocations: self.allocations + other.allocations,
+        }
+    }
+}
+
+impl From<TlsfStats> for PoolStats {
+    fn from(stats: TlsfStats) -> Self {
+        Self {
+            blocks: 1,
+            capacity: stats.capacity,
+            used: stats.used,
+            free: stats.free,
+            largest_free: stats.largest_free,
+            allocations: stats.allocations,
+        }
+    }
 }
 
 /// Fixed-size blocks served first-fit in block order. Released blocks leave
@@ -111,6 +163,16 @@ impl<B> Pool<B> {
         self.blocks[index].take().map(|block| block.backing)
     }
 
+    /// Usage across every live block, computed on demand.
+    #[must_use]
+    pub fn stats(&self) -> PoolStats {
+        self.blocks
+            .iter()
+            .flatten()
+            .map(|block| PoolStats::from(block.tlsf.stats()))
+            .fold(PoolStats::default(), PoolStats::merge)
+    }
+
     /// Live blocks.
     #[must_use]
     pub fn block_count(&self) -> usize {
@@ -204,6 +266,46 @@ mod tests {
 
         assert_eq!(pool.add_block(12), 1, "slot 1 was released");
         assert_eq!(*pool.backing(1), 12);
+    }
+
+    #[test]
+    fn stats_sum_blocks_and_measure_fragmentation() {
+        let mut pool = Pool::new(BLOCK);
+        assert_eq!(pool.stats(), PoolStats::default(), "an empty pool");
+
+        pool.add_block(10);
+        let mut quarters: Vec<_> = (0..4)
+            .map(|_| pool.alloc(BLOCK / 4, 1).expect("a quarter fits"))
+            .collect();
+        let last = quarters.pop().expect("four quarters");
+        let third = quarters.pop().expect("four quarters");
+        let second = quarters.pop().expect("four quarters");
+        let first = quarters.pop().expect("four quarters");
+
+        pool.free(first);
+        pool.free(third);
+        let stats = pool.stats();
+        assert_eq!(
+            (stats.blocks, stats.used, stats.free, stats.allocations),
+            (1, BLOCK / 2, BLOCK / 2, 2)
+        );
+        assert_eq!(stats.largest_free, BLOCK / 4);
+        assert_eq!(
+            stats.fragmentation_percent(),
+            50,
+            "half the free space is outside the largest run"
+        );
+
+        pool.free(second);
+        let stats = pool.stats();
+        assert_eq!(stats.largest_free, 3 * BLOCK / 4, "three quarters merged");
+        assert_eq!(stats.fragmentation_percent(), 0);
+
+        pool.add_block(11);
+        let stats = pool.stats();
+        assert_eq!((stats.blocks, stats.capacity), (2, 2 * BLOCK));
+        assert_eq!(stats.largest_free, BLOCK, "the fresh block is all free");
+        pool.free(last);
     }
 
     #[test]

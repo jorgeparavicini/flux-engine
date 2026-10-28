@@ -55,5 +55,6 @@ pub fn create_gpu_memory(device: Single<&RenderDevice>, mut commands: Commands) 
 /// idles and before the device is destroyed.
 pub fn destroy_gpu_memory(mut memory: Single<&mut GpuMemory>, mut commands: Commands) {
     memory.drain();
+    info!("{}", memory.allocator.stats());
     commands.remove_singleton::<GpuMemory>();
 }

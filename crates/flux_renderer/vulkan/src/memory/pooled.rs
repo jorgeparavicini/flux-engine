@@ -3,6 +3,7 @@
 //! block or more get dedicated memory instead, since a block could hold at
 //! most one of them anyway.
 
+use std::fmt;
 use std::ptr::NonNull;
 
 use ash::vk;
@@ -14,10 +15,94 @@ use crate::memory::allocator::{
     AllocRequest, Allocation, AllocationSource, GpuAllocator, ResourceLayout, memory_type_for,
 };
 use crate::memory::dedicated::{DedicatedAllocator, allocate_device_memory};
-use crate::memory::pool::Pool;
+use crate::memory::pool::{Pool, PoolStats};
 
 /// Bytes per pooled device-memory block.
 pub const DEFAULT_BLOCK_SIZE: u64 = 64 * 1024 * 1024;
+
+/// A snapshot of the allocator, from [`PooledAllocator::stats`]. Its
+/// `Display` is a multi-line report for logs.
+#[derive(Debug, Clone)]
+pub struct AllocatorStats {
+    /// Every pool currently holding at least one block.
+    pub pools: Vec<PoolReport>,
+    pub dedicated_allocations: u32,
+    pub dedicated_bytes: u64,
+}
+
+/// One pool's share of an [`AllocatorStats`].
+#[derive(Debug, Clone, Copy)]
+pub struct PoolReport {
+    pub memory_type: u32,
+    pub layout: ResourceLayout,
+    pub stats: PoolStats,
+}
+
+impl AllocatorStats {
+    /// Usage summed over every pool.
+    #[must_use]
+    pub fn pooled(&self) -> PoolStats {
+        self.pools
+            .iter()
+            .map(|pool| pool.stats)
+            .fold(PoolStats::default(), PoolStats::merge)
+    }
+}
+
+impl fmt::Display for AllocatorStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let pooled = self.pooled();
+        write!(
+            f,
+            "GPU memory: {} ({}) holding {} ({} used); {} dedicated ({})",
+            Count(pooled.blocks, "block"),
+            Bytes(pooled.capacity),
+            Count(pooled.allocations, "allocation"),
+            Bytes(pooled.used),
+            self.dedicated_allocations,
+            Bytes(self.dedicated_bytes),
+        )?;
+        for pool in &self.pools {
+            let stats = pool.stats;
+            write!(
+                f,
+                "\n  memory type {} {:?}: {}, {}, {} used, {} largest free, {}% fragmented",
+                pool.memory_type,
+                pool.layout,
+                Count(stats.blocks, "block"),
+                Count(stats.allocations, "allocation"),
+                Bytes(stats.used),
+                Bytes(stats.largest_free),
+                stats.fragmentation_percent(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// A count with its noun, pluralized.
+struct Count(usize, &'static str);
+
+impl fmt::Display for Count {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(count, noun) = *self;
+        let plural = if count == 1 { "" } else { "s" };
+        write!(f, "{count} {noun}{plural}")
+    }
+}
+
+/// A byte count printed in the largest whole binary unit.
+struct Bytes(u64);
+
+impl fmt::Display for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            bytes if bytes >= 1 << 20 => write!(f, "{} MiB", bytes >> 20),
+            bytes if bytes >= 1 << 10 => write!(f, "{} KiB", bytes >> 10),
+            bytes => write!(f, "{bytes} B"),
+        }
+    }
+}
 
 /// The device memory behind one pool block, mapped whole when host-visible.
 pub struct BlockMemory {
@@ -74,6 +159,31 @@ impl PooledAllocator {
     #[must_use]
     pub fn device_memory_count(&self) -> usize {
         self.pools.iter().map(Pool::block_count).sum::<usize>() + self.dedicated.live() as usize
+    }
+
+    /// Usage of every pool with blocks, plus the dedicated allocations.
+    #[must_use]
+    pub fn stats(&self) -> AllocatorStats {
+        let pools = self
+            .pools
+            .iter()
+            .enumerate()
+            .filter(|(_, pool)| pool.block_count() > 0)
+            .map(|(index, pool)| {
+                let (memory_type, layout) = pool_key(index);
+                PoolReport {
+                    memory_type,
+                    layout,
+                    stats: pool.stats(),
+                }
+            })
+            .collect();
+
+        AllocatorStats {
+            pools,
+            dedicated_allocations: self.dedicated.live(),
+            dedicated_bytes: self.dedicated.live_bytes(),
+        }
     }
 
     /// Allocates one block of `memory_type`, mapped whole when that type is
@@ -194,6 +304,18 @@ fn pool_index(memory_type: u32, layout: ResourceLayout) -> usize {
     memory_type as usize * 2 + usize::from(layout != ResourceLayout::Linear)
 }
 
+/// The memory type and layout pool `index` serves; the inverse of
+/// [`pool_index`].
+fn pool_key(index: usize) -> (u32, ResourceLayout) {
+    let memory_type = u32::try_from(index / 2).expect("pool indices come from 32 memory types");
+    let layout = if index.is_multiple_of(2) {
+        ResourceLayout::Linear
+    } else {
+        ResourceLayout::Optimal
+    };
+    (memory_type, layout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +332,11 @@ mod tests {
                     "index {index} has no pool"
                 );
                 assert!(seen.insert(index), "index {index} is shared");
+                assert_eq!(
+                    pool_key(index),
+                    (memory_type, layout),
+                    "pool_key inverts pool_index"
+                );
             }
         }
     }

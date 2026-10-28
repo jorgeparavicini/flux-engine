@@ -21,6 +21,8 @@ pub struct DedicatedAllocator {
     device: ash::Device,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     allocations: u32,
+    /// Bytes held by live allocations.
+    bytes: u64,
 }
 
 impl DedicatedAllocator {
@@ -29,6 +31,7 @@ impl DedicatedAllocator {
             device: device.raw_clone(),
             memory_properties: device.capabilities.memory,
             allocations: 0,
+            bytes: 0,
         }
     }
 }
@@ -74,6 +77,7 @@ impl GpuAllocator for DedicatedAllocator {
         )?;
 
         self.allocations += 1;
+        self.bytes += request.size;
         debug!(
             "Allocated {} bytes of memory type {memory_type} for {:?} ({} live)",
             request.size, request.usage, self.allocations
@@ -100,6 +104,7 @@ impl GpuAllocator for DedicatedAllocator {
         }
 
         self.allocations -= 1;
+        self.bytes -= allocation.size;
     }
 }
 
@@ -108,6 +113,12 @@ impl DedicatedAllocator {
     #[must_use]
     pub const fn live(&self) -> u32 {
         self.allocations
+    }
+
+    /// Bytes held by live allocations.
+    #[must_use]
+    pub const fn live_bytes(&self) -> u64 {
+        self.bytes
     }
 }
 

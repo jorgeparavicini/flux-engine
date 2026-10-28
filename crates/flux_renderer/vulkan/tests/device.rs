@@ -141,6 +141,9 @@ fn small_allocations_share_device_memory() {
             1,
             "sixteen small buffers share one block"
         );
+        let pooled = memory.allocator.stats().pooled();
+        assert_eq!((pooled.blocks, pooled.allocations), (1, 16));
+        assert!(pooled.used >= 16 * 1024, "every buffer is accounted for");
 
         let large = GpuBuffer::new(
             &device,
@@ -156,12 +159,19 @@ fn small_allocations_share_device_memory() {
             2,
             "a half-block request gets memory of its own"
         );
+        let stats = memory.allocator.stats();
+        assert_eq!(stats.dedicated_allocations, 1);
+        assert!(stats.dedicated_bytes >= DEFAULT_BLOCK_SIZE / 2);
+        log::info!("{stats}");
 
         drop(large);
         drop(small);
         device.wait_idle();
         memory.drain();
         assert_eq!(memory.allocator.live(), 0, "everything returned");
+        let stats = memory.allocator.stats();
+        assert_eq!(stats.pooled().allocations, 0);
+        assert_eq!((stats.dedicated_allocations, stats.dedicated_bytes), (0, 0));
     }
 
     device.wait_idle();
