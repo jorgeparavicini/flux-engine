@@ -18,6 +18,8 @@ thiserror = { workspace = true }
 [dev-dependencies]
 flux_renderer_api = { workspace = true }
 pretty_env_logger = { workspace = true }
+criterion = { workspace = true }
+gpu-allocator = { workspace = true }
 proptest = { workspace = true }
 
 [build-dependencies]
@@ -25,3 +27,7 @@ shaderc = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "allocator"
+harness = false

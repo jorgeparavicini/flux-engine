@@ -44,6 +44,7 @@ winit = "0.30.12"
 
 # Dev dependencies
 criterion = "0.8.2"
+gpu-allocator = { version = "0.28.0", default-features = false, features = ["std", "vulkan"] }
 proptest = "1.11.0"
 trybuild = "1.0"
 
