@@ -9,7 +9,9 @@ use log::{debug, warn};
 
 use crate::device::logical::RenderDevice;
 use crate::error::RendererError;
-use crate::memory::allocator::{AllocRequest, Allocation, GpuAllocator, choose_memory_type};
+use crate::memory::allocator::{
+    AllocRequest, Allocation, AllocationSource, GpuAllocator, memory_type_for,
+};
 
 /// Allocates one device-memory object per request. Host-visible allocations
 /// are mapped once, persistently. Every allocation must come back through
@@ -31,44 +33,45 @@ impl DedicatedAllocator {
     }
 }
 
+/// Allocates `size` bytes of `memory_type`, persistently mapped whole when
+/// that type is host-visible. Freeing the memory also unmaps it.
+pub fn allocate_device_memory(
+    device: &ash::Device,
+    properties: &vk::PhysicalDeviceMemoryProperties,
+    memory_type: u32,
+    size: u64,
+) -> Result<(vk::DeviceMemory, Option<NonNull<u8>>), RendererError> {
+    let memory_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(size)
+        .memory_type_index(memory_type);
+    let memory = unsafe { device.allocate_memory(&memory_info, None)? };
+
+    let host_visible = properties.memory_types[memory_type as usize]
+        .property_flags
+        .contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+    if !host_visible {
+        return Ok((memory, None));
+    }
+
+    match unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
+        Ok(ptr) => Ok((memory, NonNull::new(ptr.cast::<u8>()))),
+        Err(e) => {
+            // A half-built allocation must not outlive its error.
+            unsafe { device.free_memory(memory, None) };
+            Err(e.into())
+        }
+    }
+}
+
 impl GpuAllocator for DedicatedAllocator {
     fn alloc(&mut self, request: &AllocRequest) -> Result<Allocation, RendererError> {
-        let Some(memory_type) = choose_memory_type(
+        let memory_type = memory_type_for(&self.memory_properties, request)?;
+        let (memory, mapped) = allocate_device_memory(
+            &self.device,
             &self.memory_properties,
-            request.memory_type_bits,
-            request.usage,
-        ) else {
-            return Err(RendererError::NoCompatibleMemoryType {
-                usage: request.usage,
-                type_bits: request.memory_type_bits,
-            });
-        };
-
-        let memory_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(request.size)
-            .memory_type_index(memory_type);
-
-        let memory = unsafe { self.device.allocate_memory(&memory_info, None)? };
-
-        let host_visible = self.memory_properties.memory_types[memory_type as usize]
-            .property_flags
-            .contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
-        let mapped = if host_visible {
-            let ptr = unsafe {
-                self.device
-                    .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
-            };
-            match ptr {
-                Ok(ptr) => NonNull::new(ptr.cast::<u8>()),
-                Err(e) => {
-                    // A half-built allocation must not outlive its error.
-                    unsafe { self.device.free_memory(memory, None) };
-                    return Err(e.into());
-                }
-            }
-        } else {
-            None
-        };
+            memory_type,
+            request.size,
+        )?;
 
         self.allocations += 1;
         debug!(
@@ -81,6 +84,7 @@ impl GpuAllocator for DedicatedAllocator {
             offset: 0,
             size: request.size,
             mapped,
+            source: AllocationSource::Dedicated,
         })
     }
 

@@ -1,7 +1,7 @@
 //! Two-level segregated fit (TLSF) over one contiguous range of offsets: the
 //! suballocation core. It hands out offset ranges inside a block of a given
-//! capacity and knows nothing about Vulkan, so one instance can manage the
-//! offsets inside one `vk::DeviceMemory` block.
+//! capacity and knows nothing about Vulkan; the GPU allocator maps each
+//! instance onto one `vk::DeviceMemory` block.
 //!
 //! Free blocks are filed into size classes: the first level is the size's
 //! highest set bit, the second level splits each power-of-two range into

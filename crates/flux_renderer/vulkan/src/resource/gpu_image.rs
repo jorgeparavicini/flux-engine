@@ -3,7 +3,9 @@
 
 use crate::device::logical::RenderDevice;
 use crate::error::RendererError;
-use crate::memory::allocator::{AllocRequest, Allocation, GpuAllocator, MemoryUsage};
+use crate::memory::allocator::{
+    AllocRequest, Allocation, GpuAllocator, MemoryUsage, ResourceLayout,
+};
 use crate::memory::gpu_memory::GpuMemory;
 use crate::resource::retire::{Retired, Retirer};
 use ash::vk;
@@ -64,6 +66,11 @@ impl GpuImage {
             alignment: requirements.alignment,
             memory_type_bits: requirements.memory_type_bits,
             usage: memory_usage,
+            layout: if desc.tiling == vk::ImageTiling::LINEAR {
+                ResourceLayout::Linear
+            } else {
+                ResourceLayout::Optimal
+            },
         }) {
             Ok(allocation) => allocation,
             Err(e) => {

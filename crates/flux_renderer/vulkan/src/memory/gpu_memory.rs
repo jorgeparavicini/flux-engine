@@ -2,7 +2,7 @@
 //! queue that returns memory to it on the GPU's schedule.
 
 use crate::device::logical::RenderDevice;
-use crate::memory::dedicated::DedicatedAllocator;
+use crate::memory::pooled::{DEFAULT_BLOCK_SIZE, PooledAllocator};
 use crate::present::presenter::FRAMES_IN_FLIGHT;
 use crate::resource::retire::{RetireQueue, Retirer};
 use flux_ecs::{Commands, Single};
@@ -13,17 +13,17 @@ use log::info;
 #[derive(flux_ecs::Component)]
 #[component(non_send)]
 pub struct GpuMemory {
-    pub allocator: DedicatedAllocator,
+    pub allocator: PooledAllocator,
     pub retire: RetireQueue,
 }
 
 impl GpuMemory {
-    /// Implementation checklist: a [`DedicatedAllocator`] and a
-    /// [`RetireQueue`] sized to [`FRAMES_IN_FLIGHT`], both from the device.
+    /// A pooled allocator with [`DEFAULT_BLOCK_SIZE`] blocks and a retire
+    /// queue sized to [`FRAMES_IN_FLIGHT`].
     #[must_use]
     pub fn new(device: &RenderDevice) -> Self {
         Self {
-            allocator: DedicatedAllocator::new(device),
+            allocator: PooledAllocator::new(device, DEFAULT_BLOCK_SIZE),
             retire: RetireQueue::new(device.raw_clone(), FRAMES_IN_FLIGHT),
         }
     }

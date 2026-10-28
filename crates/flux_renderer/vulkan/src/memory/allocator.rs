@@ -3,6 +3,7 @@
 //! [`GpuAllocator`]; nothing here calls Vulkan.
 
 use crate::error::RendererError;
+use crate::memory::pool::PoolAllocation;
 use ash::vk;
 use std::ptr::NonNull;
 
@@ -19,6 +20,17 @@ pub enum MemoryUsage {
     Readback,
 }
 
+/// How a resource arranges its memory, as far as its neighbors in a shared
+/// block are concerned. `bufferImageGranularity` constrains only linear and
+/// optimal resources sitting side by side, so pools never mix the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceLayout {
+    /// Buffers and linear-tiled images.
+    Linear,
+    /// Optimal-tiled images.
+    Optimal,
+}
+
 /// One request for memory, independent of the strategy serving it.
 #[derive(Debug, Clone, Copy)]
 pub struct AllocRequest {
@@ -27,15 +39,30 @@ pub struct AllocRequest {
     /// `vk::MemoryRequirements::memory_type_bits` of the resource.
     pub memory_type_bits: u32,
     pub usage: MemoryUsage,
+    pub layout: ResourceLayout,
 }
 
-/// A block of device memory serving one request.
+/// A range of device memory serving one request.
 pub struct Allocation {
     pub memory: vk::DeviceMemory,
     pub offset: u64,
     pub size: u64,
-    /// Persistent CPU pointer for host-visible allocations.
+    /// Persistent CPU pointer for host-visible allocations, already offset
+    /// to this allocation's start.
     pub mapped: Option<NonNull<u8>>,
+    pub(crate) source: AllocationSource,
+}
+
+/// Where an allocation came from, so freeing can route it back.
+#[derive(Debug)]
+pub enum AllocationSource {
+    /// Its own `vk::DeviceMemory`.
+    Dedicated,
+    /// A range inside block `allocation.block` of pool `pool`.
+    Pooled {
+        pool: usize,
+        allocation: PoolAllocation,
+    },
 }
 
 // SAFETY: the mapped pointer is uniquely owned by the allocation and only
@@ -53,6 +80,20 @@ pub trait GpuAllocator {
     /// The allocation must come from this allocator and must no longer be in
     /// use by the GPU.
     unsafe fn free(&mut self, allocation: Allocation);
+}
+
+/// [`choose_memory_type`] for a request, as the error allocators report when
+/// no type fits.
+pub fn memory_type_for(
+    properties: &vk::PhysicalDeviceMemoryProperties,
+    request: &AllocRequest,
+) -> Result<u32, RendererError> {
+    choose_memory_type(properties, request.memory_type_bits, request.usage).ok_or(
+        RendererError::NoCompatibleMemoryType {
+            usage: request.usage,
+            type_bits: request.memory_type_bits,
+        },
+    )
 }
 
 /// Picks the memory type for a request: among the types the resource allows,

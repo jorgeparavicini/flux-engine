@@ -5,7 +5,9 @@ use std::ptr;
 
 use crate::device::logical::RenderDevice;
 use crate::error::RendererError;
-use crate::memory::allocator::{AllocRequest, Allocation, GpuAllocator, MemoryUsage};
+use crate::memory::allocator::{
+    AllocRequest, Allocation, GpuAllocator, MemoryUsage, ResourceLayout,
+};
 use crate::memory::gpu_memory::GpuMemory;
 use crate::resource::retire::{Retired, Retirer};
 use ash::vk;
@@ -45,6 +47,7 @@ impl GpuBuffer {
             alignment: requirements.alignment,
             memory_type_bits: requirements.memory_type_bits,
             usage: memory_usage,
+            layout: ResourceLayout::Linear,
         }) {
             Ok(allocation) => allocation,
             Err(e) => {
@@ -155,6 +158,7 @@ impl Drop for GpuBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::allocator::AllocationSource;
     use std::ptr::NonNull;
     use std::sync::mpsc::channel;
 
@@ -170,6 +174,7 @@ mod tests {
                 offset: 0,
                 size: storage.len() as u64,
                 mapped: NonNull::new(storage.as_mut_ptr()),
+                source: AllocationSource::Dedicated,
             }),
             retirer: Retirer::for_tests(sender),
             size: storage.len() as u64,

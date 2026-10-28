@@ -4,8 +4,8 @@
 use flux_renderer_api::settings::{AppInfo, RendererSettings};
 use flux_renderer_vulkan::ash::vk;
 use flux_renderer_vulkan::{
-    GpuBuffer, GpuMemory, MemoryUsage, RenderDevice, StagingRing, StagingSlice, Uploader,
-    take_validation_errors,
+    DEFAULT_BLOCK_SIZE, GpuBuffer, GpuMemory, MemoryUsage, RenderDevice, StagingRing, StagingSlice,
+    Uploader, take_validation_errors,
 };
 
 #[test]
@@ -97,6 +97,68 @@ fn staged_bytes_round_trip_through_the_gpu() {
         drop(gpu_only);
         drop(readback);
         drop(staging);
+        device.wait_idle();
+        memory.drain();
+        assert_eq!(memory.allocator.live(), 0, "everything returned");
+    }
+
+    device.wait_idle();
+    drop(device);
+    drop(instance);
+    let errors = take_validation_errors();
+    assert!(errors.is_empty(), "validation errors recorded: {errors:#?}");
+}
+
+#[test]
+fn small_allocations_share_device_memory() {
+    let _ = pretty_env_logger::try_init();
+    let app = AppInfo {
+        name: "flux pooling tests".to_owned(),
+        ..AppInfo::default()
+    };
+    let (instance, device) =
+        RenderDevice::new_headless(&app, &RendererSettings::default()).expect("headless device");
+
+    {
+        let mut memory = GpuMemory::new(&device);
+
+        let small: Vec<_> = (0..16)
+            .map(|i| {
+                GpuBuffer::new(
+                    &device,
+                    &mut memory,
+                    1024,
+                    vk::BufferUsageFlags::VERTEX_BUFFER,
+                    MemoryUsage::GpuOnly,
+                    &format!("pooled buffer {i}"),
+                )
+                .expect("small buffer")
+            })
+            .collect();
+        assert_eq!(memory.allocator.live(), 16);
+        assert_eq!(
+            memory.allocator.device_memory_count(),
+            1,
+            "sixteen small buffers share one block"
+        );
+
+        let large = GpuBuffer::new(
+            &device,
+            &mut memory,
+            DEFAULT_BLOCK_SIZE / 2,
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+            MemoryUsage::GpuOnly,
+            "dedicated buffer",
+        )
+        .expect("large buffer");
+        assert_eq!(
+            memory.allocator.device_memory_count(),
+            2,
+            "a half-block request gets memory of its own"
+        );
+
+        drop(large);
+        drop(small);
         device.wait_idle();
         memory.drain();
         assert_eq!(memory.allocator.live(), 0, "everything returned");
