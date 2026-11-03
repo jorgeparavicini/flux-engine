@@ -4,8 +4,8 @@
 use flux_renderer_api::settings::{AppInfo, RendererSettings};
 use flux_renderer_vulkan::ash::vk;
 use flux_renderer_vulkan::{
-    DEFAULT_BLOCK_SIZE, GpuBuffer, GpuMemory, MemoryUsage, RenderDevice, StagingRing, StagingSlice,
-    Uploader, take_validation_errors,
+    DEFAULT_BLOCK_SIZE, GpuBuffer, GpuMemory, MemoryUsage, RenderDevice, ShaderModule,
+    ShaderSource, StagingRing, StagingSlice, Uploader, take_validation_errors,
 };
 
 #[test]
@@ -175,6 +175,37 @@ fn small_allocations_share_device_memory() {
     }
 
     device.wait_idle();
+    drop(device);
+    drop(instance);
+    let errors = take_validation_errors();
+    assert!(errors.is_empty(), "validation errors recorded: {errors:#?}");
+}
+
+#[test]
+fn every_catalog_shader_loads_validation_clean() {
+    let _ = pretty_env_logger::try_init();
+    let app = AppInfo {
+        name: "flux shader tests".to_owned(),
+        ..AppInfo::default()
+    };
+    let (instance, device) =
+        RenderDevice::new_headless(&app, &RendererSettings::default()).expect("headless device");
+
+    {
+        assert!(!ShaderSource::all().is_empty(), "the catalog is empty");
+        let modules: Vec<_> = ShaderSource::all()
+            .iter()
+            .map(|source| {
+                ShaderModule::new(&device, source).unwrap_or_else(|e| {
+                    panic!("{} {:?} failed to load: {e}", source.name, source.stage)
+                })
+            })
+            .collect();
+        for module in &modules {
+            assert_ne!(module.raw(), vk::ShaderModule::null());
+        }
+    }
+
     drop(device);
     drop(instance);
     let errors = take_validation_errors();

@@ -1,10 +1,10 @@
 use crate::device::logical::RenderDevice;
 use crate::error::RendererError;
+use crate::pipeline::shader::{ShaderModule, shaders};
 use crate::present::presenter::Presenter;
 use ash::vk;
 use flux_ecs::Commands;
 use flux_ecs::Single;
-use std::io;
 use std::ops::Deref;
 // TODO: Error handling is just a placeholder, needs to be improved
 
@@ -37,24 +37,14 @@ pub fn create_pipeline(
     presenter: Single<&Presenter>,
     mut commands: Commands,
 ) -> Result<(), RendererError> {
-    let vertex_shader_module = create_shader_module(
-        &device,
-        &include_bytes!(concat!(env!("OUT_DIR"), "/shader.vert.spv"))[..],
-    )?;
-    let frag_shader_module = create_shader_module(
-        &device,
-        &include_bytes!(concat!(env!("OUT_DIR"), "/shader.frag.spv"))[..],
-    )?;
-
-    let vert_stage = vk::PipelineShaderStageCreateInfo::default()
-        .stage(vk::ShaderStageFlags::VERTEX)
-        .module(vertex_shader_module)
-        .name(c"main");
-
-    let frag_stage = vk::PipelineShaderStageCreateInfo::default()
-        .stage(vk::ShaderStageFlags::FRAGMENT)
-        .module(frag_shader_module)
-        .name(c"main");
+    let vertex_shader = ShaderModule::new(&device, &shaders::forward::VERTEX)?;
+    let fragment_shader = ShaderModule::new(&device, &shaders::forward::FRAGMENT)?;
+    let [vert_stage, frag_stage] = [&vertex_shader, &fragment_shader].map(|shader| {
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(shader.source().stage.flags())
+            .module(shader.raw())
+            .name(shader.source().entry_point)
+    });
 
     let vertex_binding_descriptions = [vk::VertexInputBindingDescription::default()
         .binding(0)
@@ -192,11 +182,6 @@ pub fn create_pipeline(
             // TODO: This is just to get it to compile, needs proper error handling
             .map_err(|e| e.1)?;
 
-    unsafe {
-        device.destroy_shader_module(vertex_shader_module, None);
-        device.destroy_shader_module(frag_shader_module, None);
-    }
-
     device
         .debug_utils
         .set_name(pipelines[0], "forward pipeline");
@@ -218,18 +203,6 @@ pub fn create_pipeline(
     Ok(())
 }
 
-// TODO: Use Rust-GPU
-
-fn create_shader_module(
-    device: &RenderDevice,
-    code: &[u8],
-) -> Result<vk::ShaderModule, vk::Result> {
-    let code = ash::util::read_spv(&mut io::Cursor::new(code))
-        .map_err(|_| vk::Result::ERROR_INITIALIZATION_FAILED)?;
-
-    let create_info = vk::ShaderModuleCreateInfo::default().code(&code);
-    unsafe { device.create_shader_module(&create_info, None) }
-}
 pub fn destroy_pipeline(
     device: Single<&RenderDevice>,
     pipeline: Single<&Pipeline>,
