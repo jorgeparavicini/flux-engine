@@ -160,15 +160,21 @@ struct EnabledFeatures {
     v13: vk::PhysicalDeviceVulkan13Features<'static>,
 }
 
+/// Floor features are enabled unconditionally (selection guarantees them),
+/// gated ones only behind an open gate, optional ones where supported.
 fn enabled_features(features: DeviceFeatures, gates: CapabilityGates) -> EnabledFeatures {
     let base =
         vk::PhysicalDeviceFeatures::default().sampler_anisotropy(features.sampler_anisotropy);
     let v12 = vk::PhysicalDeviceVulkan12Features::default()
         .timeline_semaphore(features.timeline_semaphore && gates.timeline_semaphore)
-        .buffer_device_address(features.buffer_device_address && gates.buffer_device_address)
-        .descriptor_indexing(features.descriptor_indexing && gates.descriptor_indexing);
+        .buffer_device_address(true)
+        .runtime_descriptor_array(true)
+        .descriptor_binding_partially_bound(true)
+        .descriptor_binding_sampled_image_update_after_bind(true)
+        .descriptor_binding_update_unused_while_pending(true)
+        .shader_sampled_image_array_non_uniform_indexing(true);
     let v13 = vk::PhysicalDeviceVulkan13Features::default()
-        .dynamic_rendering(features.dynamic_rendering)
+        .dynamic_rendering(true)
         .synchronization2(features.synchronization2 && gates.synchronization2);
 
     EnabledFeatures { base, v12, v13 }
@@ -211,7 +217,11 @@ mod tests {
             synchronization2: true,
             timeline_semaphore: true,
             buffer_device_address: true,
-            descriptor_indexing: true,
+            runtime_descriptor_array: true,
+            descriptor_binding_partially_bound: true,
+            descriptor_binding_sampled_image_update_after_bind: true,
+            descriptor_binding_update_unused_while_pending: true,
+            shader_sampled_image_array_non_uniform_indexing: true,
             sampler_anisotropy: true,
         }
     }
@@ -220,8 +230,6 @@ mod tests {
         CapabilityGates {
             synchronization2: true,
             timeline_semaphore: true,
-            buffer_device_address: true,
-            descriptor_indexing: true,
         }
     }
 
@@ -235,6 +243,23 @@ mod tests {
             vk::TRUE,
             "dynamic rendering is floor: on even with every gate closed"
         );
+        assert_eq!(enabled.v12.buffer_device_address, vk::TRUE);
+        assert_eq!(enabled.v12.runtime_descriptor_array, vk::TRUE);
+        assert_eq!(enabled.v12.descriptor_binding_partially_bound, vk::TRUE);
+        assert_eq!(
+            enabled
+                .v12
+                .descriptor_binding_sampled_image_update_after_bind,
+            vk::TRUE
+        );
+        assert_eq!(
+            enabled.v12.descriptor_binding_update_unused_while_pending,
+            vk::TRUE
+        );
+        assert_eq!(
+            enabled.v12.shader_sampled_image_array_non_uniform_indexing,
+            vk::TRUE
+        );
     }
 
     #[test]
@@ -243,14 +268,10 @@ mod tests {
         let enabled = enabled_features(all_features(), CapabilityGates::default());
         assert_eq!(enabled.v13.synchronization2, vk::FALSE);
         assert_eq!(enabled.v12.timeline_semaphore, vk::FALSE);
-        assert_eq!(enabled.v12.buffer_device_address, vk::FALSE);
-        assert_eq!(enabled.v12.descriptor_indexing, vk::FALSE);
 
         let enabled = enabled_features(all_features(), all_gates());
         assert_eq!(enabled.v13.synchronization2, vk::TRUE);
         assert_eq!(enabled.v12.timeline_semaphore, vk::TRUE);
-        assert_eq!(enabled.v12.buffer_device_address, vk::TRUE);
-        assert_eq!(enabled.v12.descriptor_indexing, vk::TRUE);
     }
 
     #[test]

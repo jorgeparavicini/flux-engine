@@ -34,6 +34,11 @@ pub struct GpuImage {
 impl GpuImage {
     /// Creates a 2D image with one mip level and its default view, both
     /// named for captures and validation messages.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the image or view cannot be created, no memory suits the
+    /// image, or the memory cannot be bound.
     pub fn new(
         device: &RenderDevice,
         memory: &mut GpuMemory,

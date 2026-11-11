@@ -11,9 +11,11 @@
 //! 3. `EnabledFeatures` (device creation): what is requested from the
 //!    driver: floor features plus every open gate.
 //!
-//! Floor features (currently dynamic rendering) have no gate: the renderer
-//! has no fallback path for them, so unsuitable devices are rejected during
-//! selection instead.
+//! Floor features have no gate: the renderer has no fallback path for them,
+//! so unsuitable devices are rejected during selection instead. The floor is
+//! dynamic rendering plus everything bindless binding needs: buffer device
+//! addresses and the descriptor-indexing features of one global,
+//! update-after-bind, partially bound texture and sampler table.
 
 use crate::device::selection::QueueFamilyIndices;
 use ash::vk;
@@ -31,8 +33,22 @@ pub struct DeviceCapabilities {
     pub portability_subset: bool,
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub queues: QueueFamilyIndices,
-    pub max_bound_descriptor_sets: u32,
     pub max_sampler_anisotropy: f32,
+    pub descriptor_limits: DescriptorLimits,
+}
+
+/// How large the bindless tables and the push-constant block may be on this
+/// device.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptorLimits {
+    /// Sampled images one update-after-bind set may hold, visible to one
+    /// stage: the lower of the per-set and per-stage limits.
+    pub sampled_images: u32,
+    /// Samplers one update-after-bind set may hold, visible to one stage:
+    /// the lower of the per-set and per-stage limits.
+    pub samplers: u32,
+    /// Bytes of push constants a pipeline layout may declare (at least 128).
+    pub push_constant_bytes: u32,
 }
 
 /// The optional features a physical device supports, measured once during
@@ -48,8 +64,49 @@ pub struct DeviceFeatures {
     pub synchronization2: bool,
     pub timeline_semaphore: bool,
     pub buffer_device_address: bool,
-    pub descriptor_indexing: bool,
+    /// Unsized descriptor arrays (`sampler2D textures[]`).
+    pub runtime_descriptor_array: bool,
+    /// Table slots may be empty as long as shaders do not read them.
+    pub descriptor_binding_partially_bound: bool,
+    /// Image and sampler descriptors may be written while the set is bound.
+    pub descriptor_binding_sampled_image_update_after_bind: bool,
+    /// Unused slots may be written while frames using the set are in flight.
+    pub descriptor_binding_update_unused_while_pending: bool,
+    /// Shaders may index the table with per-draw or per-pixel values.
+    pub shader_sampled_image_array_non_uniform_indexing: bool,
     pub sampler_anisotropy: bool,
+}
+
+impl DeviceFeatures {
+    /// The floor features this device lacks, by Vulkan feature name, in a
+    /// fixed order. Empty for a device the renderer can run on.
+    #[must_use]
+    pub fn missing_floor(&self) -> Vec<&'static str> {
+        [
+            (self.dynamic_rendering, "dynamicRendering"),
+            (self.buffer_device_address, "bufferDeviceAddress"),
+            (self.runtime_descriptor_array, "runtimeDescriptorArray"),
+            (
+                self.descriptor_binding_partially_bound,
+                "descriptorBindingPartiallyBound",
+            ),
+            (
+                self.descriptor_binding_sampled_image_update_after_bind,
+                "descriptorBindingSampledImageUpdateAfterBind",
+            ),
+            (
+                self.descriptor_binding_update_unused_while_pending,
+                "descriptorBindingUpdateUnusedWhilePending",
+            ),
+            (
+                self.shader_sampled_image_array_non_uniform_indexing,
+                "shaderSampledImageArrayNonUniformIndexing",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(supported, name)| (!supported).then_some(name))
+        .collect()
+    }
 }
 
 /// The renderer's per-device decisions: a gate is open when the feature is
@@ -63,13 +120,11 @@ pub struct DeviceFeatures {
 pub struct CapabilityGates {
     pub synchronization2: bool,
     pub timeline_semaphore: bool,
-    pub buffer_device_address: bool,
-    pub descriptor_indexing: bool,
 }
 
 /// Parses the `FLUX_DISABLED_CAPABILITIES` environment variable: a
 /// comma-separated list of gate names (the field names of
-/// [`CapabilityGates`], e.g. `"timeline_semaphore, buffer_device_address"`).
+/// [`CapabilityGates`], e.g. `"timeline_semaphore, synchronization2"`).
 pub fn parse_disabled(capabilities: &str) -> Vec<String> {
     capabilities
         .split(',')
@@ -85,8 +140,6 @@ pub fn resolve_gates(features: DeviceFeatures, disabled: &[String]) -> Capabilit
     let mut gates = CapabilityGates {
         synchronization2: features.synchronization2,
         timeline_semaphore: features.timeline_semaphore,
-        buffer_device_address: features.buffer_device_address,
-        descriptor_indexing: features.descriptor_indexing,
     };
     for name in disabled {
         // The single place a gate name in the override vocabulary is tied to
@@ -94,8 +147,6 @@ pub fn resolve_gates(features: DeviceFeatures, disabled: &[String]) -> Capabilit
         let gate = match name.as_str() {
             "synchronization2" => &mut gates.synchronization2,
             "timeline_semaphore" => &mut gates.timeline_semaphore,
-            "buffer_device_address" => &mut gates.buffer_device_address,
-            "descriptor_indexing" => &mut gates.descriptor_indexing,
             _ => {
                 warn!("unknown capability {name:?} in FLUX_DISABLED_CAPABILITIES; ignoring");
                 continue;
@@ -154,10 +205,14 @@ pub fn report(capabilities: &DeviceCapabilities, gates: CapabilityGates) -> Stri
         "  device-local memory: {} MiB",
         device_local / (1024 * 1024)
     );
+    let limits = capabilities.descriptor_limits;
     let _ = writeln!(
         out,
-        "  limits: max bound descriptor sets {}, max sampler anisotropy {}",
-        capabilities.max_bound_descriptor_sets, capabilities.max_sampler_anisotropy
+        "  limits: {} sampled images, {} samplers, {} push-constant bytes, max sampler anisotropy {}",
+        limits.sampled_images,
+        limits.samplers,
+        limits.push_constant_bytes,
+        capabilities.max_sampler_anisotropy
     );
     let _ = writeln!(
         out,
@@ -168,26 +223,19 @@ pub fn report(capabilities: &DeviceCapabilities, gates: CapabilityGates) -> Stri
             "unsupported"
         }
     );
-    let _ = writeln!(out, "  dynamic rendering: on (floor)");
+    let _ = writeln!(
+        out,
+        "  floor: dynamic rendering, buffer device address, bindless descriptors"
+    );
     let _ = writeln!(
         out,
         "  synchronization2: {}",
         gate_state(f.synchronization2, gates.synchronization2)
     );
-    let _ = writeln!(
+    let _ = write!(
         out,
         "  timeline semaphores: {}",
         gate_state(f.timeline_semaphore, gates.timeline_semaphore)
-    );
-    let _ = writeln!(
-        out,
-        "  buffer device address: {}",
-        gate_state(f.buffer_device_address, gates.buffer_device_address)
-    );
-    let _ = write!(
-        out,
-        "  descriptor indexing: {}",
-        gate_state(f.descriptor_indexing, gates.descriptor_indexing)
     );
     out
 }
@@ -202,9 +250,40 @@ mod tests {
             synchronization2: true,
             timeline_semaphore: true,
             buffer_device_address: true,
-            descriptor_indexing: true,
+            runtime_descriptor_array: true,
+            descriptor_binding_partially_bound: true,
+            descriptor_binding_sampled_image_update_after_bind: true,
+            descriptor_binding_update_unused_while_pending: true,
+            shader_sampled_image_array_non_uniform_indexing: true,
             sampler_anisotropy: true,
         }
+    }
+
+    // ── missing_floor: what selection rejects a device for ─────────────────
+
+    #[test]
+    fn a_device_with_every_floor_feature_misses_nothing() {
+        assert_eq!(all_features().missing_floor(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn each_missing_floor_feature_is_named() {
+        let mut features = all_features();
+        features.buffer_device_address = false;
+        features.descriptor_binding_partially_bound = false;
+        assert_eq!(
+            features.missing_floor(),
+            vec!["bufferDeviceAddress", "descriptorBindingPartiallyBound"]
+        );
+    }
+
+    #[test]
+    fn gated_and_optional_features_are_not_floor() {
+        let mut features = all_features();
+        features.synchronization2 = false;
+        features.timeline_semaphore = false;
+        features.sampler_anisotropy = false;
+        assert_eq!(features.missing_floor(), Vec::<&str>::new());
     }
 
     // ── parse_disabled: the FLUX_DISABLED_CAPABILITIES env var format ──────
@@ -212,10 +291,10 @@ mod tests {
     #[test]
     fn parse_disabled_splits_on_commas_and_trims_whitespace() {
         assert_eq!(
-            parse_disabled(" timeline_semaphore,  buffer_device_address "),
+            parse_disabled(" timeline_semaphore,  synchronization2 "),
             vec![
                 "timeline_semaphore".to_owned(),
-                "buffer_device_address".to_owned()
+                "synchronization2".to_owned()
             ]
         );
     }
@@ -233,14 +312,10 @@ mod tests {
         let gates = resolve_gates(all_features(), &[]);
         assert!(gates.synchronization2);
         assert!(gates.timeline_semaphore);
-        assert!(gates.buffer_device_address);
-        assert!(gates.descriptor_indexing);
 
         let gates = resolve_gates(DeviceFeatures::default(), &[]);
         assert!(!gates.synchronization2);
         assert!(!gates.timeline_semaphore);
-        assert!(!gates.buffer_device_address);
-        assert!(!gates.descriptor_indexing);
     }
 
     #[test]
@@ -248,10 +323,7 @@ mod tests {
         let disabled = vec!["timeline_semaphore".to_owned()];
         let gates = resolve_gates(all_features(), &disabled);
         assert!(!gates.timeline_semaphore, "the disabled gate is off");
-        assert!(
-            gates.synchronization2 && gates.buffer_device_address && gates.descriptor_indexing,
-            "other gates are untouched"
-        );
+        assert!(gates.synchronization2, "other gates are untouched");
     }
 
     #[test]
@@ -265,11 +337,6 @@ mod tests {
     fn unknown_capability_names_change_nothing() {
         let disabled = vec!["definitely_not_a_capability".to_owned()];
         let gates = resolve_gates(all_features(), &disabled);
-        assert!(
-            gates.synchronization2
-                && gates.timeline_semaphore
-                && gates.buffer_device_address
-                && gates.descriptor_indexing
-        );
+        assert!(gates.synchronization2 && gates.timeline_semaphore);
     }
 }

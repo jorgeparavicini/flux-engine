@@ -1,3 +1,4 @@
+mod binding;
 mod device;
 mod error;
 mod memory;
@@ -7,6 +8,10 @@ mod render;
 mod resource;
 
 pub use ash;
+pub use binding::global::{
+    GLOBAL_SET, GlobalDescriptors, PUSH_CONSTANT_BYTES, SHARED_STAGES, SamplerSlot, TableSizes,
+    TextureSlot,
+};
 pub use device::debug::take_validation_errors;
 pub use device::instance::Instance;
 pub use device::logical::RenderDevice;
@@ -20,4 +25,5 @@ pub use memory::tlsf::{Tlsf, TlsfAllocation, TlsfStats};
 pub use pipeline::shader::{ShaderModule, ShaderSource, ShaderStage, shaders};
 pub use render::schedule::{render_schedule, setup, shutdown_schedule, startup_schedule};
 pub use resource::gpu_buffer::GpuBuffer;
+pub use resource::gpu_image::{GpuImage, GpuImageDesc};
 pub use resource::upload::{StagingRing, StagingSlice, Uploader};

@@ -34,6 +34,14 @@ fn main() -> Result<(), BuildError> {
     let out_dir = PathBuf::from(env::var("OUT_DIR").map_err(|e| format!("OUT_DIR: {e}"))?);
     let compiler =
         shaderc::Compiler::new().map_err(|e| format!("failed to initialize shaderc: {e}"))?;
+    let mut options = shaderc::CompileOptions::new()
+        .map_err(|e| format!("failed to create shaderc options: {e}"))?;
+    // The renderer's floor: Vulkan 1.3, so shaders may use what it guarantees
+    // (buffer device addresses, non-uniform descriptor indexing).
+    options.set_target_env(
+        shaderc::TargetEnv::Vulkan,
+        shaderc::EnvVersion::Vulkan1_3 as u32,
+    );
     let mut shaders: Vec<CompiledShader> = Vec::new();
 
     let entries = fs::read_dir("shaders").map_err(|e| format!("shaders/: {e}"))?;
@@ -73,7 +81,7 @@ fn main() -> Result<(), BuildError> {
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         // shaderc's message already names the file and line.
         let artifact = compiler
-            .compile_into_spirv(&source, kind, file_name, "main", None)
+            .compile_into_spirv(&source, kind, file_name, "main", Some(&options))
             .map_err(|e| e.to_string())?;
 
         shaders.push(CompiledShader {

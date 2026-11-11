@@ -40,15 +40,22 @@ impl DedicatedAllocator {
 
 /// Allocates `size` bytes of `memory_type`, persistently mapped whole when
 /// that type is host-visible. Freeing the memory also unmaps it.
+///
+/// Every allocation (dedicated and pooled blocks alike) may back a buffer
+/// that shaders reach by device address, so all of it is allocated with the
+/// `DEVICE_ADDRESS` flag; the device floor guarantees the feature.
 pub fn allocate_device_memory(
     device: &ash::Device,
     properties: &vk::PhysicalDeviceMemoryProperties,
     memory_type: u32,
     size: u64,
 ) -> Result<(vk::DeviceMemory, Option<NonNull<u8>>), RendererError> {
+    let mut allocation_flags =
+        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
     let memory_info = vk::MemoryAllocateInfo::default()
         .allocation_size(size)
-        .memory_type_index(memory_type);
+        .memory_type_index(memory_type)
+        .push_next(&mut allocation_flags);
     let memory = unsafe { device.allocate_memory(&memory_info, None)? };
 
     let host_visible = properties.memory_types[memory_type as usize]

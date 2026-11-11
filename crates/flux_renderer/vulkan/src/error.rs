@@ -27,4 +27,6 @@ pub enum RendererError {
     StagingFull { requested: u64 },
     #[error("the device supports none of the candidate depth formats")]
     NoSupportedDepthFormat,
+    #[error("every one of the {capacity} {table} slots in the global descriptor table is in use")]
+    DescriptorTableFull { table: &'static str, capacity: u32 },
 }

@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// Slot-tagged holding bins for retired items. Vulkan-free; the caller
 /// supplies the frame slot whose fence wait just completed.
+#[derive(Debug)]
 pub struct RetireBins<T> {
     pending: Vec<T>,
     bins: Vec<Vec<T>>,

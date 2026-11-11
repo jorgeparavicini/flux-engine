@@ -4,9 +4,61 @@
 use flux_renderer_api::settings::{AppInfo, RendererSettings};
 use flux_renderer_vulkan::ash::vk;
 use flux_renderer_vulkan::{
-    DEFAULT_BLOCK_SIZE, GpuBuffer, GpuMemory, MemoryUsage, RenderDevice, ShaderModule,
-    ShaderSource, StagingRing, StagingSlice, Uploader, take_validation_errors,
+    DEFAULT_BLOCK_SIZE, GlobalDescriptors, GpuBuffer, GpuImage, GpuImageDesc, GpuMemory,
+    MemoryUsage, PUSH_CONSTANT_BYTES, RenderDevice, ShaderModule, ShaderSource, StagingRing,
+    StagingSlice, Uploader, shaders, take_validation_errors,
 };
+
+/// Records `record` into a one-shot command buffer on the graphics queue,
+/// which unlike the uploader's transfer queue can also dispatch compute,
+/// submits it and waits.
+fn submit_on_graphics(device: &RenderDevice, record: impl FnOnce(vk::CommandBuffer)) {
+    unsafe {
+        let pool = device
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+                    .queue_family_index(device.graphics.family),
+                None,
+            )
+            .expect("command pool");
+        let cmd = device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .expect("command buffer")[0];
+        let fence = device
+            .create_fence(&vk::FenceCreateInfo::default(), None)
+            .expect("fence");
+
+        device
+            .begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .expect("begin");
+        record(cmd);
+        device.end_command_buffer(cmd).expect("end");
+        let command_buffers = [cmd];
+        device
+            .queue_submit(
+                device.graphics.raw,
+                &[vk::SubmitInfo::default().command_buffers(&command_buffers)],
+                fence,
+            )
+            .expect("submit");
+        device
+            .wait_for_fences(&[fence], true, u64::MAX)
+            .expect("fence wait");
+
+        device.destroy_fence(fence, None);
+        device.destroy_command_pool(pool, None);
+    }
+}
 
 #[test]
 fn headless_device_creation_is_validation_clean() {
@@ -204,6 +256,195 @@ fn every_catalog_shader_loads_validation_clean() {
         for module in &modules {
             assert_ne!(module.raw(), vk::ShaderModule::null());
         }
+    }
+
+    drop(device);
+    drop(instance);
+    let errors = take_validation_errors();
+    assert!(errors.is_empty(), "validation errors recorded: {errors:#?}");
+}
+
+#[test]
+fn the_global_table_takes_textures_and_samplers_validation_clean() {
+    let _ = pretty_env_logger::try_init();
+    let app = AppInfo {
+        name: "flux bindless tests".to_owned(),
+        ..AppInfo::default()
+    };
+    let (instance, device) =
+        RenderDevice::new_headless(&app, &RendererSettings::default()).expect("headless device");
+
+    {
+        let mut memory = GpuMemory::new(&device);
+        let mut table = GlobalDescriptors::new(&device).expect("global descriptors");
+
+        let limits = device.capabilities.descriptor_limits;
+        let sizes = table.sizes();
+        assert!(sizes.textures > 0, "the texture table has slots");
+        assert!(
+            sizes.textures <= limits.sampled_images,
+            "and fits the device"
+        );
+        assert!(sizes.samplers > 0, "the sampler table has slots");
+        assert!(sizes.samplers <= limits.samplers, "and fits the device");
+        assert!(limits.push_constant_bytes >= PUSH_CONSTANT_BYTES);
+
+        let image = GpuImage::new(
+            &device,
+            &mut memory,
+            GpuImageDesc {
+                format: vk::Format::R8G8B8A8_UNORM,
+                extent: vk::Extent2D {
+                    width: 4,
+                    height: 4,
+                },
+                tiling: vk::ImageTiling::OPTIMAL,
+                usage: vk::ImageUsageFlags::SAMPLED,
+                aspects: vk::ImageAspectFlags::COLOR,
+            },
+            MemoryUsage::GpuOnly,
+            "bindless test texture",
+        )
+        .expect("texture");
+        let sampler = unsafe { device.create_sampler(&vk::SamplerCreateInfo::default(), None) }
+            .expect("sampler");
+
+        let first = table
+            .add_texture(image.view(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .expect("texture slot");
+        let second = table
+            .add_texture(image.view(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .expect("second texture slot");
+        assert_ne!(first, second, "every add gets its own slot");
+        let sampler_slot = table.add_sampler(sampler).expect("sampler slot");
+        assert_eq!(table.textures_in_use(), 2);
+        assert_eq!(table.samplers_in_use(), 1);
+
+        // Binding with most slots empty is what partially bound allows.
+        submit_on_graphics(&device, |cmd| {
+            table.bind(cmd, vk::PipelineBindPoint::GRAPHICS);
+            table.bind(cmd, vk::PipelineBindPoint::COMPUTE);
+        });
+
+        table.remove_texture(first);
+        table.remove_texture(second);
+        table.remove_sampler(sampler_slot);
+        for frame_slot in [0, 1, 0, 1] {
+            table.advance(frame_slot);
+        }
+        assert_eq!(table.textures_in_use(), 0, "removed slots come back");
+        assert_eq!(table.samplers_in_use(), 0);
+
+        device.wait_idle();
+        drop(table);
+        unsafe { device.destroy_sampler(sampler, None) };
+        drop(image);
+        memory.drain();
+    }
+
+    drop(device);
+    drop(instance);
+    let errors = take_validation_errors();
+    assert!(errors.is_empty(), "validation errors recorded: {errors:#?}");
+}
+
+/// The push-constant block `fill_sequence.comp` declares.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FillSequence {
+    target: vk::DeviceAddress,
+    count: u32,
+    first: u32,
+}
+
+#[test]
+fn compute_writes_land_through_a_buffer_device_address() {
+    const COUNT: u32 = 1000;
+    const FIRST: u32 = 7;
+
+    let _ = pretty_env_logger::try_init();
+    let app = AppInfo {
+        name: "flux device address tests".to_owned(),
+        ..AppInfo::default()
+    };
+    let (instance, device) =
+        RenderDevice::new_headless(&app, &RendererSettings::default()).expect("headless device");
+
+    {
+        let mut memory = GpuMemory::new(&device);
+        let table = GlobalDescriptors::new(&device).expect("global descriptors");
+        let target = GpuBuffer::new(
+            &device,
+            &mut memory,
+            u64::from(COUNT) * 4,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            MemoryUsage::Readback,
+            "device address target",
+        )
+        .expect("target buffer");
+        assert_ne!(target.address(), 0, "a bound buffer has an address");
+
+        let shader =
+            ShaderModule::new(&device, &shaders::fill_sequence::COMPUTE).expect("fill shader");
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(shader.source().stage.flags())
+            .module(shader.raw())
+            .name(shader.source().entry_point);
+        let pipeline = unsafe {
+            device.create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(table.pipeline_layout())],
+                None,
+            )
+        }
+        .expect("compute pipeline")[0];
+
+        submit_on_graphics(&device, |cmd| unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            table.bind(cmd, vk::PipelineBindPoint::COMPUTE);
+            table.push(
+                cmd,
+                &FillSequence {
+                    target: target.address(),
+                    count: COUNT,
+                    first: FIRST,
+                },
+            );
+            device.cmd_dispatch(cmd, COUNT.div_ceil(64), 1, 1);
+            // Shader writes must be made visible to the host before reading.
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ);
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+        });
+
+        let words: Vec<u32> = target
+            .read_all()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&word| u32::from_ne_bytes(word))
+            .collect();
+        let expected: Vec<u32> = (0..COUNT).map(|i| FIRST + i).collect();
+        assert_eq!(words, expected, "every word written through the address");
+
+        unsafe { device.destroy_pipeline(pipeline, None) };
+        drop(shader);
+        drop(target);
+        drop(table);
+        device.wait_idle();
+        memory.drain();
+        assert_eq!(memory.allocator.live(), 0, "everything returned");
     }
 
     drop(device);

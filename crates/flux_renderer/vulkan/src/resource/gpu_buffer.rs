@@ -19,6 +19,9 @@ pub struct GpuBuffer {
     allocation: Option<Allocation>,
     retirer: Retirer,
     size: u64,
+    /// Where shaders reach the buffer; queried once at creation, for
+    /// buffers created with `SHADER_DEVICE_ADDRESS` usage only.
+    address: Option<vk::DeviceAddress>,
 }
 
 impl GpuBuffer {
@@ -73,11 +76,20 @@ impl GpuBuffer {
 
         device.debug_utils.set_name(buffer, name);
 
+        // Only valid once memory is bound, so queried here, once.
+        let address = buffer_usage
+            .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+            .then(|| {
+                let info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+                unsafe { device.get_buffer_device_address(&info) }
+            });
+
         Ok(Self {
             raw: buffer,
             allocation: Some(allocation),
             retirer: memory.retirer(),
             size,
+            address,
         })
     }
 
@@ -89,6 +101,19 @@ impl GpuBuffer {
     #[must_use]
     pub const fn size(&self) -> u64 {
         self.size
+    }
+
+    /// The buffer's device address, for shaders to read and write it
+    /// through `GL_EXT_buffer_reference` pointers.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the buffer was created without `SHADER_DEVICE_ADDRESS`
+    /// usage; asking for its address is a caller bug.
+    #[must_use]
+    pub const fn address(&self) -> vk::DeviceAddress {
+        self.address
+            .expect("the buffer was created without SHADER_DEVICE_ADDRESS usage")
     }
 
     /// Copies `data` into the mapped allocation at `offset`.
@@ -186,6 +211,7 @@ mod tests {
             }),
             retirer: Retirer::for_tests(sender),
             size: storage.len() as u64,
+            address: None,
         }
     }
 
@@ -196,6 +222,14 @@ mod tests {
         buffer.write(2, &[7, 8, 9]);
         drop(buffer);
         assert_eq!(storage, [0, 0, 7, 8, 9, 0, 0, 0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "SHADER_DEVICE_ADDRESS")]
+    fn buffers_without_address_usage_have_no_address() {
+        let mut storage = [0u8; 4];
+        let buffer = host_buffer(&mut storage);
+        let _ = buffer.address();
     }
 
     #[test]

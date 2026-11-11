@@ -185,7 +185,8 @@ fn allocators(c: &mut Criterion) {
         device: device.raw_clone(),
         physical_device: device.physical,
         debug_settings: gpu_allocator::AllocatorDebugSettings::default(),
-        buffer_device_address: false,
+        // Ours allocates every block address-capable; so must the reference.
+        buffer_device_address: true,
         allocation_sizes: gpu_allocator::AllocationSizes::default(),
     })
     .expect("gpu-allocator");

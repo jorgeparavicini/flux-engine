@@ -1,10 +1,12 @@
 use crate::device::capabilities::{
-    CapabilityGates, DeviceCapabilities, DeviceFeatures, parse_disabled, resolve_gates,
+    CapabilityGates, DescriptorLimits, DeviceCapabilities, DeviceFeatures, parse_disabled,
+    resolve_gates,
 };
 use crate::device::instance::{Instance, MIN_SUPPORTED_API, format_version};
 use crate::error::RendererError;
 use ash::vk::{
-    PhysicalDeviceFeatures2, PhysicalDeviceVulkan12Features, PhysicalDeviceVulkan13Features,
+    PhysicalDeviceFeatures2, PhysicalDeviceProperties2, PhysicalDeviceVulkan12Features,
+    PhysicalDeviceVulkan12Properties, PhysicalDeviceVulkan13Features,
 };
 use ash::{khr, vk};
 use log::{debug, info};
@@ -56,6 +58,7 @@ struct QueriedDevice {
     present_modes: Vec<vk::PresentModeKHR>,
     memory: vk::PhysicalDeviceMemoryProperties,
     limits: vk::PhysicalDeviceLimits,
+    descriptor_limits: DescriptorLimits,
 }
 
 #[derive(Debug, Error)]
@@ -65,8 +68,8 @@ enum Rejection {
         format_version(MIN_SUPPORTED_API)
     )]
     BelowMinimumVersion { version: u32 },
-    #[error("missing required feature {0}")]
-    MissingFeature(&'static str),
+    #[error("missing required features {}", .0.join(", "))]
+    MissingFeatures(Vec<&'static str>),
     #[error("no queue family combination covers graphics, present, and transfer")]
     MissingQueueFamilies,
     #[error("missing required device extension {0}")]
@@ -225,7 +228,9 @@ fn query_device(
     surface: Option<vk::SurfaceKHR>,
 ) -> Result<QueriedDevice, RendererError> {
     let properties = unsafe { instance.get_physical_device_properties(physical_device) };
-    let features = if properties.api_version >= MIN_SUPPORTED_API {
+    // Vulkan 1.2 structs may only be chained on devices that know them.
+    let supports_floor_api = properties.api_version >= MIN_SUPPORTED_API;
+    let features = if supports_floor_api {
         let mut vulkan_12_features = PhysicalDeviceVulkan12Features::default();
         let mut vulkan_13_features = PhysicalDeviceVulkan13Features::default();
         let mut device_features = PhysicalDeviceFeatures2::default()
@@ -235,14 +240,48 @@ fn query_device(
 
         DeviceFeatures {
             sampler_anisotropy: device_features.features.sampler_anisotropy > 0,
-            descriptor_indexing: vulkan_12_features.descriptor_indexing > 0,
             buffer_device_address: vulkan_12_features.buffer_device_address > 0,
+            runtime_descriptor_array: vulkan_12_features.runtime_descriptor_array > 0,
+            descriptor_binding_partially_bound: vulkan_12_features
+                .descriptor_binding_partially_bound
+                > 0,
+            descriptor_binding_sampled_image_update_after_bind: vulkan_12_features
+                .descriptor_binding_sampled_image_update_after_bind
+                > 0,
+            descriptor_binding_update_unused_while_pending: vulkan_12_features
+                .descriptor_binding_update_unused_while_pending
+                > 0,
+            shader_sampled_image_array_non_uniform_indexing: vulkan_12_features
+                .shader_sampled_image_array_non_uniform_indexing
+                > 0,
             timeline_semaphore: vulkan_12_features.timeline_semaphore > 0,
             dynamic_rendering: vulkan_13_features.dynamic_rendering > 0,
             synchronization2: vulkan_13_features.synchronization2 > 0,
         }
     } else {
         DeviceFeatures::default()
+    };
+    let descriptor_limits = if supports_floor_api {
+        let mut vulkan_12_properties = PhysicalDeviceVulkan12Properties::default();
+        let mut device_properties =
+            PhysicalDeviceProperties2::default().push_next(&mut vulkan_12_properties);
+        unsafe {
+            instance.get_physical_device_properties2(physical_device, &mut device_properties);
+        }
+
+        DescriptorLimits {
+            sampled_images: vulkan_12_properties
+                .max_descriptor_set_update_after_bind_sampled_images
+                .min(
+                    vulkan_12_properties.max_per_stage_descriptor_update_after_bind_sampled_images,
+                ),
+            samplers: vulkan_12_properties
+                .max_descriptor_set_update_after_bind_samplers
+                .min(vulkan_12_properties.max_per_stage_descriptor_update_after_bind_samplers),
+            push_constant_bytes: properties.limits.max_push_constants_size,
+        }
+    } else {
+        DescriptorLimits::default()
     };
 
     let extension_properties =
@@ -278,6 +317,7 @@ fn query_device(
         device_type: properties.device_type,
         api_version: properties.api_version,
         limits: properties.limits,
+        descriptor_limits,
         features,
         portability_subset: extension_property_names.contains(&khr::portability_subset::NAME),
         has_swapchain_extension: REQUIRED_DEVICE_EXTENSIONS
@@ -302,8 +342,9 @@ fn evaluate(
             version: candidate.api_version,
         });
     }
-    if !candidate.features.dynamic_rendering {
-        return Err(Rejection::MissingFeature("dynamic_rendering"));
+    let missing = candidate.features.missing_floor();
+    if !missing.is_empty() {
+        return Err(Rejection::MissingFeatures(missing));
     }
     let Some(queues) = candidate.indices else {
         return Err(Rejection::MissingQueueFamilies);
@@ -336,8 +377,8 @@ fn evaluate(
         portability_subset: candidate.portability_subset,
         memory: candidate.memory,
         queues,
-        max_bound_descriptor_sets: candidate.limits.max_bound_descriptor_sets,
         max_sampler_anisotropy: candidate.limits.max_sampler_anisotropy,
+        descriptor_limits: candidate.descriptor_limits,
     };
 
     Ok((capabilities, score))
@@ -361,7 +402,11 @@ mod tests {
                 synchronization2: true,
                 timeline_semaphore: true,
                 buffer_device_address: true,
-                descriptor_indexing: true,
+                runtime_descriptor_array: true,
+                descriptor_binding_partially_bound: true,
+                descriptor_binding_sampled_image_update_after_bind: true,
+                descriptor_binding_update_unused_while_pending: true,
+                shader_sampled_image_array_non_uniform_indexing: true,
                 sampler_anisotropy: true,
             },
             portability_subset: false,
@@ -375,6 +420,11 @@ mod tests {
             present_modes: vec![vk::PresentModeKHR::FIFO],
             memory: vk::PhysicalDeviceMemoryProperties::default(),
             limits: vk::PhysicalDeviceLimits::default(),
+            descriptor_limits: DescriptorLimits {
+                sampled_images: 500_000,
+                samplers: 1024,
+                push_constant_bytes: 256,
+            },
         }
     }
 
@@ -407,8 +457,25 @@ mod tests {
         c.features.dynamic_rendering = false;
         assert!(matches!(
             evaluate(&c, INSTANCE_API, true),
-            Err(Rejection::MissingFeature(_))
+            Err(Rejection::MissingFeatures(_))
         ));
+    }
+
+    #[test]
+    fn missing_bindless_features_are_rejected_by_name() {
+        let mut c = candidate();
+        c.features.buffer_device_address = false;
+        c.features.shader_sampled_image_array_non_uniform_indexing = false;
+        let Err(Rejection::MissingFeatures(missing)) = evaluate(&c, INSTANCE_API, true) else {
+            panic!("bindless is floor");
+        };
+        assert_eq!(
+            missing,
+            vec![
+                "bufferDeviceAddress",
+                "shaderSampledImageArrayNonUniformIndexing"
+            ]
+        );
     }
 
     #[test]
@@ -454,11 +521,12 @@ mod tests {
     fn missing_optional_features_are_recorded_not_rejected() {
         let mut c = candidate();
         c.features.timeline_semaphore = false;
-        c.features.buffer_device_address = false;
+        c.features.synchronization2 = false;
+        c.features.sampler_anisotropy = false;
         let (capabilities, _) =
             evaluate(&c, INSTANCE_API, true).expect("optional features never reject");
         assert!(!capabilities.features.timeline_semaphore);
-        assert!(!capabilities.features.buffer_device_address);
+        assert!(!capabilities.features.synchronization2);
         assert!(capabilities.features.dynamic_rendering);
     }
 
@@ -570,6 +638,7 @@ mod tests {
         let (capabilities, _) = evaluate(&c, INSTANCE_API, true).expect("suitable");
         assert_eq!(capabilities.name, "test gpu");
         assert!(capabilities.portability_subset);
+        assert_eq!(capabilities.descriptor_limits, c.descriptor_limits);
         assert_eq!(
             capabilities.queues,
             QueueFamilyIndices {
