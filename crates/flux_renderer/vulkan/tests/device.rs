@@ -4,9 +4,10 @@
 use flux_renderer_api::settings::{AppInfo, RendererSettings};
 use flux_renderer_vulkan::ash::vk;
 use flux_renderer_vulkan::{
-    DEFAULT_BLOCK_SIZE, GlobalDescriptors, GpuBuffer, GpuImage, GpuImageDesc, GpuMemory,
-    MemoryUsage, PUSH_CONSTANT_BYTES, RenderDevice, ShaderModule, ShaderSource, StagingRing,
-    StagingSlice, Uploader, shaders, take_validation_errors,
+    Blend, ColorTarget, DEFAULT_BLOCK_SIZE, DynamicState, GlobalDescriptors, GpuBuffer, GpuImage,
+    GpuImageDesc, GpuMemory, GraphicsPipelineDesc, GraphicsPipelines, MemoryUsage,
+    PUSH_CONSTANT_BYTES, RenderDevice, ShaderModule, ShaderSource, StagingRing, StagingSlice,
+    Uploader, shaders, take_validation_errors,
 };
 
 /// Records `record` into a one-shot command buffer on the graphics queue,
@@ -58,6 +59,173 @@ fn submit_on_graphics(device: &RenderDevice, record: impl FnOnce(vk::CommandBuff
         device.destroy_fence(fence, None);
         device.destroy_command_pool(pool, None);
     }
+}
+
+/// Clears `target` to opaque black, records `draw` inside a dynamic
+/// rendering pass over it, and copies the result into `readback`, ready for
+/// the host to read. `target` must be a color image with transfer-source
+/// usage, fresh (undefined layout), and `readback` must hold all of it.
+fn render_and_read_back(
+    device: &RenderDevice,
+    target: &GpuImage,
+    readback: &GpuBuffer,
+    draw: impl FnOnce(vk::CommandBuffer),
+) {
+    let extent = target.extent;
+    let color_range = vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1);
+    let transition = |cmd,
+                      old,
+                      new,
+                      src: (vk::PipelineStageFlags, vk::AccessFlags),
+                      dst: (vk::PipelineStageFlags, vk::AccessFlags)| unsafe {
+        device.cmd_pipeline_barrier(
+            cmd,
+            src.0,
+            dst.0,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[vk::ImageMemoryBarrier::default()
+                .src_access_mask(src.1)
+                .dst_access_mask(dst.1)
+                .old_layout(old)
+                .new_layout(new)
+                .image(target.raw())
+                .subresource_range(color_range)],
+        );
+    };
+
+    submit_on_graphics(device, |cmd| unsafe {
+        transition(
+            cmd,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            (
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::AccessFlags::empty(),
+            ),
+            (
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            ),
+        );
+
+        let attachments = [vk::RenderingAttachmentInfo::default()
+            .image_view(target.view())
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                },
+            })];
+        device.cmd_begin_rendering(
+            cmd,
+            &vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D::default(),
+                    extent,
+                })
+                .layer_count(1)
+                .color_attachments(&attachments),
+        );
+        draw(cmd);
+        device.cmd_end_rendering(cmd);
+
+        transition(
+            cmd,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            (
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            ),
+            (
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_READ,
+            ),
+        );
+        copy_to_host(device, cmd, target, readback);
+    });
+}
+
+/// Records a copy of `target` (in `TRANSFER_SRC_OPTIMAL`) into `readback`,
+/// made visible to host reads.
+fn copy_to_host(
+    device: &RenderDevice,
+    cmd: vk::CommandBuffer,
+    target: &GpuImage,
+    readback: &GpuBuffer,
+) {
+    unsafe {
+        device.cmd_copy_image_to_buffer(
+            cmd,
+            target.raw(),
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            readback.raw(),
+            &[vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: target.extent.width,
+                    height: target.extent.height,
+                    depth: 1,
+                })],
+        );
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)],
+            &[],
+            &[],
+        );
+    }
+}
+
+/// A fresh color image of `format` and `extent` that can be rendered to and
+/// copied out, and a host-readable buffer large enough for a 4-byte-per-pixel
+/// copy of it.
+fn color_target(
+    device: &RenderDevice,
+    memory: &mut GpuMemory,
+    format: vk::Format,
+    extent: vk::Extent2D,
+) -> (GpuImage, GpuBuffer) {
+    let image = GpuImage::new(
+        device,
+        memory,
+        GpuImageDesc {
+            format,
+            extent,
+            tiling: vk::ImageTiling::OPTIMAL,
+            usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            aspects: vk::ImageAspectFlags::COLOR,
+        },
+        MemoryUsage::GpuOnly,
+        "test render target",
+    )
+    .expect("render target");
+    let readback = GpuBuffer::new(
+        device,
+        memory,
+        u64::from(extent.width) * u64::from(extent.height) * 4,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        MemoryUsage::Readback,
+        "test readback",
+    )
+    .expect("readback buffer");
+    (image, readback)
 }
 
 #[test]
@@ -445,6 +613,104 @@ fn compute_writes_land_through_a_buffer_device_address() {
         device.wait_idle();
         memory.drain();
         assert_eq!(memory.allocator.live(), 0, "everything returned");
+    }
+
+    drop(device);
+    drop(instance);
+    let errors = take_validation_errors();
+    assert!(errors.is_empty(), "validation errors recorded: {errors:#?}");
+}
+
+#[test]
+fn a_described_pipeline_renders_with_dynamic_viewport_and_scissor() {
+    const SIZE: u32 = 8;
+    const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+    const COLOR: [f32; 4] = [0.2, 0.4, 0.6, 1.0];
+    const DRAWN: [u8; 4] = [51, 102, 153, 255];
+    const CLEARED: [u8; 4] = [0, 0, 0, 255];
+
+    let _ = pretty_env_logger::try_init();
+    let app = AppInfo {
+        name: "flux pipeline tests".to_owned(),
+        ..AppInfo::default()
+    };
+    let (instance, device) =
+        RenderDevice::new_headless(&app, &RendererSettings::default()).expect("headless device");
+
+    {
+        let mut memory = GpuMemory::new(&device);
+        let table = GlobalDescriptors::new(&device).expect("global descriptors");
+        let mut pipelines = GraphicsPipelines::new(&device, table.pipeline_layout());
+
+        let desc = GraphicsPipelineDesc {
+            name: "fullscreen solid color",
+            vertex: &shaders::fullscreen::VERTEX,
+            fragment: Some(&shaders::solid_color::FRAGMENT),
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            color_targets: vec![ColorTarget {
+                format: FORMAT,
+                blend: None,
+            }],
+            depth_format: None,
+        };
+        let solid = pipelines.get_or_create(&device, &desc).expect("pipeline");
+        assert_eq!(
+            pipelines
+                .get_or_create(&device, &desc.clone())
+                .expect("pipeline"),
+            solid,
+            "an equal description reuses its pipeline"
+        );
+        let mut blended_desc = desc.clone();
+        blended_desc.color_targets[0].blend = Some(Blend::ALPHA);
+        let blended = pipelines
+            .get_or_create(&device, &blended_desc)
+            .expect("blended pipeline");
+        assert_ne!(blended, solid);
+        assert_eq!(pipelines.len(), 2);
+
+        let (target, readback) = color_target(
+            &device,
+            &mut memory,
+            FORMAT,
+            vk::Extent2D {
+                width: SIZE,
+                height: SIZE,
+            },
+        );
+
+        // Only the left half: viewport and scissor are dynamic state.
+        let mut state = DynamicState::new(vk::Extent2D {
+            width: SIZE / 2,
+            height: SIZE,
+        });
+        state.cull_mode = vk::CullModeFlags::NONE;
+
+        render_and_read_back(&device, &target, &readback, |cmd| {
+            pipelines.bind(cmd, solid, &state);
+            table.bind(cmd, vk::PipelineBindPoint::GRAPHICS);
+            table.push(cmd, &COLOR);
+            unsafe { device.cmd_draw(cmd, 3, 1, 0, 0) };
+        });
+
+        let pixels = readback.read_all();
+        let (pixels, _) = pixels.as_chunks::<4>();
+        for (index, pixel) in pixels.iter().enumerate() {
+            let column = u32::try_from(index).expect("an 8x8 image") % SIZE;
+            let expected = if column < SIZE / 2 { DRAWN } else { CLEARED };
+            assert_eq!(
+                *pixel, expected,
+                "pixel {index} (column {column}): the left half is drawn, the right half only cleared"
+            );
+        }
+        assert_eq!(pipelines.len(), 2, "rendering built no further pipeline");
+
+        drop(pipelines);
+        drop(table);
+        drop(target);
+        drop(readback);
+        device.wait_idle();
+        memory.drain();
     }
 
     drop(device);

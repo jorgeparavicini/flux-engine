@@ -42,6 +42,22 @@ pub struct ShaderSource {
     pub spirv: &'static [u32],
 }
 
+/// Shaders are identified by name and stage, which the catalog lists once
+/// each, so comparing and hashing never touch the SPIR-V.
+impl PartialEq for ShaderSource {
+    fn eq(&self, other: &Self) -> bool {
+        (self.name, self.stage) == (other.name, other.stage)
+    }
+}
+
+impl Eq for ShaderSource {}
+
+impl std::hash::Hash for ShaderSource {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.name, self.stage).hash(state);
+    }
+}
+
 impl ShaderSource {
     /// Every shader the build compiled.
     #[must_use]
