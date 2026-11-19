@@ -14,8 +14,9 @@
 //! Floor features have no gate: the renderer has no fallback path for them,
 //! so unsuitable devices are rejected during selection instead. The floor is
 //! dynamic rendering plus everything bindless binding needs: buffer device
-//! addresses and the descriptor-indexing features of one global,
-//! update-after-bind, partially bound texture and sampler table.
+//! addresses (read with scalar block layout, so `vec3` data packs tightly)
+//! and the descriptor-indexing features of one global, update-after-bind,
+//! partially bound texture and sampler table.
 
 use crate::device::selection::QueueFamilyIndices;
 use ash::vk;
@@ -64,6 +65,8 @@ pub struct DeviceFeatures {
     pub synchronization2: bool,
     pub timeline_semaphore: bool,
     pub buffer_device_address: bool,
+    /// C-like packing in shader buffers: `vec3` takes 12 bytes, not 16.
+    pub scalar_block_layout: bool,
     /// Unsized descriptor arrays (`sampler2D textures[]`).
     pub runtime_descriptor_array: bool,
     /// Table slots may be empty as long as shaders do not read them.
@@ -85,6 +88,7 @@ impl DeviceFeatures {
         [
             (self.dynamic_rendering, "dynamicRendering"),
             (self.buffer_device_address, "bufferDeviceAddress"),
+            (self.scalar_block_layout, "scalarBlockLayout"),
             (self.runtime_descriptor_array, "runtimeDescriptorArray"),
             (
                 self.descriptor_binding_partially_bound,
@@ -250,6 +254,7 @@ mod tests {
             synchronization2: true,
             timeline_semaphore: true,
             buffer_device_address: true,
+            scalar_block_layout: true,
             runtime_descriptor_array: true,
             descriptor_binding_partially_bound: true,
             descriptor_binding_sampled_image_update_after_bind: true,

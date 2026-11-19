@@ -27,6 +27,8 @@ pub use pipeline::desc::{
 };
 pub use pipeline::registry::{GraphicsPipelines, PipelineId};
 pub use pipeline::shader::{ShaderModule, ShaderSource, ShaderStage, shaders};
+pub use present::presenter::FRAMES_IN_FLIGHT;
+pub use render::forward::{FrameData, ViewData};
 pub use render::schedule::{render_schedule, setup, shutdown_schedule, startup_schedule};
 pub use resource::gpu_buffer::GpuBuffer;
 pub use resource::gpu_image::{GpuImage, GpuImageDesc};

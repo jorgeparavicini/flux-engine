@@ -1,19 +1,20 @@
 use crate::device::instance::{create_instance, destroy_instance};
 use crate::device::logical::{create_render_device, destroy_render_device};
 use crate::memory::gpu_memory::{create_gpu_memory, destroy_gpu_memory};
-use crate::pipeline::descriptors::{create_descriptors, destroy_descriptors};
-use crate::pipeline::graphics::{create_pipeline, destroy_pipeline};
 use crate::present::presenter::{create_presenter, destroy_presenter, rebuild_presenter};
 use crate::present::surface::create_surface;
 use crate::render::commands::{
-    create_command_buffer, create_command_pools, destroy_command_buffers, destroy_command_pools,
+    create_command_buffers, create_command_pools, destroy_command_pools,
+};
+use crate::render::forward::{
+    FrameData, create_frame_data, create_global_descriptors, create_pipelines,
+    destroy_global_descriptors, destroy_pipelines, prepare_forward_pass,
 };
 use crate::render::frame::{
     PresentationOutdated, clear_presentation_outdated, presentation_outdated, presentation_rebuilt,
     render, wait_device_idle,
 };
 use crate::render::mesh::{CoolVertex, MeshComponent, VulkanMesh, upload_meshes};
-use crate::resource::buffer::{UniformBuffers, create_uniform_buffers};
 use crate::resource::depth::{DepthBuffer, create_depth_buffer};
 use crate::resource::upload::{StagingRing, Uploader, create_upload_path};
 use flux_ecs::{Commands, Entity, Query, Schedule, World};
@@ -27,15 +28,15 @@ pub fn setup(world: &mut World) {
         vertices: vec![
             CoolVertex {
                 position: [0.0, -0.5, 0.0],
-                color: [1.0, 1.0, 1.0],
+                color: [1.0, 0.0, 0.0],
             },
             CoolVertex {
                 position: [0.5, 0.5, 0.0],
-                color: [1.0, 1.0, 1.0],
+                color: [0.0, 1.0, 0.0],
             },
             CoolVertex {
                 position: [-0.5, 0.5, 0.0],
-                color: [1.0, 1.0, 1.0],
+                color: [0.0, 0.0, 1.0],
             },
         ],
         indices: Some(vec![0, 2, 1]),
@@ -53,19 +54,23 @@ pub fn startup_schedule() -> Schedule {
     schedule.add(create_gpu_memory);
     schedule.add(create_upload_path);
     schedule.add(create_presenter);
-    schedule.add(create_pipeline);
     schedule.add(create_depth_buffer);
+    schedule.add(create_global_descriptors);
+    schedule.add(create_pipelines);
+    schedule.add(prepare_forward_pass);
     schedule.add(create_command_pools);
-    schedule.add(create_uniform_buffers);
-    schedule.add(create_descriptors);
-    schedule.add(create_command_buffer);
+    schedule.add(create_command_buffers);
+    schedule.add(create_frame_data);
     schedule.add(upload_meshes);
     schedule
 }
 
-/// Renders one frame. When the presentation is out of date, the presenter is
-/// rebuilt and, once that succeeds, its dependents are recreated in the same
-/// pass.
+/// Renders one frame.
+///
+/// When the presentation is out of date, the presenter is rebuilt and, once
+/// that succeeds, what depends on its extent or formats follows in the same
+/// pass: the depth buffer, and the forward pass's pipeline lookup, which
+/// finds the existing pipeline unless a format changed.
 pub fn render_schedule() -> Schedule {
     let mut schedule = Schedule::new();
     schedule.add(render);
@@ -73,21 +78,10 @@ pub fn render_schedule() -> Schedule {
         .add(rebuild_presenter)
         .run_if(presentation_outdated);
     schedule
-        .add(destroy_descriptors)
-        .run_if(presentation_rebuilt);
-    schedule
-        .add(destroy_command_buffers)
-        .run_if(presentation_rebuilt);
-    schedule.add(destroy_pipeline).run_if(presentation_rebuilt);
-    schedule.add(create_pipeline).run_if(presentation_rebuilt);
-    schedule
         .add(create_depth_buffer)
         .run_if(presentation_rebuilt);
     schedule
-        .add(create_descriptors)
-        .run_if(presentation_rebuilt);
-    schedule
-        .add(create_command_buffer)
+        .add(prepare_forward_pass)
         .run_if(presentation_rebuilt);
     schedule
         .add(clear_presentation_outdated)
@@ -99,9 +93,9 @@ pub fn render_schedule() -> Schedule {
 pub fn shutdown_schedule() -> Schedule {
     let mut schedule = Schedule::new();
     schedule.add(wait_device_idle);
-    schedule.add(destroy_descriptors);
     schedule.add(destroy_command_pools);
-    schedule.add(destroy_pipeline);
+    schedule.add(destroy_pipelines);
+    schedule.add(destroy_global_descriptors);
     schedule.add(release_gpu_resources);
     schedule.add(destroy_presenter);
     schedule.add(destroy_gpu_memory);
@@ -115,7 +109,7 @@ pub fn shutdown_schedule() -> Schedule {
 fn release_gpu_resources(meshes: Query<(Entity, &VulkanMesh)>, mut commands: Commands) {
     debug!("Releasing GPU resources");
     meshes.for_each(|(entity, _)| commands.remove::<VulkanMesh>(entity));
-    commands.remove_singleton::<UniformBuffers>();
+    commands.remove_singleton::<FrameData>();
     commands.remove_singleton::<DepthBuffer>();
     commands.remove_singleton::<StagingRing>();
     commands.remove_singleton::<Uploader>();

@@ -263,11 +263,6 @@ impl Presenter {
     }
 
     #[must_use]
-    pub const fn image_count(&self) -> usize {
-        self.images.len()
-    }
-
-    #[must_use]
     pub fn view(&self, image_index: u32) -> vk::ImageView {
         self.views[image_index as usize]
     }

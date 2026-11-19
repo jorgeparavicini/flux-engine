@@ -4,10 +4,10 @@
 use flux_renderer_api::settings::{AppInfo, RendererSettings};
 use flux_renderer_vulkan::ash::vk;
 use flux_renderer_vulkan::{
-    Blend, ColorTarget, DEFAULT_BLOCK_SIZE, DynamicState, GlobalDescriptors, GpuBuffer, GpuImage,
-    GpuImageDesc, GpuMemory, GraphicsPipelineDesc, GraphicsPipelines, MemoryUsage,
-    PUSH_CONSTANT_BYTES, RenderDevice, ShaderModule, ShaderSource, StagingRing, StagingSlice,
-    Uploader, shaders, take_validation_errors,
+    Blend, ColorTarget, DEFAULT_BLOCK_SIZE, DynamicState, FRAMES_IN_FLIGHT, FrameData,
+    GlobalDescriptors, GpuBuffer, GpuImage, GpuImageDesc, GpuMemory, GraphicsPipelineDesc,
+    GraphicsPipelines, MemoryUsage, PUSH_CONSTANT_BYTES, RenderDevice, ShaderModule, ShaderSource,
+    StagingRing, StagingSlice, Uploader, ViewData, shaders, take_validation_errors,
 };
 
 /// Records `record` into a one-shot command buffer on the graphics queue,
@@ -711,6 +711,71 @@ fn a_described_pipeline_renders_with_dynamic_viewport_and_scissor() {
         drop(readback);
         device.wait_idle();
         memory.drain();
+    }
+
+    drop(device);
+    drop(instance);
+    let errors = take_validation_errors();
+    assert!(errors.is_empty(), "validation errors recorded: {errors:#?}");
+}
+
+#[test]
+fn frame_data_has_one_view_buffer_per_frame_slot() {
+    let _ = pretty_env_logger::try_init();
+    let app = AppInfo {
+        name: "flux frame data tests".to_owned(),
+        ..AppInfo::default()
+    };
+    let (instance, device) =
+        RenderDevice::new_headless(&app, &RendererSettings::default()).expect("headless device");
+
+    {
+        let mut memory = GpuMemory::new(&device);
+        let mut frame_data = FrameData::new(&device, &mut memory).expect("frame data");
+
+        // Keyed on frame slots, never on swapchain images: a presenter
+        // rebuild with more images cannot index past the end. Regression
+        // for the uniform buffers that were sized to the image count once
+        // while their descriptors followed every rebuild.
+        assert_eq!(frame_data.slots(), FRAMES_IN_FLIGHT);
+
+        let addresses: Vec<_> = (0..FRAMES_IN_FLIGHT)
+            .map(|slot| frame_data.view_address(slot))
+            .collect();
+        for (slot, &address) in addresses.iter().enumerate() {
+            assert_ne!(address, 0, "slot {slot} has an address");
+            assert!(
+                !addresses[..slot].contains(&address),
+                "slot {slot} has its own buffer"
+            );
+        }
+
+        for slot in 0..FRAMES_IN_FLIGHT {
+            let scale = f32::from(u8::try_from(slot + 2).expect("a handful of slots"));
+            frame_data.write_view(
+                slot,
+                &ViewData {
+                    view_projection: glam::Mat4::from_scale(glam::Vec3::splat(scale)),
+                },
+            );
+        }
+        // Rewriting one slot leaves the others alone.
+        frame_data.write_view(
+            0,
+            &ViewData {
+                view_projection: glam::Mat4::IDENTITY,
+            },
+        );
+        assert_eq!(frame_data.view(0).view_projection, glam::Mat4::IDENTITY);
+        assert_eq!(
+            frame_data.view(1).view_projection,
+            glam::Mat4::from_scale(glam::Vec3::splat(3.0))
+        );
+
+        drop(frame_data);
+        device.wait_idle();
+        memory.drain();
+        assert_eq!(memory.allocator.live(), 0, "everything returned");
     }
 
     drop(device);

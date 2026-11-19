@@ -241,6 +241,7 @@ fn query_device(
         DeviceFeatures {
             sampler_anisotropy: device_features.features.sampler_anisotropy > 0,
             buffer_device_address: vulkan_12_features.buffer_device_address > 0,
+            scalar_block_layout: vulkan_12_features.scalar_block_layout > 0,
             runtime_descriptor_array: vulkan_12_features.runtime_descriptor_array > 0,
             descriptor_binding_partially_bound: vulkan_12_features
                 .descriptor_binding_partially_bound
@@ -402,6 +403,7 @@ mod tests {
                 synchronization2: true,
                 timeline_semaphore: true,
                 buffer_device_address: true,
+                scalar_block_layout: true,
                 runtime_descriptor_array: true,
                 descriptor_binding_partially_bound: true,
                 descriptor_binding_sampled_image_update_after_bind: true,

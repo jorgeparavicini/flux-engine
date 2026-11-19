@@ -1,6 +1,6 @@
 use crate::device::logical::RenderDevice;
 use crate::error::RendererError;
-use crate::present::presenter::Presenter;
+use crate::present::presenter::FRAMES_IN_FLIGHT;
 use ash::vk;
 use flux_ecs::Commands;
 use flux_ecs::Single;
@@ -48,6 +48,7 @@ pub fn destroy_command_pools(
     commands.remove_singleton::<CommandPools>();
 }
 
+/// The frame command buffers, indexed by frame slot. Freed with their pool.
 #[derive(flux_ecs::Component)]
 pub struct CommandBuffers {
     pub command_buffers: Vec<vk::CommandBuffer>,
@@ -61,41 +62,28 @@ impl Deref for CommandBuffers {
     }
 }
 
-pub fn create_command_buffer(
+/// Allocates one command buffer per frame slot. A slot's buffer is
+/// re-recorded only after that slot's fence wait, so it is never reset
+/// while the GPU still executes it; swapchain rebuilds leave them alone.
+pub fn create_command_buffers(
     device: Single<&RenderDevice>,
     command_pools: Single<&CommandPools>,
-    presenter: Single<&Presenter>,
     mut commands: Commands,
 ) -> Result<(), RendererError> {
-    debug!("Creating command buffer");
+    debug!("Creating command buffers");
 
     let allocate_info = vk::CommandBufferAllocateInfo::default()
         .command_pool(command_pools.graphics)
         .level(vk::CommandBufferLevel::PRIMARY)
-        .command_buffer_count(
-            u32::try_from(presenter.image_count()).expect("Vulkan counts swapchain images in u32"),
-        );
+        .command_buffer_count(u32::try_from(FRAMES_IN_FLIGHT).expect("a handful of frame slots"));
 
     let command_buffers = unsafe { device.allocate_command_buffers(&allocate_info)? };
-    for (i, buffer) in command_buffers.iter().enumerate() {
+    for (slot, buffer) in command_buffers.iter().enumerate() {
         device
             .debug_utils
-            .set_name(*buffer, &format!("frame command buffer {i}"));
+            .set_name(*buffer, &format!("frame command buffer {slot}"));
     }
     commands.insert_singleton(CommandBuffers { command_buffers });
 
     Ok(())
-}
-
-pub fn destroy_command_buffers(
-    device: Single<&RenderDevice>,
-    command_pools: Single<&CommandPools>,
-    command_buffers: Single<&CommandBuffers>,
-    mut commands: Commands,
-) {
-    debug!("Destroying command buffers");
-    unsafe {
-        device.free_command_buffers(command_pools.graphics, &command_buffers.command_buffers);
-    }
-    commands.remove_singleton::<CommandBuffers>();
 }

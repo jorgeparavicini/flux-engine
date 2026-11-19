@@ -168,6 +168,7 @@ fn enabled_features(features: DeviceFeatures, gates: CapabilityGates) -> Enabled
     let v12 = vk::PhysicalDeviceVulkan12Features::default()
         .timeline_semaphore(features.timeline_semaphore && gates.timeline_semaphore)
         .buffer_device_address(true)
+        .scalar_block_layout(true)
         .runtime_descriptor_array(true)
         .descriptor_binding_partially_bound(true)
         .descriptor_binding_sampled_image_update_after_bind(true)
@@ -217,6 +218,7 @@ mod tests {
             synchronization2: true,
             timeline_semaphore: true,
             buffer_device_address: true,
+            scalar_block_layout: true,
             runtime_descriptor_array: true,
             descriptor_binding_partially_bound: true,
             descriptor_binding_sampled_image_update_after_bind: true,
@@ -244,6 +246,7 @@ mod tests {
             "dynamic rendering is floor: on even with every gate closed"
         );
         assert_eq!(enabled.v12.buffer_device_address, vk::TRUE);
+        assert_eq!(enabled.v12.scalar_block_layout, vk::TRUE);
         assert_eq!(enabled.v12.runtime_descriptor_array, vk::TRUE);
         assert_eq!(enabled.v12.descriptor_binding_partially_bound, vk::TRUE);
         assert_eq!(

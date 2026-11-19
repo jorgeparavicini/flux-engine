@@ -101,13 +101,15 @@ fn upload_mesh(
     // SAFETY: `CoolVertex` is `repr(C)` with only `f32` fields, so it has no
     // padding bytes.
     let vertex_bytes = unsafe { as_bytes(&mesh.vertices) };
+    // The shader pulls vertices through the buffer's device address, so it
+    // is a storage buffer, not a vertex buffer.
     let vertex_buffer = upload_buffer(
         device,
         memory,
         staging,
         uploader,
         vertex_bytes,
-        vk::BufferUsageFlags::VERTEX_BUFFER,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
         "mesh vertex buffer",
     )?;
 

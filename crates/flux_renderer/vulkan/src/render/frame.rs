@@ -1,18 +1,15 @@
 use crate::device::logical::RenderDevice;
 use crate::error::RendererError;
-use crate::memory::gpu_memory::GpuMemory;
-use crate::pipeline::descriptors::Descriptors;
-use crate::pipeline::graphics::Pipeline;
+use crate::pipeline::desc::{DepthState, DynamicState};
 use crate::present::presenter::{Acquire, Frame, Presenter};
 use crate::render::commands::CommandBuffers;
+use crate::render::forward::{ForwardPush, ForwardResources, FrameRecycling, ViewData};
 use crate::render::mesh::VulkanMesh;
-use crate::resource::depth::DepthBuffer;
-use crate::resource::upload::StagingRing;
 use ash::vk;
-use ash::vk::IndexType;
 use flux_ecs::Query;
 use flux_ecs::Single;
 use flux_ecs::World;
+use glam::Mat4;
 
 /// True while the presentation no longer matches the surface; the recreation
 /// systems in the render schedule run while set.
@@ -45,13 +42,10 @@ pub fn render(
     device: Single<&RenderDevice>,
     mut presenter: Single<&mut Presenter>,
     command_buffers: Single<&CommandBuffers>,
-    depth_buffer: Single<&DepthBuffer>,
-    pipeline: Single<&Pipeline>,
+    mut forward: ForwardResources,
     meshes: Query<&VulkanMesh>,
-    descriptors: Single<&Descriptors>,
     mut outdated: Single<&mut PresentationOutdated>,
-    mut memory: Single<&mut GpuMemory>,
-    mut staging: Single<&mut StagingRing>,
+    mut recycling: FrameRecycling,
 ) -> Result<(), RendererError> {
     if presenter.needs_rebuild() {
         outdated.0 = true;
@@ -66,20 +60,27 @@ pub fn render(
         }
     };
     // The acquire waited on this slot's fence, so everything the slot last
-    // used is provably done.
-    memory.advance(frame.slot);
-    staging.advance(frame.slot);
+    // used is provably done: its memory, staging space, table slots, view
+    // buffer and command buffer.
+    recycling.memory.advance(frame.slot);
+    recycling.staging.advance(frame.slot);
+    forward.descriptors.advance(frame.slot);
+    // No camera yet: positions are already in clip space.
+    forward.frame_data.write_view(
+        frame.slot,
+        &ViewData {
+            view_projection: Mat4::IDENTITY,
+        },
+    );
 
-    let command_buffer = command_buffers.command_buffers[frame.image_index as usize];
+    let command_buffer = command_buffers.command_buffers[frame.slot];
     record_command_buffer(
         &device,
         command_buffer,
         &presenter,
         &frame,
-        &depth_buffer,
-        &pipeline,
+        &forward,
         meshes,
-        &descriptors,
     )?;
 
     // The acquired image must be ready before color output; rendering
@@ -108,16 +109,13 @@ pub fn wait_device_idle(device: Single<&RenderDevice>) {
     device.wait_idle();
 }
 
-#[allow(clippy::too_many_arguments)]
 fn record_command_buffer(
     device: &RenderDevice,
     command_buffer: vk::CommandBuffer,
     presenter: &Presenter,
     frame: &Frame,
-    depth_buffer: &DepthBuffer,
-    pipeline: &Pipeline,
+    forward: &ForwardResources,
     meshes: Query<&VulkanMesh>,
-    descriptors: &Descriptors,
 ) -> Result<(), vk::Result> {
     let image = presenter.image(frame.image_index);
     unsafe {
@@ -180,7 +178,7 @@ fn record_command_buffer(
             .clear_value(color_clear_value);
 
         let depth_attachment_info = vk::RenderingAttachmentInfo::default()
-            .image_view(depth_buffer.image.view())
+            .image_view(forward.depth.image.view())
             .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::STORE)
@@ -194,33 +192,14 @@ fn record_command_buffer(
             .depth_attachment(&depth_attachment_info);
 
         device.cmd_begin_rendering(command_buffer, &rendering_info);
-        device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, **pipeline);
-
-        device.cmd_bind_descriptor_sets(
+        draw_meshes(
+            device,
             command_buffer,
-            vk::PipelineBindPoint::GRAPHICS,
-            pipeline.layout,
-            0,
-            &[descriptors.descriptor_sets[frame.image_index as usize]],
-            &[],
+            forward,
+            frame.slot,
+            presenter.extent,
+            meshes,
         );
-
-        meshes.for_each(|mesh| {
-            device.cmd_bind_vertex_buffers(command_buffer, 0, &[mesh.vertex_buffer.raw()], &[0]);
-            match &mesh.indices {
-                Some(indices) => {
-                    device.cmd_bind_index_buffer(
-                        command_buffer,
-                        indices.buffer.raw(),
-                        0,
-                        IndexType::UINT32,
-                    );
-                    device.cmd_draw_indexed(command_buffer, indices.count, 1, 0, 0, 0);
-                }
-                None => device.cmd_draw(command_buffer, mesh.vertex_count, 1, 0, 0),
-            }
-        });
-
         device.cmd_end_rendering(command_buffer);
 
         let image_barrier_to_present = vk::ImageMemoryBarrier::default()
@@ -251,4 +230,42 @@ fn record_command_buffer(
 
         Ok(())
     }
+}
+
+/// Records the forward pass's draws inside the open rendering pass: one
+/// pipeline and table bind, then per mesh its push constants and a draw.
+/// No vertex buffer is bound; the shader pulls vertices by address.
+fn draw_meshes(
+    device: &RenderDevice,
+    cmd: vk::CommandBuffer,
+    forward: &ForwardResources,
+    slot: usize,
+    extent: vk::Extent2D,
+    meshes: Query<&VulkanMesh>,
+) {
+    let mut state = DynamicState::new(extent);
+    state.depth = Some(DepthState::OPAQUE);
+    forward.pipelines.bind(cmd, forward.pass.pipeline, &state);
+    forward
+        .descriptors
+        .bind(cmd, vk::PipelineBindPoint::GRAPHICS);
+
+    let view = forward.frame_data.view_address(slot);
+    meshes.for_each(|mesh| {
+        forward.descriptors.push(
+            cmd,
+            &ForwardPush {
+                vertices: mesh.vertex_buffer.address(),
+                view,
+            },
+        );
+        unsafe {
+            if let Some(indices) = &mesh.indices {
+                device.cmd_bind_index_buffer(cmd, indices.buffer.raw(), 0, vk::IndexType::UINT32);
+                device.cmd_draw_indexed(cmd, indices.count, 1, 0, 0, 0);
+            } else {
+                device.cmd_draw(cmd, mesh.vertex_count, 1, 0, 0);
+            }
+        }
+    });
 }
