@@ -78,6 +78,10 @@ pub struct DeviceFeatures {
     /// Shaders may index the table with per-draw or per-pixel values.
     pub shader_sampled_image_array_non_uniform_indexing: bool,
     pub sampler_anisotropy: bool,
+    /// `VK_EXT_shader_object`: shaders bound without pipelines, with every
+    /// state set at record time. Native on current desktop drivers and in
+    /// Mesa; on `MoltenVK` only through the SDK's emulation layer.
+    pub shader_object: bool,
 }
 
 impl DeviceFeatures {
@@ -124,6 +128,8 @@ impl DeviceFeatures {
 pub struct CapabilityGates {
     pub synchronization2: bool,
     pub timeline_semaphore: bool,
+    /// Graphics shaders bind as shader objects instead of pipelines.
+    pub shader_object: bool,
 }
 
 /// Parses the `FLUX_DISABLED_CAPABILITIES` environment variable: a
@@ -144,6 +150,7 @@ pub fn resolve_gates(features: DeviceFeatures, disabled: &[String]) -> Capabilit
     let mut gates = CapabilityGates {
         synchronization2: features.synchronization2,
         timeline_semaphore: features.timeline_semaphore,
+        shader_object: features.shader_object,
     };
     for name in disabled {
         // The single place a gate name in the override vocabulary is tied to
@@ -151,6 +158,7 @@ pub fn resolve_gates(features: DeviceFeatures, disabled: &[String]) -> Capabilit
         let gate = match name.as_str() {
             "synchronization2" => &mut gates.synchronization2,
             "timeline_semaphore" => &mut gates.timeline_semaphore,
+            "shader_object" => &mut gates.shader_object,
             _ => {
                 warn!("unknown capability {name:?} in FLUX_DISABLED_CAPABILITIES; ignoring");
                 continue;
@@ -236,10 +244,15 @@ pub fn report(capabilities: &DeviceCapabilities, gates: CapabilityGates) -> Stri
         "  synchronization2: {}",
         gate_state(f.synchronization2, gates.synchronization2)
     );
-    let _ = write!(
+    let _ = writeln!(
         out,
         "  timeline semaphores: {}",
         gate_state(f.timeline_semaphore, gates.timeline_semaphore)
+    );
+    let _ = write!(
+        out,
+        "  shader objects: {}",
+        gate_state(f.shader_object, gates.shader_object)
     );
     out
 }
@@ -261,6 +274,7 @@ mod tests {
             descriptor_binding_update_unused_while_pending: true,
             shader_sampled_image_array_non_uniform_indexing: true,
             sampler_anisotropy: true,
+            shader_object: true,
         }
     }
 
@@ -288,6 +302,7 @@ mod tests {
         features.synchronization2 = false;
         features.timeline_semaphore = false;
         features.sampler_anisotropy = false;
+        features.shader_object = false;
         assert_eq!(features.missing_floor(), Vec::<&str>::new());
     }
 
@@ -317,10 +332,12 @@ mod tests {
         let gates = resolve_gates(all_features(), &[]);
         assert!(gates.synchronization2);
         assert!(gates.timeline_semaphore);
+        assert!(gates.shader_object);
 
         let gates = resolve_gates(DeviceFeatures::default(), &[]);
         assert!(!gates.synchronization2);
         assert!(!gates.timeline_semaphore);
+        assert!(!gates.shader_object);
     }
 
     #[test]
@@ -342,6 +359,15 @@ mod tests {
     fn unknown_capability_names_change_nothing() {
         let disabled = vec!["definitely_not_a_capability".to_owned()];
         let gates = resolve_gates(all_features(), &disabled);
+        assert!(gates.synchronization2 && gates.timeline_semaphore && gates.shader_object);
+    }
+
+    #[test]
+    fn the_shader_object_gate_can_be_forced_off() {
+        // How CI runs the device tests on the pipeline backend.
+        let disabled = parse_disabled("shader_object");
+        let gates = resolve_gates(all_features(), &disabled);
+        assert!(!gates.shader_object);
         assert!(gates.synchronization2 && gates.timeline_semaphore);
     }
 }

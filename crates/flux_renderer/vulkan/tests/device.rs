@@ -4,10 +4,11 @@
 use flux_renderer_api::settings::{AppInfo, RendererSettings};
 use flux_renderer_vulkan::ash::vk;
 use flux_renderer_vulkan::{
-    Blend, ColorTarget, DEFAULT_BLOCK_SIZE, DynamicState, FRAMES_IN_FLIGHT, FrameData,
-    GlobalDescriptors, GpuBuffer, GpuImage, GpuImageDesc, GpuMemory, GraphicsPipelineDesc,
-    GraphicsPipelines, MemoryUsage, PUSH_CONSTANT_BYTES, RenderDevice, ShaderModule, ShaderSource,
-    StagingRing, StagingSlice, Uploader, ViewData, shaders, take_validation_errors,
+    Blend, ColorTarget, DEFAULT_BLOCK_SIZE, DepthState, DynamicState, FRAMES_IN_FLIGHT,
+    ForwardPush, FrameData, GlobalDescriptors, GpuBuffer, GpuImage, GpuImageDesc, GpuMemory,
+    GraphicsPipelineDesc, GraphicsPipelines, MemoryUsage, PUSH_CONSTANT_BYTES, PipelineBackend,
+    RenderDevice, ShaderModule, ShaderSource, StagingRing, StagingSlice, Uploader, ViewData,
+    forward_pipeline_desc, shaders, take_validation_errors,
 };
 
 /// Records `record` into a one-shot command buffer on the graphics queue,
@@ -61,22 +62,26 @@ fn submit_on_graphics(device: &RenderDevice, record: impl FnOnce(vk::CommandBuff
     }
 }
 
-/// Clears `target` to opaque black, records `draw` inside a dynamic
-/// rendering pass over it, and copies the result into `readback`, ready for
-/// the host to read. `target` must be a color image with transfer-source
-/// usage, fresh (undefined layout), and `readback` must hold all of it.
+/// Clears `target` to opaque black (and `depth`, if given, to 1.0), records
+/// `draw` inside a dynamic rendering pass over them, and copies the color
+/// result into `readback`, ready for the host to read. Both images must be
+/// fresh (undefined layout); `target` needs transfer-source usage, and
+/// `readback` must hold all of it.
 fn render_and_read_back(
     device: &RenderDevice,
     target: &GpuImage,
+    depth: Option<&GpuImage>,
     readback: &GpuBuffer,
     draw: impl FnOnce(vk::CommandBuffer),
 ) {
-    let extent = target.extent;
-    let color_range = vk::ImageSubresourceRange::default()
-        .aspect_mask(vk::ImageAspectFlags::COLOR)
-        .level_count(1)
-        .layer_count(1);
+    let range = |aspect| {
+        vk::ImageSubresourceRange::default()
+            .aspect_mask(aspect)
+            .level_count(1)
+            .layer_count(1)
+    };
     let transition = |cmd,
+                      (image, aspect): (&GpuImage, vk::ImageAspectFlags),
                       old,
                       new,
                       src: (vk::PipelineStageFlags, vk::AccessFlags),
@@ -93,14 +98,33 @@ fn render_and_read_back(
                 .dst_access_mask(dst.1)
                 .old_layout(old)
                 .new_layout(new)
-                .image(target.raw())
-                .subresource_range(color_range)],
+                .image(image.raw())
+                .subresource_range(range(aspect))],
         );
     };
 
     submit_on_graphics(device, |cmd| unsafe {
+        if let Some(depth) = depth {
+            transition(
+                cmd,
+                (depth, vk::ImageAspectFlags::DEPTH),
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                (
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::AccessFlags::empty(),
+                ),
+                (
+                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                ),
+            );
+        }
         transition(
             cmd,
+            (target, vk::ImageAspectFlags::COLOR),
             vk::ImageLayout::UNDEFINED,
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             (
@@ -113,31 +137,13 @@ fn render_and_read_back(
             ),
         );
 
-        let attachments = [vk::RenderingAttachmentInfo::default()
-            .image_view(target.view())
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .clear_value(vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: [0.0, 0.0, 0.0, 1.0],
-                },
-            })];
-        device.cmd_begin_rendering(
-            cmd,
-            &vk::RenderingInfo::default()
-                .render_area(vk::Rect2D {
-                    offset: vk::Offset2D::default(),
-                    extent,
-                })
-                .layer_count(1)
-                .color_attachments(&attachments),
-        );
+        begin_rendering(device, cmd, target, depth);
         draw(cmd);
         device.cmd_end_rendering(cmd);
 
         transition(
             cmd,
+            (target, vk::ImageAspectFlags::COLOR),
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             (
@@ -151,6 +157,50 @@ fn render_and_read_back(
         );
         copy_to_host(device, cmd, target, readback);
     });
+}
+
+/// Begins dynamic rendering over all of `target`, cleared to opaque black,
+/// and `depth` if given, cleared to 1.0. Both must be in attachment layout.
+fn begin_rendering(
+    device: &RenderDevice,
+    cmd: vk::CommandBuffer,
+    target: &GpuImage,
+    depth: Option<&GpuImage>,
+) {
+    let attachments = [vk::RenderingAttachmentInfo::default()
+        .image_view(target.view())
+        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: [0.0, 0.0, 0.0, 1.0],
+            },
+        })];
+    let depth_attachment = depth.map(|depth| {
+        vk::RenderingAttachmentInfo::default()
+            .image_view(depth.view())
+            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .clear_value(vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: 1.0,
+                    stencil: 0,
+                },
+            })
+    });
+    let mut rendering = vk::RenderingInfo::default()
+        .render_area(vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: target.extent,
+        })
+        .layer_count(1)
+        .color_attachments(&attachments);
+    if let Some(depth_attachment) = &depth_attachment {
+        rendering = rendering.depth_attachment(depth_attachment);
+    }
+    unsafe { device.cmd_begin_rendering(cmd, &rendering) };
 }
 
 /// Records a copy of `target` (in `TRANSFER_SRC_OPTIMAL`) into `readback`,
@@ -640,7 +690,10 @@ fn a_described_pipeline_renders_with_dynamic_viewport_and_scissor() {
     {
         let mut memory = GpuMemory::new(&device);
         let table = GlobalDescriptors::new(&device).expect("global descriptors");
-        let mut pipelines = GraphicsPipelines::new(&device, table.pipeline_layout());
+        // The preferred backend: CI runs this test with the shader_object
+        // gate open and forced off, covering both.
+        let mut pipelines =
+            GraphicsPipelines::new(&device, &table, PipelineBackend::preferred(&device));
 
         let desc = GraphicsPipelineDesc {
             name: "fullscreen solid color",
@@ -686,7 +739,7 @@ fn a_described_pipeline_renders_with_dynamic_viewport_and_scissor() {
         });
         state.cull_mode = vk::CullModeFlags::NONE;
 
-        render_and_read_back(&device, &target, &readback, |cmd| {
+        render_and_read_back(&device, &target, None, &readback, |cmd| {
             pipelines.bind(cmd, solid, &state);
             table.bind(cmd, vk::PipelineBindPoint::GRAPHICS);
             table.push(cmd, &COLOR);
@@ -776,6 +829,153 @@ fn frame_data_has_one_view_buffer_per_frame_slot() {
         device.wait_idle();
         memory.drain();
         assert_eq!(memory.allocator.live(), 0, "everything returned");
+    }
+
+    drop(device);
+    drop(instance);
+    let errors = take_validation_errors();
+    assert!(errors.is_empty(), "validation errors recorded: {errors:#?}");
+}
+
+/// Renders the forward pipeline on `backend` into an 8x8 image and returns
+/// its pixels. Three triangles go through vertex pulling, drawn as the
+/// forward pass draws meshes (back-face culling, opaque depth):
+///
+/// - near (z 0.25), red: the top-left half, below the diagonal
+/// - far (z 0.75), green: the whole target, drawn after the red one, so the
+///   depth test keeps the red half
+/// - nearest (z 0.1), blue: the whole target but wound clockwise, so it is
+///   back-facing and culled
+fn render_forward(device: &RenderDevice, backend: PipelineBackend) -> Vec<u8> {
+    const SIZE: u32 = 8;
+    const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+    const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
+    // Position, then color: the forward shader's scalar `Vertex`. In
+    // framebuffer space (y down) top-left, bottom-left, top-right is
+    // counter-clockwise, the front face.
+    #[rustfmt::skip]
+    const VERTICES: [[f32; 6]; 9] = [
+        [-1.0, -1.0, 0.25,  1.0, 0.0, 0.0],
+        [-1.0,  1.0, 0.25,  1.0, 0.0, 0.0],
+        [ 1.0, -1.0, 0.25,  1.0, 0.0, 0.0],
+        [-1.0, -1.0, 0.75,  0.0, 1.0, 0.0],
+        [-1.0,  3.0, 0.75,  0.0, 1.0, 0.0],
+        [ 3.0, -1.0, 0.75,  0.0, 1.0, 0.0],
+        [-1.0, -1.0, 0.1,   0.0, 0.0, 1.0],
+        [ 3.0, -1.0, 0.1,   0.0, 0.0, 1.0],
+        [-1.0,  3.0, 0.1,   0.0, 0.0, 1.0],
+    ];
+
+    let extent = vk::Extent2D {
+        width: SIZE,
+        height: SIZE,
+    };
+    let mut memory = GpuMemory::new(device);
+    let table = GlobalDescriptors::new(device).expect("global descriptors");
+    let mut pipelines = GraphicsPipelines::new(device, &table, backend);
+    let forward = pipelines
+        .get_or_create(device, &forward_pipeline_desc(FORMAT, DEPTH_FORMAT))
+        .expect("forward pipeline");
+
+    let mut vertices = GpuBuffer::new(
+        device,
+        &mut memory,
+        size_of_val(&VERTICES) as u64,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        MemoryUsage::CpuToGpu,
+        "forward test vertices",
+    )
+    .expect("vertex buffer");
+    vertices.write(0, bytemuck::cast_slice(&VERTICES));
+    let mut frame_data = FrameData::new(device, &mut memory).expect("frame data");
+    frame_data.write_view(
+        0,
+        &ViewData {
+            view_projection: glam::Mat4::IDENTITY,
+        },
+    );
+
+    let (target, readback) = color_target(device, &mut memory, FORMAT, extent);
+    let depth = GpuImage::new(
+        device,
+        &mut memory,
+        GpuImageDesc {
+            format: DEPTH_FORMAT,
+            extent,
+            tiling: vk::ImageTiling::OPTIMAL,
+            usage: vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            aspects: vk::ImageAspectFlags::DEPTH,
+        },
+        MemoryUsage::GpuOnly,
+        "forward test depth",
+    )
+    .expect("depth image");
+
+    let mut state = DynamicState::new(extent);
+    state.depth = Some(DepthState::OPAQUE);
+    render_and_read_back(device, &target, Some(&depth), &readback, |cmd| {
+        pipelines.bind(cmd, forward, &state);
+        table.bind(cmd, vk::PipelineBindPoint::GRAPHICS);
+        table.push(
+            cmd,
+            &ForwardPush {
+                vertices: vertices.address(),
+                view: frame_data.view_address(0),
+            },
+        );
+        for first in [0, 3, 6] {
+            unsafe { device.cmd_draw(cmd, 3, 1, first, 0) };
+        }
+    });
+    let pixels = readback.read_all();
+
+    drop((
+        pipelines, table, vertices, frame_data, target, readback, depth,
+    ));
+    device.wait_idle();
+    memory.drain();
+    pixels
+}
+
+#[test]
+fn the_forward_pass_renders_alike_on_every_available_backend() {
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+
+    let _ = pretty_env_logger::try_init();
+    let app = AppInfo {
+        name: "flux forward tests".to_owned(),
+        ..AppInfo::default()
+    };
+    let (instance, device) =
+        RenderDevice::new_headless(&app, &RendererSettings::default()).expect("headless device");
+
+    let pixels = render_forward(&device, PipelineBackend::Pipelines);
+    let (texels, _) = pixels.as_chunks::<4>();
+    for (index, texel) in texels.iter().enumerate() {
+        let (column, row) = (index % 8, index / 8);
+        // Pixel centers on the diagonal fall to the rasterizer's tie-break
+        // rule; every other pixel is decided by depth and culling alone.
+        let expected = match (column + row).cmp(&7) {
+            std::cmp::Ordering::Less => RED,
+            std::cmp::Ordering::Greater => GREEN,
+            std::cmp::Ordering::Equal => continue,
+        };
+        assert_eq!(
+            *texel, expected,
+            "pixel ({column}, {row}): red where the near triangle wins the depth test, \
+             green elsewhere, never the culled blue"
+        );
+    }
+
+    if device.gates.shader_object {
+        let shader_object_pixels = render_forward(&device, PipelineBackend::ShaderObjects);
+        assert!(
+            shader_object_pixels == pixels,
+            "shader objects render exactly what pipelines render"
+        );
+    } else {
+        eprintln!("shader_object gate closed: compared nothing against the pipeline backend");
     }
 
     drop(device);

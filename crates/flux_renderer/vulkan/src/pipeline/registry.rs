@@ -1,52 +1,122 @@
-//! Turns descriptions into bindable pipelines. Each distinct
+//! Turns descriptions into bindable shaders. Each distinct
 //! [`GraphicsPipelineDesc`] is built once and then addressed by a
 //! [`PipelineId`]; binding applies the [`DynamicState`] that the
 //! description leaves open.
 //!
-//! This is the pipeline backend. A shader-object backend can sit behind the
-//! same `get_or_create` and `bind` without callers changing.
+//! Two backends sit behind the same `get_or_create` and `bind`, chosen once
+//! per registry: pipelines ([`baked`](crate::pipeline::baked)), which work
+//! everywhere, and shader objects
+//! ([`shader_object`](crate::pipeline::shader_object)) where the device
+//! offers them. Callers never know which one ran.
 
 use std::collections::HashMap;
 
 use ash::vk;
 
+use crate::binding::global::GlobalDescriptors;
 use crate::device::logical::RenderDevice;
 use crate::error::RendererError;
-use crate::pipeline::desc::{
-    ColorTarget, DYNAMIC_STATES, DynamicState, GraphicsPipelineDesc, has_stencil,
-};
-use crate::pipeline::shader::ShaderModule;
+use crate::pipeline::baked;
+use crate::pipeline::desc::{DynamicState, GraphicsPipelineDesc};
+use crate::pipeline::shader_object::ShaderObjects;
 
 /// A pipeline built by a [`GraphicsPipelines`]: cheap to copy and store,
 /// valid for the registry that returned it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PipelineId(u32);
 
+/// How a [`GraphicsPipelines`] turns descriptions into something bindable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelineBackend {
+    /// One `vk::Pipeline` per description. Works on every device.
+    Pipelines,
+    /// `VK_EXT_shader_object`: no pipelines, every state set at bind.
+    /// Needs the `shader_object` gate open.
+    ShaderObjects,
+}
+
+impl PipelineBackend {
+    /// Shader objects where the device's `shader_object` gate is open,
+    /// pipelines otherwise.
+    #[must_use]
+    pub const fn preferred(device: &RenderDevice) -> Self {
+        if device.gates.shader_object {
+            Self::ShaderObjects
+        } else {
+            Self::Pipelines
+        }
+    }
+}
+
+/// The backend's objects, indexed by `PipelineId`.
+enum Built {
+    Pipelines {
+        layout: vk::PipelineLayout,
+        pipelines: Vec<vk::Pipeline>,
+    },
+    ShaderObjects {
+        /// Boxed: the function table is far larger than the other variant.
+        loader: Box<ash::ext::shader_object::Device>,
+        set_layouts: [vk::DescriptorSetLayout; 1],
+        shaders: Vec<ShaderObjects>,
+    },
+}
+
 /// Every graphics pipeline the renderer has built, deduplicated by
-/// description. All of them use one pipeline layout, the shared bindless
-/// layout.
+/// description. All of them use the shared bindless layout.
 ///
 /// Lives as long as the device and is destroyed at shutdown after the
 /// device idles, so `Drop` destroys immediately.
 #[derive(flux_ecs::Component)]
 pub struct GraphicsPipelines {
     device: ash::Device,
-    layout: vk::PipelineLayout,
     ids: HashMap<GraphicsPipelineDesc, PipelineId>,
-    /// Indexed by `PipelineId`.
-    pipelines: Vec<vk::Pipeline>,
+    built: Built,
 }
 
 impl GraphicsPipelines {
-    /// An empty registry whose pipelines all use `layout`, the shared
-    /// layout from `GlobalDescriptors::pipeline_layout`.
+    /// An empty registry on `backend`, over the shared layout of
+    /// `descriptors`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `backend` is [`PipelineBackend::ShaderObjects`] and the
+    /// device's `shader_object` gate is closed.
     #[must_use]
-    pub fn new(device: &RenderDevice, layout: vk::PipelineLayout) -> Self {
+    pub fn new(
+        device: &RenderDevice,
+        descriptors: &GlobalDescriptors,
+        backend: PipelineBackend,
+    ) -> Self {
+        let built = match backend {
+            PipelineBackend::Pipelines => Built::Pipelines {
+                layout: descriptors.pipeline_layout(),
+                pipelines: Vec::new(),
+            },
+            PipelineBackend::ShaderObjects => Built::ShaderObjects {
+                loader: Box::new(
+                    device
+                        .shader_object
+                        .clone()
+                        .expect("the shader-object backend needs the shader_object gate open"),
+                ),
+                set_layouts: descriptors.set_layouts(),
+                shaders: Vec::new(),
+            },
+        };
         Self {
             device: device.raw_clone(),
-            layout,
             ids: HashMap::new(),
-            pipelines: Vec::new(),
+            built,
+        }
+    }
+
+    /// The backend this registry builds with.
+    #[must_use]
+    pub const fn backend(&self) -> PipelineBackend {
+        match self.built {
+            Built::Pipelines { .. } => PipelineBackend::Pipelines,
+            Built::ShaderObjects { .. } => PipelineBackend::ShaderObjects,
         }
     }
 
@@ -55,7 +125,7 @@ impl GraphicsPipelines {
     ///
     /// # Errors
     ///
-    /// Fails when a shader module or the pipeline cannot be created.
+    /// Fails when the backend cannot build the description.
     ///
     /// # Panics
     ///
@@ -70,86 +140,19 @@ impl GraphicsPipelines {
             return Ok(id);
         }
 
-        // The modules must outlive pipeline creation; they drop on return.
-        let vertex = ShaderModule::new(device, desc.vertex)?;
-        let fragment = desc
-            .fragment
-            .map(|source| ShaderModule::new(device, source))
-            .transpose()?;
-        let stages: Vec<_> = std::iter::once(&vertex)
-            .chain(fragment.as_ref())
-            .map(|shader| {
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(shader.source().stage.flags())
-                    .module(shader.raw())
-                    .name(shader.source().entry_point)
-            })
-            .collect();
-
-        // Vertices are pulled by the shader, so nothing is declared here.
-        let vertex_input_state = vk::PipelineVertexInputStateCreateInfo::default();
-        let input_assembly_state = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(desc.topology)
-            .primitive_restart_enable(false);
-        // Counts stay 0: viewports and scissors are set with count at bind.
-        let viewport_state = vk::PipelineViewportStateCreateInfo::default();
-        // Cull mode and front face are dynamic.
-        let rasterization_state = vk::PipelineRasterizationStateCreateInfo::default()
-            .polygon_mode(vk::PolygonMode::FILL)
-            .line_width(1.0);
-        let multisample_state = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        // Every depth state in use is dynamic.
-        let depth_stencil_state = vk::PipelineDepthStencilStateCreateInfo::default();
-        let blend_attachments: Vec<_> = desc
-            .color_targets
-            .iter()
-            .map(ColorTarget::attachment_state)
-            .collect();
-        let color_blend_state =
-            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
-        let dynamic_state =
-            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&DYNAMIC_STATES);
-
-        let color_formats: Vec<_> = desc
-            .color_targets
-            .iter()
-            .map(|target| target.format)
-            .collect();
-        let depth_format = desc.depth_format.unwrap_or(vk::Format::UNDEFINED);
-        let stencil_format = if has_stencil(depth_format) {
-            depth_format
-        } else {
-            vk::Format::UNDEFINED
-        };
-        let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
-            .color_attachment_formats(&color_formats)
-            .depth_attachment_format(depth_format)
-            .stencil_attachment_format(stencil_format);
-
-        let info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vertex_input_state)
-            .input_assembly_state(&input_assembly_state)
-            .viewport_state(&viewport_state)
-            .rasterization_state(&rasterization_state)
-            .multisample_state(&multisample_state)
-            .depth_stencil_state(&depth_stencil_state)
-            .color_blend_state(&color_blend_state)
-            .dynamic_state(&dynamic_state)
-            .layout(self.layout)
-            .push_next(&mut rendering_info);
-
-        // One create info, so the failure carries no partial pipelines.
-        let pipeline =
-            unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }
-                .map_err(|(_, result)| result)?[0];
-        device.debug_utils.set_name(pipeline, desc.name);
-
-        let id = PipelineId(
-            u32::try_from(self.pipelines.len()).expect("fewer than 2^32 distinct pipelines"),
-        );
-        self.pipelines.push(pipeline);
+        let id = PipelineId(u32::try_from(self.len()).expect("fewer than 2^32 distinct pipelines"));
+        match &mut self.built {
+            Built::Pipelines { layout, pipelines } => {
+                pipelines.push(baked::create_pipeline(device, *layout, desc)?);
+            }
+            Built::ShaderObjects {
+                loader,
+                set_layouts,
+                shaders,
+            } => {
+                shaders.push(ShaderObjects::new(device, loader, set_layouts, desc)?);
+            }
+        }
         self.ids.insert(desc.clone(), id);
         Ok(id)
     }
@@ -162,49 +165,55 @@ impl GraphicsPipelines {
     ///
     /// Panics when `id` came from another registry.
     pub fn bind(&self, cmd: vk::CommandBuffer, id: PipelineId, state: &DynamicState) {
-        let pipeline = self.pipelines[id.0 as usize];
-        unsafe {
-            self.device
-                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-            self.device
-                .cmd_set_viewport_with_count(cmd, &[state.viewport()]);
-            self.device
-                .cmd_set_scissor_with_count(cmd, &[state.scissor()]);
-            self.device.cmd_set_cull_mode(cmd, state.cull_mode);
-            self.device.cmd_set_front_face(cmd, state.front_face);
-
-            // All three depth states are dynamic, so all three are set on
-            // every bind, even with depth testing off.
-            if let Some(depth) = state.depth {
-                self.device.cmd_set_depth_test_enable(cmd, true);
-                self.device.cmd_set_depth_write_enable(cmd, depth.write);
-                self.device.cmd_set_depth_compare_op(cmd, depth.compare);
-            } else {
-                self.device.cmd_set_depth_test_enable(cmd, false);
-                self.device.cmd_set_depth_write_enable(cmd, false);
-                self.device
-                    .cmd_set_depth_compare_op(cmd, vk::CompareOp::ALWAYS);
+        let index = id.0 as usize;
+        match &self.built {
+            Built::Pipelines { pipelines, .. } => {
+                unsafe {
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        pipelines[index],
+                    );
+                }
+                state.set(&self.device, cmd);
             }
+            Built::ShaderObjects {
+                loader, shaders, ..
+            } => shaders[index].bind(&self.device, loader, cmd, state),
         }
     }
 
     /// Distinct pipelines built so far.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.pipelines.len()
+        match &self.built {
+            Built::Pipelines { pipelines, .. } => pipelines.len(),
+            Built::ShaderObjects { shaders, .. } => shaders.len(),
+        }
     }
 
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.pipelines.is_empty()
+        self.len() == 0
     }
 }
 
 impl Drop for GraphicsPipelines {
     /// The layout belongs to `GlobalDescriptors`, not to this registry.
     fn drop(&mut self) {
-        for &pipeline in &self.pipelines {
-            unsafe { self.device.destroy_pipeline(pipeline, None) };
+        match &self.built {
+            Built::Pipelines { pipelines, .. } => {
+                for &pipeline in pipelines {
+                    unsafe { self.device.destroy_pipeline(pipeline, None) };
+                }
+            }
+            Built::ShaderObjects {
+                loader, shaders, ..
+            } => {
+                for shader in shaders {
+                    shader.destroy(loader);
+                }
+            }
         }
     }
 }

@@ -8,7 +8,7 @@ use ash::vk::{
     PhysicalDeviceFeatures2, PhysicalDeviceProperties2, PhysicalDeviceVulkan12Features,
     PhysicalDeviceVulkan12Properties, PhysicalDeviceVulkan13Features,
 };
-use ash::{khr, vk};
+use ash::{ext, khr, vk};
 use log::{debug, info};
 use std::ffi::CStr;
 use std::fmt::Debug;
@@ -228,37 +228,20 @@ fn query_device(
     surface: Option<vk::SurfaceKHR>,
 ) -> Result<QueriedDevice, RendererError> {
     let properties = unsafe { instance.get_physical_device_properties(physical_device) };
-    // Vulkan 1.2 structs may only be chained on devices that know them.
+    let extension_properties =
+        unsafe { instance.enumerate_device_extension_properties(physical_device)? };
+    let extension_property_names = extension_properties
+        .iter()
+        .map(|p| {
+            p.extension_name_as_c_str()
+                .unwrap_or(c"<unknown extension property>")
+        })
+        .collect::<Vec<_>>();
+    let has_shader_object = extension_property_names.contains(&ext::shader_object::NAME);
+
     let supports_floor_api = properties.api_version >= MIN_SUPPORTED_API;
     let features = if supports_floor_api {
-        let mut vulkan_12_features = PhysicalDeviceVulkan12Features::default();
-        let mut vulkan_13_features = PhysicalDeviceVulkan13Features::default();
-        let mut device_features = PhysicalDeviceFeatures2::default()
-            .push_next(&mut vulkan_12_features)
-            .push_next(&mut vulkan_13_features);
-        unsafe { instance.get_physical_device_features2(physical_device, &mut device_features) };
-
-        DeviceFeatures {
-            sampler_anisotropy: device_features.features.sampler_anisotropy > 0,
-            buffer_device_address: vulkan_12_features.buffer_device_address > 0,
-            scalar_block_layout: vulkan_12_features.scalar_block_layout > 0,
-            runtime_descriptor_array: vulkan_12_features.runtime_descriptor_array > 0,
-            descriptor_binding_partially_bound: vulkan_12_features
-                .descriptor_binding_partially_bound
-                > 0,
-            descriptor_binding_sampled_image_update_after_bind: vulkan_12_features
-                .descriptor_binding_sampled_image_update_after_bind
-                > 0,
-            descriptor_binding_update_unused_while_pending: vulkan_12_features
-                .descriptor_binding_update_unused_while_pending
-                > 0,
-            shader_sampled_image_array_non_uniform_indexing: vulkan_12_features
-                .shader_sampled_image_array_non_uniform_indexing
-                > 0,
-            timeline_semaphore: vulkan_12_features.timeline_semaphore > 0,
-            dynamic_rendering: vulkan_13_features.dynamic_rendering > 0,
-            synchronization2: vulkan_13_features.synchronization2 > 0,
-        }
+        query_features(instance, physical_device, has_shader_object)
     } else {
         DeviceFeatures::default()
     };
@@ -285,15 +268,6 @@ fn query_device(
         DescriptorLimits::default()
     };
 
-    let extension_properties =
-        unsafe { instance.enumerate_device_extension_properties(physical_device)? };
-    let extension_property_names = extension_properties
-        .iter()
-        .map(|p| {
-            p.extension_name_as_c_str()
-                .unwrap_or(c"<unknown extension property>")
-        })
-        .collect::<Vec<_>>();
     let indices = QueueFamilyIndices::get(instance.entry(), instance, physical_device, surface);
     let (formats, present_modes) = match surface {
         Some(surface) => {
@@ -329,6 +303,48 @@ fn query_device(
         present_modes,
         memory,
     })
+}
+
+/// The optional features of a device that supports the floor API version.
+/// Vulkan 1.2 and 1.3 structs are chained unconditionally; an extension's
+/// struct only when the device offers the extension.
+fn query_features(
+    instance: &Instance,
+    physical_device: vk::PhysicalDevice,
+    has_shader_object: bool,
+) -> DeviceFeatures {
+    let mut vulkan_12_features = PhysicalDeviceVulkan12Features::default();
+    let mut vulkan_13_features = PhysicalDeviceVulkan13Features::default();
+    let mut shader_object_features = vk::PhysicalDeviceShaderObjectFeaturesEXT::default();
+    let mut device_features = PhysicalDeviceFeatures2::default()
+        .push_next(&mut vulkan_12_features)
+        .push_next(&mut vulkan_13_features);
+    if has_shader_object {
+        device_features = device_features.push_next(&mut shader_object_features);
+    }
+    unsafe { instance.get_physical_device_features2(physical_device, &mut device_features) };
+
+    DeviceFeatures {
+        sampler_anisotropy: device_features.features.sampler_anisotropy > 0,
+        buffer_device_address: vulkan_12_features.buffer_device_address > 0,
+        scalar_block_layout: vulkan_12_features.scalar_block_layout > 0,
+        runtime_descriptor_array: vulkan_12_features.runtime_descriptor_array > 0,
+        descriptor_binding_partially_bound: vulkan_12_features.descriptor_binding_partially_bound
+            > 0,
+        descriptor_binding_sampled_image_update_after_bind: vulkan_12_features
+            .descriptor_binding_sampled_image_update_after_bind
+            > 0,
+        descriptor_binding_update_unused_while_pending: vulkan_12_features
+            .descriptor_binding_update_unused_while_pending
+            > 0,
+        shader_sampled_image_array_non_uniform_indexing: vulkan_12_features
+            .shader_sampled_image_array_non_uniform_indexing
+            > 0,
+        timeline_semaphore: vulkan_12_features.timeline_semaphore > 0,
+        dynamic_rendering: vulkan_13_features.dynamic_rendering > 0,
+        synchronization2: vulkan_13_features.synchronization2 > 0,
+        shader_object: shader_object_features.shader_object > 0,
+    }
 }
 
 /// The floor filter and preference scoring. Pure: the tests are its contract.
@@ -410,6 +426,7 @@ mod tests {
                 descriptor_binding_update_unused_while_pending: true,
                 shader_sampled_image_array_non_uniform_indexing: true,
                 sampler_anisotropy: true,
+                shader_object: false,
             },
             portability_subset: false,
             indices: Some(QueueFamilyIndices {

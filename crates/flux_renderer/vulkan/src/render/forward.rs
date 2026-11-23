@@ -9,7 +9,7 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use flux_ecs::{Commands, Single, SystemParam};
 use glam::Mat4;
-use log::debug;
+use log::{debug, info};
 
 use crate::binding::global::GlobalDescriptors;
 use crate::device::logical::RenderDevice;
@@ -17,7 +17,7 @@ use crate::error::RendererError;
 use crate::memory::allocator::MemoryUsage;
 use crate::memory::gpu_memory::GpuMemory;
 use crate::pipeline::desc::{ColorTarget, GraphicsPipelineDesc};
-use crate::pipeline::registry::{GraphicsPipelines, PipelineId};
+use crate::pipeline::registry::{GraphicsPipelines, PipelineBackend, PipelineId};
 use crate::pipeline::shader::shaders;
 use crate::present::presenter::{FRAMES_IN_FLIGHT, Presenter};
 use crate::resource::depth::DepthBuffer;
@@ -164,16 +164,16 @@ pub fn destroy_global_descriptors(mut commands: Commands) {
     commands.remove_singleton::<GlobalDescriptors>();
 }
 
-/// Creates the empty [`GraphicsPipelines`] registry over the shared layout.
+/// Creates the empty [`GraphicsPipelines`] registry over the shared layout,
+/// on the device's preferred backend.
 pub fn create_pipelines(
     device: Single<&RenderDevice>,
     descriptors: Single<&GlobalDescriptors>,
     mut commands: Commands,
 ) {
-    commands.insert_singleton(GraphicsPipelines::new(
-        &device,
-        descriptors.pipeline_layout(),
-    ));
+    let backend = PipelineBackend::preferred(&device);
+    info!("Graphics pipeline backend: {backend:?}");
+    commands.insert_singleton(GraphicsPipelines::new(&device, &descriptors, backend));
 }
 
 /// Removes the registry and the forward pass; run after the device idles.

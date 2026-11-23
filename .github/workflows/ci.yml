@@ -38,3 +38,12 @@ jobs:
       - run: cargo test --workspace
         env:
           RUST_LOG: info
+
+      # The device tests again with the shader_object gate forced off. Where
+      # lavapipe offers shader objects, the run above used that backend, so
+      # together the two runs cover both; the capability report in each log
+      # shows which backend ran.
+      - run: cargo test -p flux_renderer_vulkan --test device
+        env:
+          RUST_LOG: info
+          FLUX_DISABLED_CAPABILITIES: shader_object

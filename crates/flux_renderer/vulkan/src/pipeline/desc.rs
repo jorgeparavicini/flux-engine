@@ -126,6 +126,34 @@ impl ColorTarget {
                 .alpha_blend_op(blend.alpha.op)
         })
     }
+
+    /// The blend equation for `vkCmdSetColorBlendEquationEXT`, the
+    /// shader-object counterpart of [`Self::attachment_state`]'s factors and
+    /// operations. An unblended target's equation is ignored but must still
+    /// be valid, so it is the identity: source times one, plus destination
+    /// times zero.
+    pub fn blend_equation(&self) -> vk::ColorBlendEquationEXT {
+        self.blend.map_or_else(
+            || {
+                vk::ColorBlendEquationEXT::default()
+                    .src_color_blend_factor(vk::BlendFactor::ONE)
+                    .dst_color_blend_factor(vk::BlendFactor::ZERO)
+                    .color_blend_op(vk::BlendOp::ADD)
+                    .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                    .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                    .alpha_blend_op(vk::BlendOp::ADD)
+            },
+            |blend| {
+                vk::ColorBlendEquationEXT::default()
+                    .src_color_blend_factor(blend.color.src)
+                    .dst_color_blend_factor(blend.color.dst)
+                    .color_blend_op(blend.color.op)
+                    .src_alpha_blend_factor(blend.alpha.src)
+                    .dst_alpha_blend_factor(blend.alpha.dst)
+                    .alpha_blend_op(blend.alpha.op)
+            },
+        )
+    }
 }
 
 /// Whether `format` carries a stencil aspect, so dynamic rendering must
@@ -196,6 +224,29 @@ impl DynamicState {
     pub fn scissor(&self) -> vk::Rect2D {
         vk::Rect2D::default().extent(self.extent)
     }
+
+    /// Records every state in [`DYNAMIC_STATES`] from `self`. Both backends
+    /// call this on bind; the shader-object backend then sets the rest.
+    pub fn set(&self, device: &ash::Device, cmd: vk::CommandBuffer) {
+        unsafe {
+            device.cmd_set_viewport_with_count(cmd, &[self.viewport()]);
+            device.cmd_set_scissor_with_count(cmd, &[self.scissor()]);
+            device.cmd_set_cull_mode(cmd, self.cull_mode);
+            device.cmd_set_front_face(cmd, self.front_face);
+
+            // All three depth states are dynamic, so all three are set on
+            // every bind, even with depth testing off.
+            if let Some(depth) = self.depth {
+                device.cmd_set_depth_test_enable(cmd, true);
+                device.cmd_set_depth_write_enable(cmd, depth.write);
+                device.cmd_set_depth_compare_op(cmd, depth.compare);
+            } else {
+                device.cmd_set_depth_test_enable(cmd, false);
+                device.cmd_set_depth_write_enable(cmd, false);
+                device.cmd_set_depth_compare_op(cmd, vk::CompareOp::ALWAYS);
+            }
+        }
+    }
 }
 
 /// An image dimension as the `f32` viewports take. Exact: Vulkan image
@@ -264,6 +315,59 @@ mod tests {
         let state = desc().color_targets[0].attachment_state();
         assert_eq!(state.blend_enable, vk::FALSE);
         assert_eq!(state.color_write_mask, vk::ColorComponentFlags::RGBA);
+    }
+
+    #[test]
+    fn an_unblended_target_has_the_identity_equation() {
+        let equation = desc().color_targets[0].blend_equation();
+        assert_eq!(equation.src_color_blend_factor, vk::BlendFactor::ONE);
+        assert_eq!(equation.dst_color_blend_factor, vk::BlendFactor::ZERO);
+        assert_eq!(equation.color_blend_op, vk::BlendOp::ADD);
+        assert_eq!(equation.src_alpha_blend_factor, vk::BlendFactor::ONE);
+        assert_eq!(equation.dst_alpha_blend_factor, vk::BlendFactor::ZERO);
+        assert_eq!(equation.alpha_blend_op, vk::BlendOp::ADD);
+    }
+
+    #[test]
+    fn the_blend_equation_matches_the_attachment_state() {
+        // Distinct values in every field, so a swapped field cannot pass.
+        let target = ColorTarget {
+            format: vk::Format::R8G8B8A8_UNORM,
+            blend: Some(Blend {
+                color: BlendComponent {
+                    src: vk::BlendFactor::SRC_ALPHA,
+                    dst: vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+                    op: vk::BlendOp::SUBTRACT,
+                },
+                alpha: BlendComponent {
+                    src: vk::BlendFactor::DST_ALPHA,
+                    dst: vk::BlendFactor::ZERO,
+                    op: vk::BlendOp::MAX,
+                },
+            }),
+        };
+        let equation = target.blend_equation();
+        let state = target.attachment_state();
+        assert_eq!(
+            equation.src_color_blend_factor,
+            state.src_color_blend_factor
+        );
+        assert_eq!(
+            equation.dst_color_blend_factor,
+            state.dst_color_blend_factor
+        );
+        assert_eq!(equation.color_blend_op, state.color_blend_op);
+        assert_eq!(
+            equation.src_alpha_blend_factor,
+            state.src_alpha_blend_factor
+        );
+        assert_eq!(
+            equation.dst_alpha_blend_factor,
+            state.dst_alpha_blend_factor
+        );
+        assert_eq!(equation.alpha_blend_op, state.alpha_blend_op);
+        assert_eq!(equation.color_blend_op, vk::BlendOp::SUBTRACT);
+        assert_eq!(equation.src_alpha_blend_factor, vk::BlendFactor::DST_ALPHA);
     }
 
     #[test]

@@ -11,6 +11,7 @@ use flux_ecs::Commands;
 use flux_ecs::Single;
 use flux_renderer_api::settings::{AppInfo, RendererSettings};
 use log::info;
+use std::ffi::CStr;
 use std::ops::Deref;
 
 /// A device queue paired with the family it belongs to. Commands that care
@@ -34,6 +35,9 @@ pub struct RenderDevice {
     pub capabilities: DeviceCapabilities,
     pub gates: CapabilityGates,
     pub debug_utils: DebugUtils,
+    /// `VK_EXT_shader_object`'s functions; loaded exactly when the
+    /// `shader_object` gate is open.
+    pub shader_object: Option<ash::ext::shader_object::Device>,
     pub graphics: Queue,
     pub present: Queue,
     pub transfer: Queue,
@@ -64,14 +68,20 @@ impl RenderDevice {
             .features(enabled_features.base)
             .push_next(&mut enabled_features.v12)
             .push_next(&mut enabled_features.v13);
+        // An extension's feature struct may only be chained when the
+        // extension is enabled.
+        if physical_device.gates.shader_object {
+            features = features.push_next(&mut enabled_features.shader_object);
+        }
 
-        let mut extensions = Vec::new();
-        if physical_device.presentation {
-            extensions.extend(REQUIRED_DEVICE_EXTENSIONS.iter().map(|&e| e.as_ptr()));
-        }
-        if physical_device.capabilities.portability_subset {
-            extensions.push(ash::khr::portability_subset::NAME.as_ptr());
-        }
+        let extensions: Vec<_> = device_extensions(
+            physical_device.presentation,
+            physical_device.capabilities.portability_subset,
+            physical_device.gates,
+        )
+        .into_iter()
+        .map(CStr::as_ptr)
+        .collect();
 
         let create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_create_infos)
@@ -81,6 +91,10 @@ impl RenderDevice {
         let device = unsafe { instance.create_device(**physical_device, &create_info, None)? };
         let debug_utils = DebugUtils::new(instance, &device);
         debug_utils.set_name(device.handle(), "flux device");
+        let shader_object = physical_device
+            .gates
+            .shader_object
+            .then(|| ash::ext::shader_object::Device::new(instance, &device));
 
         let queue = |family: u32| Queue {
             raw: unsafe { device.get_device_queue(family, 0) },
@@ -96,6 +110,7 @@ impl RenderDevice {
             capabilities: physical_device.capabilities.clone(),
             gates: physical_device.gates,
             debug_utils,
+            shader_object,
             graphics,
             present,
             transfer,
@@ -158,6 +173,8 @@ struct EnabledFeatures {
     base: vk::PhysicalDeviceFeatures,
     v12: vk::PhysicalDeviceVulkan12Features<'static>,
     v13: vk::PhysicalDeviceVulkan13Features<'static>,
+    /// Chained only when the `shader_object` gate is open.
+    shader_object: vk::PhysicalDeviceShaderObjectFeaturesEXT<'static>,
 }
 
 /// Floor features are enabled unconditionally (selection guarantees them),
@@ -177,8 +194,36 @@ fn enabled_features(features: DeviceFeatures, gates: CapabilityGates) -> Enabled
     let v13 = vk::PhysicalDeviceVulkan13Features::default()
         .dynamic_rendering(true)
         .synchronization2(features.synchronization2 && gates.synchronization2);
+    let shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default()
+        .shader_object(features.shader_object && gates.shader_object);
 
-    EnabledFeatures { base, v12, v13 }
+    EnabledFeatures {
+        base,
+        v12,
+        v13,
+        shader_object,
+    }
+}
+
+/// The device extensions to enable: presentation only for a device that
+/// presents, the portability subset wherever the device has one, and each
+/// gated extension behind its open gate.
+fn device_extensions(
+    presentation: bool,
+    portability_subset: bool,
+    gates: CapabilityGates,
+) -> Vec<&'static CStr> {
+    let mut extensions = Vec::new();
+    if presentation {
+        extensions.extend_from_slice(REQUIRED_DEVICE_EXTENSIONS);
+    }
+    if portability_subset {
+        extensions.push(ash::khr::portability_subset::NAME);
+    }
+    if gates.shader_object {
+        extensions.push(ash::ext::shader_object::NAME);
+    }
+    extensions
 }
 
 /// The distinct queue family indices, sorted and deduplicated, so device
@@ -225,6 +270,7 @@ mod tests {
             descriptor_binding_update_unused_while_pending: true,
             shader_sampled_image_array_non_uniform_indexing: true,
             sampler_anisotropy: true,
+            shader_object: true,
         }
     }
 
@@ -232,6 +278,7 @@ mod tests {
         CapabilityGates {
             synchronization2: true,
             timeline_semaphore: true,
+            shader_object: true,
         }
     }
 
@@ -271,10 +318,39 @@ mod tests {
         let enabled = enabled_features(all_features(), CapabilityGates::default());
         assert_eq!(enabled.v13.synchronization2, vk::FALSE);
         assert_eq!(enabled.v12.timeline_semaphore, vk::FALSE);
+        assert_eq!(enabled.shader_object.shader_object, vk::FALSE);
 
         let enabled = enabled_features(all_features(), all_gates());
         assert_eq!(enabled.v13.synchronization2, vk::TRUE);
         assert_eq!(enabled.v12.timeline_semaphore, vk::TRUE);
+        assert_eq!(enabled.shader_object.shader_object, vk::TRUE);
+    }
+
+    // ── device_extensions: exactly what the device and gates call for ──────
+
+    #[test]
+    fn a_headless_device_without_gates_enables_no_extensions() {
+        assert_eq!(
+            device_extensions(false, false, CapabilityGates::default()),
+            Vec::<&CStr>::new()
+        );
+    }
+
+    #[test]
+    fn presentation_portability_and_open_gates_each_add_their_extension() {
+        let extensions = device_extensions(true, true, all_gates());
+        assert!(extensions.contains(&ash::khr::swapchain::NAME));
+        assert!(extensions.contains(&ash::khr::portability_subset::NAME));
+        assert!(extensions.contains(&ash::ext::shader_object::NAME));
+    }
+
+    #[test]
+    fn a_closed_shader_object_gate_leaves_its_extension_off() {
+        let gates = CapabilityGates {
+            shader_object: false,
+            ..all_gates()
+        };
+        assert!(!device_extensions(true, false, gates).contains(&ash::ext::shader_object::NAME));
     }
 
     #[test]

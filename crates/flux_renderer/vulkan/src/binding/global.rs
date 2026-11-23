@@ -180,10 +180,7 @@ impl GlobalDescriptors {
             .debug_utils
             .set_name(table.set, "global descriptor set");
 
-        let push_constant_ranges = [vk::PushConstantRange::default()
-            .stage_flags(SHARED_STAGES)
-            .offset(0)
-            .size(PUSH_CONSTANT_BYTES)];
+        let push_constant_ranges = Self::push_constant_ranges();
         let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&set_layouts)
             .push_constant_ranges(&push_constant_ranges);
@@ -323,6 +320,23 @@ impl GlobalDescriptors {
     #[must_use]
     pub const fn pipeline_layout(&self) -> vk::PipelineLayout {
         self.pipeline_layout
+    }
+
+    /// The set layouts of [`Self::pipeline_layout`], indexed by set number.
+    /// Shader objects, which have no pipeline layout, are created with
+    /// these directly.
+    #[must_use]
+    pub const fn set_layouts(&self) -> [vk::DescriptorSetLayout; 1] {
+        [self.set_layout]
+    }
+
+    /// The push-constant ranges of [`Self::pipeline_layout`]: one block of
+    /// [`PUSH_CONSTANT_BYTES`] visible to every stage.
+    pub fn push_constant_ranges() -> [vk::PushConstantRange; 1] {
+        [vk::PushConstantRange::default()
+            .stage_flags(SHARED_STAGES)
+            .offset(0)
+            .size(PUSH_CONSTANT_BYTES)]
     }
 
     /// Texture slots in use, including removed ones still waiting on the GPU.
