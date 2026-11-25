@@ -7,6 +7,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Where libshaderc-dev installs; shaderc-sys links it from here.
+  SHADERC_LIB_DIR: /usr/lib/x86_64-linux-gnu
 
 jobs:
   check:
@@ -18,8 +20,11 @@ jobs:
       - run: rustup toolchain install
 
       # ash is built with the "linked" feature, so the Vulkan loader must be
-      # present at link time even though no device is used in CI.
-      - run: sudo apt-get update && sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers
+      # present at link time. mesa-vulkan-drivers provides lavapipe for the
+      # device tests. libshaderc-dev lets shaderc-sys link the system shaderc
+      # instead of building it from source, whose CMake files the runner's
+      # CMake 4 rejects.
+      - run: sudo apt-get update && sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers libshaderc-dev
 
       - uses: Swatinem/rust-cache@v2
 
