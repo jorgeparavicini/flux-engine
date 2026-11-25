@@ -1,6 +1,6 @@
 use crate::device::capabilities::{
-    CapabilityGates, DescriptorLimits, DeviceCapabilities, DeviceFeatures, parse_disabled,
-    resolve_gates,
+    CapabilityGates, DescriptorLimits, DeviceCapabilities, DeviceFeatures, DeviceIdentity,
+    parse_disabled, resolve_gates,
 };
 use crate::device::instance::{Instance, MIN_SUPPORTED_API, format_version};
 use crate::error::RendererError;
@@ -59,6 +59,7 @@ struct QueriedDevice {
     memory: vk::PhysicalDeviceMemoryProperties,
     limits: vk::PhysicalDeviceLimits,
     descriptor_limits: DescriptorLimits,
+    identity: DeviceIdentity,
 }
 
 #[derive(Debug, Error)]
@@ -291,6 +292,7 @@ fn query_device(
             .into_owned(),
         device_type: properties.device_type,
         api_version: properties.api_version,
+        identity: DeviceIdentity::of(&properties),
         limits: properties.limits,
         descriptor_limits,
         features,
@@ -396,6 +398,7 @@ fn evaluate(
         queues,
         max_sampler_anisotropy: candidate.limits.max_sampler_anisotropy,
         descriptor_limits: candidate.descriptor_limits,
+        identity: candidate.identity,
     };
 
     Ok((capabilities, score))
@@ -444,6 +447,7 @@ mod tests {
                 samplers: 1024,
                 push_constant_bytes: 256,
             },
+            identity: DeviceIdentity::default(),
         }
     }
 

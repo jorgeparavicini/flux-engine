@@ -8,7 +8,8 @@ use crate::error::RendererError;
 use crate::pipeline::desc::{ColorTarget, DYNAMIC_STATES, GraphicsPipelineDesc, has_stencil};
 use crate::pipeline::shader::ShaderModule;
 
-/// Builds the pipeline for `desc` over `layout`.
+/// Builds the pipeline for `desc` over `layout`, through `cache`: the driver
+/// reuses what the cache already holds and adds what it compiles.
 ///
 /// # Errors
 ///
@@ -16,6 +17,7 @@ use crate::pipeline::shader::ShaderModule;
 pub fn create_pipeline(
     device: &RenderDevice,
     layout: vk::PipelineLayout,
+    cache: vk::PipelineCache,
     desc: &GraphicsPipelineDesc,
 ) -> Result<vk::Pipeline, RendererError> {
     // The modules must outlive pipeline creation; they drop on return.
@@ -89,9 +91,8 @@ pub fn create_pipeline(
         .push_next(&mut rendering_info);
 
     // One create info, so the failure carries no partial pipelines.
-    let pipeline =
-        unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }
-            .map_err(|(_, result)| result)?[0];
+    let pipeline = unsafe { device.create_graphics_pipelines(cache, &[info], None) }
+        .map_err(|(_, result)| result)?[0];
     device.debug_utils.set_name(pipeline, desc.name);
     Ok(pipeline)
 }

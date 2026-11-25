@@ -29,4 +29,9 @@ pub enum RendererError {
     NoSupportedDepthFormat,
     #[error("every one of the {capacity} {table} slots in the global descriptor table is in use")]
     DescriptorTableFull { table: &'static str, capacity: u32 },
+    #[error("cannot write the pipeline cache to {path}: {source}")]
+    PipelineCacheWrite {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
 }

@@ -8,15 +8,22 @@
 //! everywhere, and shader objects
 //! ([`shader_object`](crate::pipeline::shader_object)) where the device
 //! offers them. Callers never know which one ran.
+//!
+//! The pipeline backend builds through a [`PipelineCache`] that persists
+//! across runs. Shader objects have no cache yet.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Instant;
 
 use ash::vk;
+use log::info;
 
 use crate::binding::global::GlobalDescriptors;
 use crate::device::logical::RenderDevice;
 use crate::error::RendererError;
 use crate::pipeline::baked;
+use crate::pipeline::cache::PipelineCache;
 use crate::pipeline::desc::{DynamicState, GraphicsPipelineDesc};
 use crate::pipeline::shader_object::ShaderObjects;
 
@@ -52,6 +59,9 @@ impl PipelineBackend {
 enum Built {
     Pipelines {
         layout: vk::PipelineLayout,
+        /// Boxed: it carries the device's function table, as the other
+        /// variant's loader does.
+        cache: Box<PipelineCache>,
         pipelines: Vec<vk::Pipeline>,
     },
     ShaderObjects {
@@ -76,21 +86,27 @@ pub struct GraphicsPipelines {
 
 impl GraphicsPipelines {
     /// An empty registry on `backend`, over the shared layout of
-    /// `descriptors`.
+    /// `descriptors`. The pipeline backend's cache loads from and saves to
+    /// `cache_path`, or lives in memory with `None`; shader objects ignore it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the pipeline backend's cache cannot be created.
     ///
     /// # Panics
     ///
     /// Panics when `backend` is [`PipelineBackend::ShaderObjects`] and the
     /// device's `shader_object` gate is closed.
-    #[must_use]
     pub fn new(
         device: &RenderDevice,
         descriptors: &GlobalDescriptors,
         backend: PipelineBackend,
-    ) -> Self {
+        cache_path: Option<PathBuf>,
+    ) -> Result<Self, RendererError> {
         let built = match backend {
             PipelineBackend::Pipelines => Built::Pipelines {
                 layout: descriptors.pipeline_layout(),
+                cache: Box::new(PipelineCache::new(device, cache_path)?),
                 pipelines: Vec::new(),
             },
             PipelineBackend::ShaderObjects => Built::ShaderObjects {
@@ -104,11 +120,11 @@ impl GraphicsPipelines {
                 shaders: Vec::new(),
             },
         };
-        Self {
+        Ok(Self {
             device: device.raw_clone(),
             ids: HashMap::new(),
             built,
-        }
+        })
     }
 
     /// The backend this registry builds with.
@@ -117,6 +133,15 @@ impl GraphicsPipelines {
         match self.built {
             Built::Pipelines { .. } => PipelineBackend::Pipelines,
             Built::ShaderObjects { .. } => PipelineBackend::ShaderObjects,
+        }
+    }
+
+    /// The pipeline backend's cache; `None` on shader objects.
+    #[must_use]
+    pub const fn cache(&self) -> Option<&PipelineCache> {
+        match &self.built {
+            Built::Pipelines { cache, .. } => Some(cache),
+            Built::ShaderObjects { .. } => None,
         }
     }
 
@@ -141,9 +166,14 @@ impl GraphicsPipelines {
         }
 
         let id = PipelineId(u32::try_from(self.len()).expect("fewer than 2^32 distinct pipelines"));
+        let started = Instant::now();
         match &mut self.built {
-            Built::Pipelines { layout, pipelines } => {
-                pipelines.push(baked::create_pipeline(device, *layout, desc)?);
+            Built::Pipelines {
+                layout,
+                cache,
+                pipelines,
+            } => {
+                pipelines.push(baked::create_pipeline(device, *layout, cache.raw(), desc)?);
             }
             Built::ShaderObjects {
                 loader,
@@ -153,6 +183,12 @@ impl GraphicsPipelines {
                 shaders.push(ShaderObjects::new(device, loader, set_layouts, desc)?);
             }
         }
+        info!(
+            "Built {} in {:.2?} on {:?}",
+            desc.name,
+            started.elapsed(),
+            self.backend()
+        );
         self.ids.insert(desc.clone(), id);
         Ok(id)
     }
@@ -199,7 +235,8 @@ impl GraphicsPipelines {
 }
 
 impl Drop for GraphicsPipelines {
-    /// The layout belongs to `GlobalDescriptors`, not to this registry.
+    /// The layout belongs to `GlobalDescriptors`, not to this registry. The
+    /// cache drops after the pipelines, saving what they compiled.
     fn drop(&mut self) {
         match &self.built {
             Built::Pipelines { pipelines, .. } => {

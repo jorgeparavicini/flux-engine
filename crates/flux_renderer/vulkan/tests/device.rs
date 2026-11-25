@@ -1,14 +1,17 @@
 //! Device tests: run against any installed Vulkan implementation, including
 //! lavapipe in CI. No window system is required.
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use flux_renderer_api::settings::{AppInfo, RendererSettings};
 use flux_renderer_vulkan::ash::vk;
 use flux_renderer_vulkan::{
-    Blend, ColorTarget, DEFAULT_BLOCK_SIZE, DepthState, DynamicState, FRAMES_IN_FLIGHT,
-    ForwardPush, FrameData, GlobalDescriptors, GpuBuffer, GpuImage, GpuImageDesc, GpuMemory,
-    GraphicsPipelineDesc, GraphicsPipelines, MemoryUsage, PUSH_CONSTANT_BYTES, PipelineBackend,
-    RenderDevice, ShaderModule, ShaderSource, StagingRing, StagingSlice, Uploader, ViewData,
-    forward_pipeline_desc, shaders, take_validation_errors,
+    Blend, CacheRejection, CacheStart, ColorTarget, DEFAULT_BLOCK_SIZE, DepthState, DynamicState,
+    FRAMES_IN_FLIGHT, ForwardPush, FrameData, GlobalDescriptors, GpuBuffer, GpuImage, GpuImageDesc,
+    GpuMemory, GraphicsPipelineDesc, GraphicsPipelines, MemoryUsage, PUSH_CONSTANT_BYTES,
+    PipelineBackend, PipelineCache, RenderDevice, ShaderModule, ShaderSource, StagingRing,
+    StagingSlice, Uploader, ViewData, forward_pipeline_desc, shaders, take_validation_errors,
 };
 
 /// Records `record` into a one-shot command buffer on the graphics queue,
@@ -693,7 +696,8 @@ fn a_described_pipeline_renders_with_dynamic_viewport_and_scissor() {
         // The preferred backend: CI runs this test with the shader_object
         // gate open and forced off, covering both.
         let mut pipelines =
-            GraphicsPipelines::new(&device, &table, PipelineBackend::preferred(&device));
+            GraphicsPipelines::new(&device, &table, PipelineBackend::preferred(&device), None)
+                .expect("pipeline registry");
 
         let desc = GraphicsPipelineDesc {
             name: "fullscreen solid color",
@@ -872,7 +876,8 @@ fn render_forward(device: &RenderDevice, backend: PipelineBackend) -> Vec<u8> {
     };
     let mut memory = GpuMemory::new(device);
     let table = GlobalDescriptors::new(device).expect("global descriptors");
-    let mut pipelines = GraphicsPipelines::new(device, &table, backend);
+    let mut pipelines =
+        GraphicsPipelines::new(device, &table, backend, None).expect("pipeline registry");
     let forward = pipelines
         .get_or_create(device, &forward_pipeline_desc(FORMAT, DEPTH_FORMAT))
         .expect("forward pipeline");
@@ -977,6 +982,113 @@ fn the_forward_pass_renders_alike_on_every_available_backend() {
     } else {
         eprintln!("shader_object gate closed: compared nothing against the pipeline backend");
     }
+
+    drop(device);
+    drop(instance);
+    let errors = take_validation_errors();
+    assert!(errors.is_empty(), "validation errors recorded: {errors:#?}");
+}
+
+/// A fresh directory of its own under the system temp directory, removed on
+/// drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("flux-device-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Opens a pipeline-backend registry cached at `path`, checks how its cache
+/// started, builds the forward pipeline and drops the registry, which saves
+/// the cache.
+fn build_forward_with_cache(device: &RenderDevice, path: &Path, expected_start: CacheStart) {
+    let table = GlobalDescriptors::new(device).expect("global descriptors");
+    let mut pipelines = GraphicsPipelines::new(
+        device,
+        &table,
+        PipelineBackend::Pipelines,
+        Some(path.to_owned()),
+    )
+    .expect("pipeline registry");
+    let cache = pipelines.cache().expect("the pipeline backend has a cache");
+    assert_eq!(cache.start(), expected_start);
+    assert_eq!(cache.path(), Some(path));
+
+    pipelines
+        .get_or_create(
+            device,
+            &forward_pipeline_desc(vk::Format::R8G8B8A8_UNORM, vk::Format::D32_SFLOAT),
+        )
+        .expect("forward pipeline");
+}
+
+/// The driver's data saved at `path`, which must be a valid cache file for
+/// `device`. At least the driver's own cache header (16 bytes plus the UUID),
+/// which every driver writes.
+fn saved_driver_data(device: &RenderDevice, path: &Path) -> usize {
+    let file = fs::read(path).expect("the cache was saved");
+    let data = PipelineCache::decode_file(&file, &device.capabilities.identity)
+        .expect("the saved file is valid for this device");
+    assert!(
+        data.len() >= 16 + vk::UUID_SIZE,
+        "the driver's data starts with its header"
+    );
+    data.len()
+}
+
+#[test]
+fn a_saved_pipeline_cache_warms_the_next_run() {
+    let _ = pretty_env_logger::try_init();
+    let dir = TempDir::new("warm-cache");
+    let path = dir.0.join("cache").join("pipelines.bin");
+    let app = AppInfo {
+        name: "flux pipeline cache tests".to_owned(),
+        ..AppInfo::default()
+    };
+    let (instance, device) =
+        RenderDevice::new_headless(&app, &RendererSettings::default()).expect("headless device");
+
+    build_forward_with_cache(&device, &path, CacheStart::Cold);
+    let bytes = saved_driver_data(&device, &path);
+    build_forward_with_cache(&device, &path, CacheStart::Warm { bytes });
+    saved_driver_data(&device, &path);
+
+    drop(device);
+    drop(instance);
+    let errors = take_validation_errors();
+    assert!(errors.is_empty(), "validation errors recorded: {errors:#?}");
+}
+
+#[test]
+fn an_unusable_cache_file_is_ignored_and_replaced() {
+    let _ = pretty_env_logger::try_init();
+    let dir = TempDir::new("bad-cache");
+    let path = dir.0.join("pipelines.bin");
+    fs::create_dir_all(&dir.0).expect("temp dir");
+    fs::write(&path, [0xab; 100]).expect("garbage file");
+    let app = AppInfo {
+        name: "flux pipeline cache tests".to_owned(),
+        ..AppInfo::default()
+    };
+    let (instance, device) =
+        RenderDevice::new_headless(&app, &RendererSettings::default()).expect("headless device");
+
+    build_forward_with_cache(
+        &device,
+        &path,
+        CacheStart::Rejected(CacheRejection::NotACacheFile),
+    );
+    saved_driver_data(&device, &path);
 
     drop(device);
     drop(instance);

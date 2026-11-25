@@ -22,6 +22,7 @@ pub use memory::gpu_memory::GpuMemory;
 pub use memory::pool::PoolStats;
 pub use memory::pooled::{AllocatorStats, DEFAULT_BLOCK_SIZE, PoolReport, PooledAllocator};
 pub use memory::tlsf::{Tlsf, TlsfAllocation, TlsfStats};
+pub use pipeline::cache::{CacheRejection, CacheStart, PipelineCache};
 pub use pipeline::desc::{
     Blend, BlendComponent, ColorTarget, DepthState, DynamicState, GraphicsPipelineDesc,
 };

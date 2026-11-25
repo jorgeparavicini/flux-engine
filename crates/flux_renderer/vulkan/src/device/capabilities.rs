@@ -36,6 +36,32 @@ pub struct DeviceCapabilities {
     pub queues: QueueFamilyIndices,
     pub max_sampler_anisotropy: f32,
     pub descriptor_limits: DescriptorLimits,
+    pub identity: DeviceIdentity,
+}
+
+/// Which device and driver this is: what a pipeline cache was compiled for.
+/// A cache from a device or driver with any other identity is useless to
+/// this one.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceIdentity {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    /// Vendor-specific encoding; compared, never interpreted.
+    pub driver_version: u32,
+    /// Changes whenever the driver's cache format or compiler changes.
+    pub pipeline_cache_uuid: [u8; vk::UUID_SIZE],
+}
+
+impl DeviceIdentity {
+    #[must_use]
+    pub const fn of(properties: &vk::PhysicalDeviceProperties) -> Self {
+        Self {
+            vendor_id: properties.vendor_id,
+            device_id: properties.device_id,
+            driver_version: properties.driver_version,
+            pipeline_cache_uuid: properties.pipeline_cache_uuid,
+        }
+    }
 }
 
 /// How large the bindless tables and the push-constant block may be on this

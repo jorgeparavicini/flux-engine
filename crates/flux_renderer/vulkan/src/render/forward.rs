@@ -9,13 +9,14 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use flux_ecs::{Commands, Single, SystemParam};
 use glam::Mat4;
-use log::{debug, info};
+use log::{debug, info, warn};
 
 use crate::binding::global::GlobalDescriptors;
 use crate::device::logical::RenderDevice;
 use crate::error::RendererError;
 use crate::memory::allocator::MemoryUsage;
 use crate::memory::gpu_memory::GpuMemory;
+use crate::pipeline::cache;
 use crate::pipeline::desc::{ColorTarget, GraphicsPipelineDesc};
 use crate::pipeline::registry::{GraphicsPipelines, PipelineBackend, PipelineId};
 use crate::pipeline::shader::shaders;
@@ -165,15 +166,27 @@ pub fn destroy_global_descriptors(mut commands: Commands) {
 }
 
 /// Creates the empty [`GraphicsPipelines`] registry over the shared layout,
-/// on the device's preferred backend.
+/// on the device's preferred backend, with its cache in the platform cache
+/// directory.
 pub fn create_pipelines(
     device: Single<&RenderDevice>,
     descriptors: Single<&GlobalDescriptors>,
     mut commands: Commands,
-) {
+) -> Result<(), RendererError> {
     let backend = PipelineBackend::preferred(&device);
     info!("Graphics pipeline backend: {backend:?}");
-    commands.insert_singleton(GraphicsPipelines::new(&device, &descriptors, backend));
+    let cache_path =
+        cache::default_dir().map(|dir| dir.join(cache::file_name(&device.capabilities.identity)));
+    if cache_path.is_none() {
+        warn!("No platform cache directory; pipelines compile from scratch every run");
+    }
+    commands.insert_singleton(GraphicsPipelines::new(
+        &device,
+        &descriptors,
+        backend,
+        cache_path,
+    )?);
+    Ok(())
 }
 
 /// Removes the registry and the forward pass; run after the device idles.
