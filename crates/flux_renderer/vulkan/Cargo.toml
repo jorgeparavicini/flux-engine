@@ -3,10 +3,19 @@ name = "flux_renderer_vulkan"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["rust-shaders"]
+# The engine's Rust shaders (today only twins of GLSL ones, for A/B tests).
+# Needs rust-gpu: the first build on a machine installs its nightly and
+# codegen backend (minutes, network). Without it, the catalog has no
+# `shaders::rust` and nothing of rust-gpu is built.
+rust-shaders = ["flux_shader_build/rust"]
+
 [dependencies]
 flux_ecs = { workspace = true }
 flux_renderer_api = { workspace = true }
 flux_renderer_macros = { workspace = true }
+flux_shader_types = { workspace = true }
 
 ash = { workspace = true }
 ash-window = { workspace = true }
@@ -26,7 +35,7 @@ gpu-allocator = { workspace = true }
 proptest = { workspace = true }
 
 [build-dependencies]
-shaderc = { workspace = true }
+flux_shader_build = { workspace = true }
 
 [lints]
 workspace = true

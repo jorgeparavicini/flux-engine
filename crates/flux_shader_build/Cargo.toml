@@ -1,0 +1,19 @@
+[package]
+name = "flux_shader_build"
+version.workspace = true
+edition.workspace = true
+description = "Compiles GLSL and Rust shaders into a typed flux shader catalog, from a build script"
+
+[features]
+# Rust shaders through rust-gpu. Its first build on a machine installs
+# rust-gpu's nightly and codegen backend (minutes, network); without the
+# feature none of that is pulled in.
+rust = ["dep:cargo-gpu-install"]
+
+[dependencies]
+cargo-gpu-install = { workspace = true, optional = true }
+flux_shader_types = { workspace = true }
+shaderc = { workspace = true }
+
+[lints]
+workspace = true

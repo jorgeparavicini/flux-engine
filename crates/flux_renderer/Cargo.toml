@@ -4,8 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = ["vulkan"]
+default = ["vulkan", "rust-shaders"]
 vulkan = ["dep:flux_renderer_vulkan"]
+# The engine's Rust shaders; see `flux_renderer_vulkan`'s feature of the
+# same name. Turn off to build without rust-gpu.
+rust-shaders = ["flux_renderer_vulkan?/rust-shaders"]
 
 [dependencies]
 flux_ecs = { workspace = true }

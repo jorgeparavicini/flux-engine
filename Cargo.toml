@@ -8,8 +8,14 @@ members = [
     "crates/flux_renderer/api",
     "crates/flux_renderer/macros",
     "crates/flux_renderer/vulkan",
+    "crates/flux_shader_build",
+    "crates/flux_shader_types",
     "src/sandbox",
+    "examples/external_shaders",
 ]
+# Rust shader crates build in workspaces of their own, on rust-gpu's
+# toolchain.
+exclude = ["shaders", "examples/external_shaders/rust"]
 resolver = "2"
 
 [workspace.package]
@@ -25,13 +31,16 @@ flux_memory_macros = { path = "crates/flux_memory/macros" }
 flux_renderer = { path = "crates/flux_renderer" }
 flux_renderer_api = { path = "crates/flux_renderer/api" }
 flux_renderer_macros = { path = "crates/flux_renderer/macros" }
-flux_renderer_vulkan = { path = "crates/flux_renderer/vulkan" }
+flux_renderer_vulkan = { path = "crates/flux_renderer/vulkan", default-features = false }
+flux_shader_build = { path = "crates/flux_shader_build" }
+flux_shader_types = { path = "crates/flux_shader_types" }
 
 # External dependencies
 anyhow = "1.0.104"
 ash = { version = "0.38.0", features = ["linked"] }
 ash-window = "0.13.0"
 bytemuck = { version = "1.23.1", features = ["derive"] }
+cargo-gpu-install = "0.11.0"
 dirs = "7.0.0"
 glam = { version = "0.30.5", features = ["bytemuck"] }
 log = "0.4.34"
@@ -49,6 +58,10 @@ criterion = "0.8.2"
 gpu-allocator = { version = "0.28.0", default-features = false, features = ["std", "vulkan"] }
 proptest = "1.11.0"
 trybuild = "1.0"
+
+[workspace.lints.rust]
+# Code shared with the Rust shaders branches on the GPU target.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("spirv"))'] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

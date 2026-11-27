@@ -42,11 +42,13 @@ pub struct ShaderSource {
     pub spirv: &'static [u32],
 }
 
-/// Shaders are identified by name and stage, which the catalog lists once
-/// each, so comparing and hashing never touch the SPIR-V.
+/// A shader is identified by where it lives, not by its name: every catalog
+/// static has an address of its own, so shaders from different catalogs
+/// (the engine's, a game's) never alias, whatever their names. Comparing and
+/// hashing never touch the SPIR-V.
 impl PartialEq for ShaderSource {
     fn eq(&self, other: &Self) -> bool {
-        (self.name, self.stage) == (other.name, other.stage)
+        std::ptr::eq(self, other)
     }
 }
 
@@ -54,7 +56,7 @@ impl Eq for ShaderSource {}
 
 impl std::hash::Hash for ShaderSource {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (self.name, self.stage).hash(state);
+        std::ptr::hash(self, state);
     }
 }
 
@@ -164,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn every_shader_is_spirv_with_a_main_entry_point() {
+    fn every_shader_is_spirv_with_its_entry_point() {
         assert!(!ShaderSource::all().is_empty(), "the catalog is empty");
         for shader in ShaderSource::all() {
             assert_eq!(
@@ -180,8 +182,41 @@ mod tests {
                 shader.name,
                 shader.stage
             );
-            assert_eq!(shader.entry_point, c"main");
+            // GLSL entry points are `main`; Rust ones are the function's
+            // path, named after the shader and the stage.
+            let expected = shader.name.strip_prefix("rust::").map_or_else(
+                || "main".to_owned(),
+                |name| format!("{name}::{}", format!("{:?}", shader.stage).to_lowercase()),
+            );
+            assert_eq!(
+                shader.entry_point.to_str(),
+                Ok(expected.as_str()),
+                "{} {:?}",
+                shader.name,
+                shader.stage
+            );
         }
+    }
+
+    #[test]
+    fn shaders_of_equal_name_from_different_catalogs_are_distinct() {
+        static ENGINE: ShaderSource = ShaderSource {
+            name: "forward",
+            stage: ShaderStage::Vertex,
+            entry_point: c"main",
+            spirv: &[SPIRV_MAGIC],
+        };
+        static GAME: ShaderSource = ShaderSource {
+            name: "forward",
+            stage: ShaderStage::Vertex,
+            entry_point: c"main",
+            spirv: &[SPIRV_MAGIC],
+        };
+        assert_ne!(ENGINE, GAME, "same name and stage, different shaders");
+        assert_eq!(ENGINE, ENGINE);
+
+        let set: HashSet<&ShaderSource> = [&ENGINE, &GAME, &ENGINE].into_iter().collect();
+        assert_eq!(set.len(), 2);
     }
 
     #[test]

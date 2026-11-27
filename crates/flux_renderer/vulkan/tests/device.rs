@@ -1095,3 +1095,129 @@ fn an_unusable_cache_file_is_ignored_and_replaced() {
     let errors = take_validation_errors();
     assert!(errors.is_empty(), "validation errors recorded: {errors:#?}");
 }
+
+/// GLSL against Rust: the same shaders written in both languages, rendered
+/// side by side. Needs the engine's Rust shaders.
+#[cfg(feature = "rust-shaders")]
+mod rust_shaders {
+    use flux_shader_types::SolidColorPush;
+    use glam::Vec4;
+
+    use super::*;
+
+    /// The pixels of an 8x8 `R8G8B8A8_UNORM` target filled by the fullscreen
+    /// triangle from `vertex`, shaded by `fragment` with `push`.
+    fn render_fullscreen(
+        device: &RenderDevice,
+        vertex: &'static ShaderSource,
+        fragment: &'static ShaderSource,
+        push: &SolidColorPush,
+    ) -> Vec<u8> {
+        const SIZE: u32 = 8;
+        const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+        let extent = vk::Extent2D {
+            width: SIZE,
+            height: SIZE,
+        };
+
+        let mut memory = GpuMemory::new(device);
+        let table = GlobalDescriptors::new(device).expect("global descriptors");
+        let mut pipelines =
+            GraphicsPipelines::new(device, &table, PipelineBackend::preferred(device), None)
+                .expect("pipeline registry");
+        let pipeline = pipelines
+            .get_or_create(
+                device,
+                &GraphicsPipelineDesc {
+                    name: "fullscreen fill",
+                    vertex,
+                    fragment: Some(fragment),
+                    topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                    color_targets: vec![ColorTarget {
+                        format: FORMAT,
+                        blend: None,
+                    }],
+                    depth_format: None,
+                },
+            )
+            .expect("pipeline");
+        let (target, readback) = color_target(device, &mut memory, FORMAT, extent);
+
+        let mut state = DynamicState::new(extent);
+        state.cull_mode = vk::CullModeFlags::NONE;
+        render_and_read_back(device, &target, None, &readback, |cmd| {
+            pipelines.bind(cmd, pipeline, &state);
+            table.bind(cmd, vk::PipelineBindPoint::GRAPHICS);
+            table.push(cmd, push);
+            unsafe { device.cmd_draw(cmd, 3, 1, 0, 0) };
+        });
+        let pixels = readback.read_all();
+
+        drop(pipelines);
+        drop(table);
+        drop(target);
+        drop(readback);
+        device.wait_idle();
+        memory.drain();
+        pixels
+    }
+
+    #[test]
+    fn rust_and_glsl_shaders_render_alike() {
+        const FILLED: [u8; 4] = [51, 102, 153, 255];
+
+        let _ = pretty_env_logger::try_init();
+        let app = AppInfo {
+            name: "flux shader language tests".to_owned(),
+            ..AppInfo::default()
+        };
+        let (instance, device) = RenderDevice::new_headless(&app, &RendererSettings::default())
+            .expect("headless device");
+        let push = SolidColorPush {
+            color: Vec4::new(0.2, 0.4, 0.6, 1.0),
+        };
+
+        let glsl = render_fullscreen(
+            &device,
+            &shaders::fullscreen::VERTEX,
+            &shaders::solid_color::FRAGMENT,
+            &push,
+        );
+        let (pixels, _) = glsl.as_chunks::<4>();
+        assert!(
+            pixels.iter().all(|pixel| *pixel == FILLED),
+            "the GLSL pair fills the whole target: {pixels:?}"
+        );
+
+        // Each language's stages also link with the other's: the interface
+        // between stages is SPIR-V, whatever it was written in.
+        for (label, vertex, fragment) in [
+            (
+                "Rust",
+                &shaders::rust::fullscreen::VERTEX,
+                &shaders::rust::solid_color::FRAGMENT,
+            ),
+            (
+                "Rust vertex, GLSL fragment",
+                &shaders::rust::fullscreen::VERTEX,
+                &shaders::solid_color::FRAGMENT,
+            ),
+            (
+                "GLSL vertex, Rust fragment",
+                &shaders::fullscreen::VERTEX,
+                &shaders::rust::solid_color::FRAGMENT,
+            ),
+        ] {
+            assert_eq!(
+                render_fullscreen(&device, vertex, fragment, &push),
+                glsl,
+                "{label}: renders exactly what the GLSL pair renders"
+            );
+        }
+
+        drop(device);
+        drop(instance);
+        let errors = take_validation_errors();
+        assert!(errors.is_empty(), "validation errors recorded: {errors:#?}");
+    }
+}

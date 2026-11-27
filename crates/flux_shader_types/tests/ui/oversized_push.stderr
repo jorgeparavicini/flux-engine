@@ -1,0 +1,19 @@
+error[E0080]: evaluation panicked: the type exceeds the 128-byte push-constant block
+ --> tests/ui/oversized_push.rs:7:15
+  |
+7 | const _: () = flux_shader_types::assert_push_constants::<TooBig>();
+  |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed inside this call
+  |
+note: inside `assert_push_constants::<TooBig>`
+ --> $RUST/core/src/panic.rs
+  |
+  |           $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+  |
+ ::: src/lib.rs
+  |
+  | /     assert!(
+  | |         size_of::<T>() <= PUSH_CONSTANT_BYTES as usize,
+  | |         "the type exceeds the 128-byte push-constant block"
+  | |     );
+  | |_____- in this macro invocation

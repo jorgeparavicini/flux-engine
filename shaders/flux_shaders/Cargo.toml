@@ -1,0 +1,17 @@
+[package]
+name = "flux_shaders"
+version.workspace = true
+edition.workspace = true
+
+# `cdylib` is what rust-gpu compiles to SPIR-V; `rlib` lets the shaders run
+# as ordinary Rust in their unit tests.
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+flux_shader_types = { path = "../../crates/flux_shader_types" }
+# The glam `flux_shader_types` uses, so both name the same `Vec4`.
+spirv-std = { version = "0.11.0", default-features = false, features = ["glam_0_30"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "external_shaders"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "A crate bringing its own shaders to the engine, as a game would"
+
+[dependencies]
+flux_renderer_vulkan = { workspace = true }
+flux_shader_types = { workspace = true }
+
+[dev-dependencies]
+flux_renderer_api = { workspace = true }
+pretty_env_logger = { workspace = true }
+
+[build-dependencies]
+flux_shader_build = { workspace = true, features = ["rust"] }
+
+[lints]
+workspace = true

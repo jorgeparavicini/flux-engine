@@ -1,0 +1,19 @@
+error[E0080]: evaluation panicked: push constants are written in 4-byte words
+ --> tests/ui/unaligned_push.rs:7:15
+  |
+7 | const _: () = flux_shader_types::assert_push_constants::<Halves>();
+  |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed inside this call
+  |
+note: inside `assert_push_constants::<Halves>`
+ --> $RUST/core/src/panic.rs
+  |
+  |           $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+  |
+ ::: src/lib.rs
+  |
+  | /     assert!(
+  | |         size_of::<T>().is_multiple_of(4),
+  | |         "push constants are written in 4-byte words"
+  | |     );
+  | |_____- in this macro invocation

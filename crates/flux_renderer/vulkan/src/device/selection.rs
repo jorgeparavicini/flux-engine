@@ -330,6 +330,7 @@ fn query_features(
         sampler_anisotropy: device_features.features.sampler_anisotropy > 0,
         buffer_device_address: vulkan_12_features.buffer_device_address > 0,
         scalar_block_layout: vulkan_12_features.scalar_block_layout > 0,
+        vulkan_memory_model: vulkan_12_features.vulkan_memory_model > 0,
         runtime_descriptor_array: vulkan_12_features.runtime_descriptor_array > 0,
         descriptor_binding_partially_bound: vulkan_12_features.descriptor_binding_partially_bound
             > 0,
@@ -423,6 +424,7 @@ mod tests {
                 timeline_semaphore: true,
                 buffer_device_address: true,
                 scalar_block_layout: true,
+                vulkan_memory_model: true,
                 runtime_descriptor_array: true,
                 descriptor_binding_partially_bound: true,
                 descriptor_binding_sampled_image_update_after_bind: true,
@@ -482,6 +484,16 @@ mod tests {
             evaluate(&c, INSTANCE_API, true),
             Err(Rejection::MissingFeatures(_))
         ));
+    }
+
+    #[test]
+    fn missing_the_vulkan_memory_model_is_rejected_by_name() {
+        let mut c = candidate();
+        c.features.vulkan_memory_model = false;
+        let Err(Rejection::MissingFeatures(missing)) = evaluate(&c, INSTANCE_API, true) else {
+            panic!("the Vulkan memory model is floor");
+        };
+        assert_eq!(missing, ["vulkanMemoryModel"]);
     }
 
     #[test]

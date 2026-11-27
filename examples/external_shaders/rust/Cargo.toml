@@ -1,0 +1,20 @@
+# This crate's Rust shaders: a workspace of their own, built by rust-gpu
+# from the parent crate's build script.
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "external_rust_shaders"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+flux_shader_types = { path = "../../../crates/flux_shader_types" }
+spirv-std = { version = "0.11.0", default-features = false, features = ["glam_0_30"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("spirv"))'] }

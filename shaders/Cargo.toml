@@ -1,0 +1,21 @@
+# The Rust shaders. A workspace of its own: rust-gpu compiles it with the
+# nightly its codegen backend is pinned to, never the engine's toolchain.
+# The engine's build script builds it (through `cargo-gpu-install`) and adds
+# every entry point to the shader catalog.
+[workspace]
+members = ["flux_shaders"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("spirv"))'] }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+# Entry points are invoked by the GPU, never by Rust code, so `const` would
+# promise nothing.
+missing_const_for_fn = "allow"

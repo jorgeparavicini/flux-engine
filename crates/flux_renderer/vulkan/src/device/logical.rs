@@ -186,6 +186,7 @@ fn enabled_features(features: DeviceFeatures, gates: CapabilityGates) -> Enabled
         .timeline_semaphore(features.timeline_semaphore && gates.timeline_semaphore)
         .buffer_device_address(true)
         .scalar_block_layout(true)
+        .vulkan_memory_model(true)
         .runtime_descriptor_array(true)
         .descriptor_binding_partially_bound(true)
         .descriptor_binding_sampled_image_update_after_bind(true)
@@ -269,6 +270,7 @@ mod tests {
             descriptor_binding_sampled_image_update_after_bind: true,
             descriptor_binding_update_unused_while_pending: true,
             shader_sampled_image_array_non_uniform_indexing: true,
+            vulkan_memory_model: true,
             sampler_anisotropy: true,
             shader_object: true,
         }
@@ -294,6 +296,7 @@ mod tests {
         );
         assert_eq!(enabled.v12.buffer_device_address, vk::TRUE);
         assert_eq!(enabled.v12.scalar_block_layout, vk::TRUE);
+        assert_eq!(enabled.v12.vulkan_memory_model, vk::TRUE);
         assert_eq!(enabled.v12.runtime_descriptor_array, vk::TRUE);
         assert_eq!(enabled.v12.descriptor_binding_partially_bound, vk::TRUE);
         assert_eq!(

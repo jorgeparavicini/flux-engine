@@ -23,12 +23,9 @@ use crate::device::logical::RenderDevice;
 use crate::error::RendererError;
 use crate::present::presenter::FRAMES_IN_FLIGHT;
 
-/// The descriptor set index of the global table in every pipeline layout.
-pub const GLOBAL_SET: u32 = 0;
-/// The binding of the sampled-image array within [`GLOBAL_SET`].
-pub const TEXTURE_BINDING: u32 = 0;
-/// The binding of the sampler array within [`GLOBAL_SET`].
-pub const SAMPLER_BINDING: u32 = 1;
+// The binding interface lives with the types shaders share, so engine and
+// game shaders read the same numbers the layout is built from.
+pub use flux_shader_types::{GLOBAL_SET, PUSH_CONSTANT_BYTES, SAMPLER_BINDING, TEXTURE_BINDING};
 
 /// Texture slots requested; devices with lower limits get their limit.
 pub const MAX_TEXTURES: u32 = 16_384;
@@ -36,9 +33,6 @@ pub const MAX_TEXTURES: u32 = 16_384;
 /// Samplers are few and shared, so this is generous.
 pub const MAX_SAMPLERS: u32 = 256;
 
-/// The push-constant block every pipeline declares: 128 bytes, the size
-/// Vulkan guarantees on every device.
-pub const PUSH_CONSTANT_BYTES: u32 = 128;
 const _: () = assert!(
     PUSH_CONSTANT_BYTES <= 128 && PUSH_CONSTANT_BYTES.is_multiple_of(4),
     "the block must fit every device's maxPushConstantsSize and be word-sized"
@@ -297,19 +291,12 @@ impl GlobalDescriptors {
     }
 
     /// Records `data` as the push-constant block for the following draws or
-    /// dispatches.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `T` is larger than [`PUSH_CONSTANT_BYTES`]; per-draw data
-    /// that does not fit belongs in a buffer reached by device address.
+    /// dispatches. A `T` larger than [`PUSH_CONSTANT_BYTES`] fails to
+    /// compile; per-draw data that does not fit belongs in a buffer reached
+    /// by device address.
     pub fn push<T: Pod>(&self, cmd: vk::CommandBuffer, data: &T) {
+        const { flux_shader_types::assert_push_constants::<T>() };
         let bytes = bytemuck::bytes_of(data);
-        assert!(
-            bytes.len() <= PUSH_CONSTANT_BYTES as usize,
-            "{} bytes of push constants exceed the {PUSH_CONSTANT_BYTES}-byte block",
-            bytes.len()
-        );
         unsafe {
             self.device
                 .cmd_push_constants(cmd, self.pipeline_layout, SHARED_STAGES, 0, bytes);

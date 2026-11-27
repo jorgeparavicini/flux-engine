@@ -13,10 +13,11 @@
 //!
 //! Floor features have no gate: the renderer has no fallback path for them,
 //! so unsuitable devices are rejected during selection instead. The floor is
-//! dynamic rendering plus everything bindless binding needs: buffer device
-//! addresses (read with scalar block layout, so `vec3` data packs tightly)
-//! and the descriptor-indexing features of one global, update-after-bind,
-//! partially bound texture and sampler table.
+//! dynamic rendering, the Vulkan memory model (declared by every Rust
+//! shader), and everything bindless binding needs: buffer device addresses
+//! (read with scalar block layout, so `vec3` data packs tightly) and the
+//! descriptor-indexing features of one global, update-after-bind, partially
+//! bound texture and sampler table.
 
 use crate::device::selection::QueueFamilyIndices;
 use ash::vk;
@@ -103,6 +104,9 @@ pub struct DeviceFeatures {
     pub descriptor_binding_update_unused_while_pending: bool,
     /// Shaders may index the table with per-draw or per-pixel values.
     pub shader_sampled_image_array_non_uniform_indexing: bool,
+    /// Shaders may declare the Vulkan memory model, which rust-gpu does for
+    /// every module it compiles.
+    pub vulkan_memory_model: bool,
     pub sampler_anisotropy: bool,
     /// `VK_EXT_shader_object`: shaders bound without pipelines, with every
     /// state set at record time. Native on current desktop drivers and in
@@ -119,6 +123,7 @@ impl DeviceFeatures {
             (self.dynamic_rendering, "dynamicRendering"),
             (self.buffer_device_address, "bufferDeviceAddress"),
             (self.scalar_block_layout, "scalarBlockLayout"),
+            (self.vulkan_memory_model, "vulkanMemoryModel"),
             (self.runtime_descriptor_array, "runtimeDescriptorArray"),
             (
                 self.descriptor_binding_partially_bound,
@@ -299,6 +304,7 @@ mod tests {
             descriptor_binding_sampled_image_update_after_bind: true,
             descriptor_binding_update_unused_while_pending: true,
             shader_sampled_image_array_non_uniform_indexing: true,
+            vulkan_memory_model: true,
             sampler_anisotropy: true,
             shader_object: true,
         }

@@ -1,0 +1,23 @@
+[package]
+name = "flux_shader_types"
+version.workspace = true
+edition.workspace = true
+
+# Built twice: by the engine for the CPU, and by the shader workspace
+# (`shaders/`) for the GPU. Dependencies are spelled out rather than
+# inherited, so both builds resolve the same thing.
+# `nostd-libm`: libm math only where nothing enables glam's `std`, so the
+# engine keeps std math.
+[dependencies]
+glam = { version = "0.30.8", default-features = false, features = ["nostd-libm"] }
+
+# The GPU target has no use for byte casting; the engine uploads these types.
+[target.'cfg(not(target_arch = "spirv"))'.dependencies]
+bytemuck = { version = "1.23.1", features = ["derive"] }
+glam = { version = "0.30.8", default-features = false, features = ["bytemuck"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+trybuild = { workspace = true }
