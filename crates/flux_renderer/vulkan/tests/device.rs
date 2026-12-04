@@ -1038,15 +1038,36 @@ fn build_forward_with_cache(device: &RenderDevice, path: &Path, expected_start: 
 }
 
 /// The driver's data saved at `path`, which must be a valid cache file for
-/// `device`. At least the driver's own cache header (16 bytes plus the UUID),
-/// which every driver writes.
+/// `device`, holding what this device's driver wrote: its cache header's
+/// fixed part (header size, version, vendor and device ids).
+///
+/// The cache UUID after it is not required: Mesa 26.2's lavapipe declares a
+/// 32-byte header and returns 20 bytes, cutting the UUID short. Whatever the
+/// driver returns is saved and handed back to it unchanged.
 fn saved_driver_data(device: &RenderDevice, path: &Path) -> usize {
     let file = fs::read(path).expect("the cache was saved");
     let data = PipelineCache::decode_file(&file, &device.capabilities.identity)
         .expect("the saved file is valid for this device");
+    let Some((fixed, _)) = data.as_chunks::<4>().0.split_first_chunk::<4>() else {
+        panic!(
+            "the driver's data starts with its header: {} bytes",
+            data.len()
+        );
+    };
+    let [header_size, header_version, vendor_id, device_id] = fixed.map(u32::from_ne_bytes);
+    let identity = &device.capabilities.identity;
     assert!(
-        data.len() >= 16 + vk::UUID_SIZE,
-        "the driver's data starts with its header"
+        header_size as usize >= 16 + vk::UUID_SIZE,
+        "header size {header_size}"
+    );
+    assert_eq!(
+        i32::try_from(header_version),
+        Ok(vk::PipelineCacheHeaderVersion::ONE.as_raw())
+    );
+    assert_eq!(
+        (vendor_id, device_id),
+        (identity.vendor_id, identity.device_id),
+        "the data is this device's"
     );
     data.len()
 }
