@@ -6,10 +6,12 @@ use ash::vk;
 use crate::device::logical::RenderDevice;
 use crate::error::RendererError;
 use crate::pipeline::desc::{ColorTarget, DYNAMIC_STATES, GraphicsPipelineDesc, has_stencil};
+use crate::pipeline::library::ShaderLibrary;
 use crate::pipeline::shader::ShaderModule;
 
-/// Builds the pipeline for `desc` over `layout`, through `cache`: the driver
-/// reuses what the cache already holds and adds what it compiles.
+/// Builds the pipeline for `desc` over `layout` from the shaders' code in
+/// `library`, through `cache`: the driver reuses what the cache already
+/// holds and adds what it compiles.
 ///
 /// # Errors
 ///
@@ -18,13 +20,14 @@ pub fn create_pipeline(
     device: &RenderDevice,
     layout: vk::PipelineLayout,
     cache: vk::PipelineCache,
+    library: &ShaderLibrary,
     desc: &GraphicsPipelineDesc,
 ) -> Result<vk::Pipeline, RendererError> {
     // The modules must outlive pipeline creation; they drop on return.
-    let vertex = ShaderModule::new(device, desc.vertex)?;
+    let vertex = ShaderModule::new(device, desc.vertex, library.code(desc.vertex))?;
     let fragment = desc
         .fragment
-        .map(|source| ShaderModule::new(device, source))
+        .map(|source| ShaderModule::new(device, source, library.code(source)))
         .transpose()?;
     let stages: Vec<_> = std::iter::once(&vertex)
         .chain(fragment.as_ref())

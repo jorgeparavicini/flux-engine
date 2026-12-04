@@ -1,8 +1,7 @@
-//! The little of SPIR-V's binary form a catalog needs: words, and which
-//! stage a module's entry point runs in.
+//! The little of SPIR-V a catalog needs: words from bytes, and which stage a
+//! module's entry point runs in (read with `flux_spirv`).
 
-/// SPIR-V's magic number, the first word of every module.
-pub const MAGIC: u32 = 0x0723_0203;
+pub use flux_spirv::MAGIC;
 
 /// `bytes` as SPIR-V words, as rust-gpu writes them (little-endian).
 pub fn words(bytes: &[u8]) -> Result<Vec<u32>, String> {
@@ -16,30 +15,19 @@ pub fn words(bytes: &[u8]) -> Result<Vec<u32>, String> {
 
 /// The `ShaderStage` variant of the single entry point in `module`.
 pub fn stage(module: &[u32]) -> Result<&'static str, String> {
-    const HEADER_WORDS: usize = 5;
-    const OP_ENTRY_POINT: u32 = 15;
+    use flux_spirv::ExecutionModel;
 
-    let mut models = Vec::new();
-    let mut at = HEADER_WORDS;
-    while let Some(&first) = module.get(at) {
-        // An instruction's first word: word count above, opcode below.
-        let (count, opcode) = ((first >> 16) as usize, first & 0xffff);
-        if count == 0 {
-            return Err("malformed SPIR-V instruction".to_owned());
-        }
-        if opcode == OP_ENTRY_POINT {
-            models.push(module.get(at + 1).copied());
-        }
-        at += count;
-    }
-
-    // Execution models: Vertex 0, Fragment 4, GLCompute 5.
-    match models.as_slice() {
-        [Some(0)] => Ok("Vertex"),
-        [Some(4)] => Ok("Fragment"),
-        [Some(5)] => Ok("Compute"),
-        [Some(model)] => Err(format!("unsupported execution model {model}")),
-        _ => Err(format!("expected one entry point, found {}", models.len())),
+    let entry_points = flux_spirv::Module::new(module)
+        .and_then(|module| module.entry_points())
+        .map_err(|e| e.to_string())?;
+    match entry_points.as_slice() {
+        [entry_point] => match entry_point.model {
+            ExecutionModel::Vertex => Ok("Vertex"),
+            ExecutionModel::Fragment => Ok("Fragment"),
+            ExecutionModel::GlCompute => Ok("Compute"),
+            model => Err(format!("unsupported execution model {model:?}")),
+        },
+        other => Err(format!("expected one entry point, found {}", other.len())),
     }
 }
 

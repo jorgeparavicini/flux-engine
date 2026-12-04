@@ -24,7 +24,11 @@ impl GpuMemory {
     pub fn new(device: &RenderDevice) -> Self {
         Self {
             allocator: PooledAllocator::new(device, DEFAULT_BLOCK_SIZE),
-            retire: RetireQueue::new(device.raw_clone(), FRAMES_IN_FLIGHT),
+            retire: RetireQueue::new(
+                device.raw_clone(),
+                device.shader_object.clone(),
+                FRAMES_IN_FLIGHT,
+            ),
         }
     }
 

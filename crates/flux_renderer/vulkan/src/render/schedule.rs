@@ -57,6 +57,8 @@ pub fn startup_schedule() -> Schedule {
     schedule.add(create_depth_buffer);
     schedule.add(create_global_descriptors);
     schedule.add(create_pipelines);
+    #[cfg(feature = "hot-reload")]
+    schedule.add(crate::pipeline::hot_reload::create_shader_reloader);
     schedule.add(prepare_forward_pass);
     schedule.add(create_command_pools);
     schedule.add(create_command_buffers);
@@ -73,6 +75,9 @@ pub fn startup_schedule() -> Schedule {
 /// finds the existing pipeline unless a format changed.
 pub fn render_schedule() -> Schedule {
     let mut schedule = Schedule::new();
+    // Before recording: a reload replaces pipelines between frames.
+    #[cfg(feature = "hot-reload")]
+    schedule.add(crate::pipeline::hot_reload::reload_shaders);
     schedule.add(render);
     schedule
         .add(rebuild_presenter)

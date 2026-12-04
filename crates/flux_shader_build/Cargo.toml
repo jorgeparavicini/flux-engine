@@ -13,6 +13,7 @@ rust = ["dep:cargo-gpu-install"]
 [dependencies]
 cargo-gpu-install = { workspace = true, optional = true }
 flux_shader_types = { workspace = true }
+flux_spirv = { workspace = true }
 shaderc = { workspace = true }
 
 [lints]

@@ -10,12 +10,16 @@ default = ["rust-shaders"]
 # codegen backend (minutes, network). Without it, the catalog has no
 # `shaders::rust` and nothing of rust-gpu is built.
 rust-shaders = ["flux_shader_build/rust"]
+# Shader hot reload: the engine watches its catalog's reload directory and
+# swaps in modules `flux_shader_watch` publishes. For development.
+hot-reload = []
 
 [dependencies]
 flux_ecs = { workspace = true }
 flux_renderer_api = { workspace = true }
 flux_renderer_macros = { workspace = true }
 flux_shader_types = { workspace = true }
+flux_spirv = { workspace = true }
 
 ash = { workspace = true }
 ash-window = { workspace = true }
@@ -33,6 +37,7 @@ pretty_env_logger = { workspace = true }
 criterion = { workspace = true }
 gpu-allocator = { workspace = true }
 proptest = { workspace = true }
+shaderc = { workspace = true }
 
 [build-dependencies]
 flux_shader_build = { workspace = true }

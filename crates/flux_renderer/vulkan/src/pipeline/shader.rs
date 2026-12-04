@@ -27,6 +27,16 @@ impl ShaderStage {
             Self::Compute => vk::ShaderStageFlags::COMPUTE,
         }
     }
+
+    /// The SPIR-V execution model of an entry point in this stage.
+    #[must_use]
+    pub const fn execution_model(self) -> flux_spirv::ExecutionModel {
+        match self {
+            Self::Vertex => flux_spirv::ExecutionModel::Vertex,
+            Self::Fragment => flux_spirv::ExecutionModel::Fragment,
+            Self::Compute => flux_spirv::ExecutionModel::GlCompute,
+        }
+    }
 }
 
 /// One compiled shader: what it is called, where it runs, and its SPIR-V.
@@ -95,8 +105,9 @@ pub struct ShaderModule {
 }
 
 impl ShaderModule {
-    /// Creates the module for `source`, named after its name and stage
-    /// (`forward Vertex shader`).
+    /// Creates the module for `source` from `code`, its current SPIR-V (see
+    /// [`ShaderLibrary`](crate::pipeline::library::ShaderLibrary)), named
+    /// after its name and stage (`forward Vertex shader`).
     ///
     /// # Errors
     ///
@@ -104,9 +115,10 @@ impl ShaderModule {
     pub fn new(
         device: &RenderDevice,
         source: &'static ShaderSource,
+        code: &[u32],
     ) -> Result<Self, RendererError> {
         // The SPIR-V is already `u32` words, so it is passed without a copy.
-        let create_info = vk::ShaderModuleCreateInfo::default().code(source.spirv);
+        let create_info = vk::ShaderModuleCreateInfo::default().code(code);
         let raw = unsafe { device.create_shader_module(&create_info, None) }?;
         device
             .debug_utils
@@ -154,6 +166,23 @@ mod tests {
             vk::ShaderStageFlags::FRAGMENT
         );
         assert_eq!(ShaderStage::Compute.flags(), vk::ShaderStageFlags::COMPUTE);
+    }
+
+    #[test]
+    fn stages_map_to_their_execution_models() {
+        use flux_spirv::ExecutionModel;
+        assert_eq!(
+            ShaderStage::Vertex.execution_model(),
+            ExecutionModel::Vertex
+        );
+        assert_eq!(
+            ShaderStage::Fragment.execution_model(),
+            ExecutionModel::Fragment
+        );
+        assert_eq!(
+            ShaderStage::Compute.execution_model(),
+            ExecutionModel::GlCompute
+        );
     }
 
     #[test]

@@ -11,13 +11,18 @@
 //!
 //! The pipeline backend builds through a [`PipelineCache`] that persists
 //! across runs. Shader objects have no cache yet.
+//!
+//! Shader code comes from the registry's [`ShaderLibrary`]. Replacing a
+//! shader's code ([`GraphicsPipelines::reload`]) rebuilds every pipeline
+//! built from it in place: ids stay valid, and the replaced objects are
+//! retired until no frame in flight uses them.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use ash::vk;
-use log::info;
+use log::{info, warn};
 
 use crate::binding::global::GlobalDescriptors;
 use crate::device::logical::RenderDevice;
@@ -25,7 +30,10 @@ use crate::error::RendererError;
 use crate::pipeline::baked;
 use crate::pipeline::cache::PipelineCache;
 use crate::pipeline::desc::{DynamicState, GraphicsPipelineDesc};
+use crate::pipeline::library::{CodeRejection, ShaderLibrary};
+use crate::pipeline::shader::ShaderSource;
 use crate::pipeline::shader_object::ShaderObjects;
+use crate::resource::retire::{Retired, Retirer};
 
 /// A pipeline built by a [`GraphicsPipelines`]: cheap to copy and store,
 /// valid for the registry that returned it.
@@ -72,6 +80,74 @@ enum Built {
     },
 }
 
+impl Built {
+    /// Builds `desc` from `library` and appends it: the next `PipelineId`.
+    fn push(
+        &mut self,
+        device: &RenderDevice,
+        library: &ShaderLibrary,
+        desc: &GraphicsPipelineDesc,
+    ) -> Result<(), RendererError> {
+        match self {
+            Self::Pipelines {
+                layout,
+                cache,
+                pipelines,
+            } => pipelines.push(baked::create_pipeline(
+                device,
+                *layout,
+                cache.raw(),
+                library,
+                desc,
+            )?),
+            Self::ShaderObjects {
+                loader,
+                set_layouts,
+                shaders,
+            } => shaders.push(ShaderObjects::new(
+                device,
+                loader,
+                set_layouts,
+                library,
+                desc,
+            )?),
+        }
+        Ok(())
+    }
+
+    /// Builds `desc` from `library` into slot `index`, handing the object it
+    /// replaces to `retirer`. On failure the slot keeps its old object.
+    fn rebuild(
+        &mut self,
+        device: &RenderDevice,
+        library: &ShaderLibrary,
+        index: usize,
+        desc: &GraphicsPipelineDesc,
+        retirer: &Retirer,
+    ) -> Result<(), RendererError> {
+        match self {
+            Self::Pipelines {
+                layout,
+                cache,
+                pipelines,
+            } => {
+                let new = baked::create_pipeline(device, *layout, cache.raw(), library, desc)?;
+                let old = std::mem::replace(&mut pipelines[index], new);
+                retirer.retire(Retired::Pipeline(old));
+            }
+            Self::ShaderObjects {
+                loader,
+                set_layouts,
+                shaders,
+            } => {
+                let new = ShaderObjects::new(device, loader, set_layouts, library, desc)?;
+                std::mem::replace(&mut shaders[index], new).retire(retirer);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Every graphics pipeline the renderer has built, deduplicated by
 /// description. All of them use the shared bindless layout.
 ///
@@ -81,7 +157,19 @@ enum Built {
 pub struct GraphicsPipelines {
     device: ash::Device,
     ids: HashMap<GraphicsPipelineDesc, PipelineId>,
+    /// Each pipeline's description, indexed by `PipelineId`, to rebuild it.
+    descs: Vec<GraphicsPipelineDesc>,
+    library: ShaderLibrary,
     built: Built,
+}
+
+/// What a [`GraphicsPipelines::reload`] did.
+#[derive(Debug, Default)]
+pub struct ReloadReport {
+    /// Pipelines rebuilt from the new code.
+    pub rebuilt: Vec<PipelineId>,
+    /// Pipelines whose rebuild failed; each keeps running its old code.
+    pub failed: Vec<(PipelineId, RendererError)>,
 }
 
 impl GraphicsPipelines {
@@ -123,6 +211,8 @@ impl GraphicsPipelines {
         Ok(Self {
             device: device.raw_clone(),
             ids: HashMap::new(),
+            descs: Vec::new(),
+            library: ShaderLibrary::new(),
             built,
         })
     }
@@ -167,22 +257,7 @@ impl GraphicsPipelines {
 
         let id = PipelineId(u32::try_from(self.len()).expect("fewer than 2^32 distinct pipelines"));
         let started = Instant::now();
-        match &mut self.built {
-            Built::Pipelines {
-                layout,
-                cache,
-                pipelines,
-            } => {
-                pipelines.push(baked::create_pipeline(device, *layout, cache.raw(), desc)?);
-            }
-            Built::ShaderObjects {
-                loader,
-                set_layouts,
-                shaders,
-            } => {
-                shaders.push(ShaderObjects::new(device, loader, set_layouts, desc)?);
-            }
-        }
+        self.built.push(device, &self.library, desc)?;
         info!(
             "Built {} in {:.2?} on {:?}",
             desc.name,
@@ -190,7 +265,69 @@ impl GraphicsPipelines {
             self.backend()
         );
         self.ids.insert(desc.clone(), id);
+        self.descs.push(desc.clone());
         Ok(id)
+    }
+
+    /// The shader code pipelines are built from.
+    #[must_use]
+    pub const fn library(&self) -> &ShaderLibrary {
+        &self.library
+    }
+
+    /// Every pipeline built from `shader`, in either stage.
+    #[must_use]
+    pub fn users(&self, shader: &'static ShaderSource) -> Vec<PipelineId> {
+        self.descs
+            .iter()
+            .zip(0..)
+            .filter(|(desc, _)| desc.vertex == shader || desc.fragment == Some(shader))
+            .map(|(_, index)| PipelineId(index))
+            .collect()
+    }
+
+    /// Makes `spirv` `shader`'s code and rebuilds every pipeline built from
+    /// it, in place: their ids stay valid and the next bind uses the new
+    /// code. A pipeline whose rebuild fails keeps its old code. Replaced
+    /// objects go to `retirer`, since frames in flight may still use them.
+    /// Call between frames, never while recording.
+    ///
+    /// # Errors
+    ///
+    /// Refuses code that could not stand in for `shader` (see
+    /// [`ShaderLibrary::replace`]); nothing changes then.
+    pub fn reload(
+        &mut self,
+        device: &RenderDevice,
+        retirer: &Retirer,
+        shader: &'static ShaderSource,
+        spirv: Vec<u32>,
+    ) -> Result<ReloadReport, CodeRejection> {
+        self.library.replace(shader, spirv)?;
+
+        let mut report = ReloadReport::default();
+        for id in self.users(shader) {
+            let index = id.0 as usize;
+            let desc = &self.descs[index];
+            match self
+                .built
+                .rebuild(device, &self.library, index, desc, retirer)
+            {
+                Ok(()) => report.rebuilt.push(id),
+                Err(error) => {
+                    warn!("Keeping the old {}: its rebuild failed: {error}", desc.name);
+                    report.failed.push((id, error));
+                }
+            }
+        }
+        info!(
+            "Reloaded {} {:?}: {} pipeline(s) rebuilt, {} failed",
+            shader.name,
+            shader.stage,
+            report.rebuilt.len(),
+            report.failed.len()
+        );
+        Ok(report)
     }
 
     /// Binds `id` and sets every dynamic state from `state`. Rebind after

@@ -14,11 +14,12 @@ use crate::spirv;
 const TARGET: &str = "spirv-unknown-vulkan1.3";
 
 /// Every entry point of the shader crate at `dir`, compiled by rust-gpu into
-/// one SPIR-V module each.
+/// one SPIR-V module each. In a `build_script`, the crate's sources are
+/// reported to cargo and the build speaks its protocol.
 ///
 /// The first build on a machine installs rust-gpu's pinned nightly and
 /// builds its codegen backend (minutes; cached per user afterwards).
-pub fn compile_crate(dir: &Path) -> Result<Vec<CompiledShader>, Error> {
+pub fn compile_crate(dir: &Path, build_script: bool) -> Result<Vec<CompiledShader>, Error> {
     let dir = dir
         .canonicalize()
         .map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -31,9 +32,9 @@ pub fn compile_crate(dir: &Path) -> Result<Vec<CompiledShader>, Error> {
         .map_err(|e| format!("installing rust-gpu: {e:#}"))?;
 
     let mut builder = backend.to_spirv_builder(dir, TARGET);
-    // Reruns the build script when the shader crate changes, and reports
-    // through cargo's build-script protocol.
-    builder.build_script.defaults = true;
+    // In a build script: reruns it when the shader crate changes, and
+    // reports through cargo's build-script protocol.
+    builder.build_script.defaults = build_script;
     // One module per entry point, as the catalog holds them.
     builder.multimodule = true;
     // Variable names survive into captures (RenderDoc, Xcode).

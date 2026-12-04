@@ -9,6 +9,8 @@ vulkan = ["dep:flux_renderer_vulkan"]
 # The engine's Rust shaders; see `flux_renderer_vulkan`'s feature of the
 # same name. Turn off to build without rust-gpu.
 rust-shaders = ["flux_renderer_vulkan?/rust-shaders"]
+# Shader hot reload, for development; see `flux_renderer_vulkan`.
+hot-reload = ["flux_renderer_vulkan?/hot-reload"]
 
 [dependencies]
 flux_ecs = { workspace = true }

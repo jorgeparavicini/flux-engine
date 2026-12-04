@@ -5,7 +5,9 @@ edition.workspace = true
 
 [dependencies]
 flux_ecs = { workspace = true }
-flux_renderer = { workspace = true }
+# Hot reload: run `cargo run -p flux_shader_watch` beside the sandbox and
+# edit any shader.
+flux_renderer = { workspace = true, features = ["hot-reload"] }
 pretty_env_logger = { workspace = true }
 winit = { workspace = true }
 

@@ -3,8 +3,10 @@
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::path::Path;
 
 use crate::Error;
+use crate::reload::module_file;
 
 /// One compiled shader, as the catalog lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,12 +26,15 @@ pub struct CompiledShader {
 const WORDS_PER_LINE: usize = 8;
 
 /// The catalog source: `glsl` shaders at the top level, `rust` ones inside
-/// `pub mod rust` (absent without Rust shaders), then `ALL`. Generated code
-/// reaches `ShaderSource` and `ShaderStage` through `engine`.
+/// `pub mod rust` (absent without Rust shaders), then `ALL`, and the hot
+/// reload names: `RELOAD_DIR` (`reload_dir`, if any) and `RELOAD_FILES`
+/// (each shader's module file in it). Generated code reaches `ShaderSource`
+/// and `ShaderStage` through `engine`.
 pub fn generate(
     engine: &str,
     glsl: &[CompiledShader],
     rust: Option<&[CompiledShader]>,
+    reload_dir: Option<&Path>,
 ) -> Result<String, Error> {
     check_names(glsl, "GLSL")?;
     if let Some(rust) = rust {
@@ -45,8 +50,24 @@ pub fn generate(
     }
 
     let _ = writeln!(out, "pub static ALL: &[&{engine}::ShaderSource] = &[");
-    for path in &statics {
+    for (path, _) in &statics {
         let _ = writeln!(out, "    &{path},");
+    }
+    out.push_str("];\n");
+
+    // Debug formatting escapes the path into a valid string literal
+    // (backslashes on Windows included).
+    let dir = reload_dir.map_or_else(
+        || "None".to_owned(),
+        |dir| format!("Some({:?})", dir.display().to_string()),
+    );
+    let _ = writeln!(out, "pub const RELOAD_DIR: Option<&str> = {dir};");
+    let _ = writeln!(
+        out,
+        "pub static RELOAD_FILES: &[(&{engine}::ShaderSource, &str)] = &["
+    );
+    for (path, file) in &statics {
+        let _ = writeln!(out, "    (&{path}, {file:?}),");
     }
     out.push_str("];\n");
     Ok(out)
@@ -86,13 +107,13 @@ fn sorted(shaders: &[CompiledShader]) -> Vec<&CompiledShader> {
 
 /// One module per name in `sorted`, one static per stage, written into
 /// `out`. `prefix` is the path of the module they are written in. Returns
-/// each static's path.
+/// each static's path and its hot-reload module file.
 fn modules(
     out: &mut String,
     engine: &str,
     sorted: &[&CompiledShader],
     prefix: &str,
-) -> Vec<String> {
+) -> Vec<(String, String)> {
     let mut statics = Vec::with_capacity(sorted.len());
     for (index, shader) in sorted.iter().enumerate() {
         if index == 0 || sorted[index - 1].name != shader.name {
@@ -121,7 +142,11 @@ fn modules(
             out.push('\n');
         }
         out.push_str("        ],\n    };\n");
-        statics.push(format!("{prefix}{}::{constant}", shader.name));
+        let name = format!("{prefix}{}", shader.name);
+        statics.push((
+            format!("{name}::{constant}"),
+            module_file(&name, shader.stage),
+        ));
 
         if sorted
             .get(index + 1)
@@ -161,7 +186,7 @@ mod tests {
             shader("forward", "Vertex", "main"),
             shader("forward", "Fragment", "main"),
         ];
-        let source = generate("crate", &glsl, None).expect("catalog");
+        let source = generate("crate", &glsl, None, None).expect("catalog");
 
         assert_eq!(source.matches("pub mod forward {").count(), 1);
         assert!(source.contains("pub static VERTEX: crate::ShaderSource"));
@@ -183,7 +208,7 @@ mod tests {
     fn rust_shaders_live_in_their_own_module_under_prefixed_names() {
         let glsl = [shader("fullscreen", "Vertex", "main")];
         let rust = [shader("fullscreen", "Vertex", "fullscreen::vertex")];
-        let source = generate("::engine", &glsl, Some(&rust)).expect("catalog");
+        let source = generate("::engine", &glsl, Some(&rust), None).expect("catalog");
 
         assert!(source.contains("pub mod rust {\npub mod fullscreen {"));
         assert!(source.contains("name: \"rust::fullscreen\","));
@@ -197,14 +222,14 @@ mod tests {
         let a = shader("a", "Vertex", "main");
         let b = shader("b", "Vertex", "main");
         assert_eq!(
-            generate("crate", &[a.clone(), b.clone()], None).expect("catalog"),
-            generate("crate", &[b, a], None).expect("catalog")
+            generate("crate", &[a.clone(), b.clone()], None, None).expect("catalog"),
+            generate("crate", &[b, a], None, None).expect("catalog")
         );
     }
 
     #[test]
     fn names_must_be_identifiers() {
-        let error = generate("crate", &[shader("2d-blit", "Vertex", "main")], None)
+        let error = generate("crate", &[shader("2d-blit", "Vertex", "main")], None, None)
             .expect_err("not an identifier");
         assert!(format!("{error}").contains("`2d-blit`"));
     }
@@ -215,14 +240,42 @@ mod tests {
             shader("bloom", "Fragment", "main"),
             shader("bloom", "Fragment", "main"),
         ];
-        let error = generate("crate", &twice, None).expect_err("duplicate stage");
+        let error = generate("crate", &twice, None, None).expect_err("duplicate stage");
         assert!(format!("{error}").contains("two Fragment stages"));
+    }
+
+    #[test]
+    fn every_shader_is_listed_with_its_reload_file() {
+        let glsl = [shader("forward", "Fragment", "main")];
+        let rust = [shader("fullscreen", "Vertex", "fullscreen::vertex")];
+        let source = generate(
+            "crate",
+            &glsl,
+            Some(&rust),
+            Some(Path::new("/t/debug/flux-shaders/game")),
+        )
+        .expect("catalog");
+
+        assert!(source.contains(
+            "pub const RELOAD_DIR: Option<&str> = Some(\"/t/debug/flux-shaders/game\");"
+        ));
+        assert!(source.contains("    (&forward::FRAGMENT, \"forward.fragment.spv\"),\n"));
+        assert!(
+            source.contains("    (&rust::fullscreen::VERTEX, \"rust.fullscreen.vertex.spv\"),\n")
+        );
+    }
+
+    #[test]
+    fn without_a_reload_directory_the_catalog_says_so() {
+        let source =
+            generate("crate", &[shader("a", "Vertex", "main")], None, None).expect("catalog");
+        assert!(source.contains("pub const RELOAD_DIR: Option<&str> = None;"));
     }
 
     #[test]
     fn glsl_and_rust_may_share_a_name() {
         let glsl = [shader("blit", "Vertex", "main")];
         let rust = [shader("blit", "Vertex", "blit::vertex")];
-        assert!(generate("crate", &glsl, Some(&rust)).is_ok());
+        assert!(generate("crate", &glsl, Some(&rust), None).is_ok());
     }
 }

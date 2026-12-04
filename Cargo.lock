@@ -782,12 +782,14 @@ dependencies = [
  "flux_renderer_macros",
  "flux_shader_build",
  "flux_shader_types",
+ "flux_spirv",
  "glam",
  "gpu-allocator",
  "log",
  "pretty_env_logger",
  "proptest",
  "raw-window-handle",
+ "shaderc",
  "thiserror 2.0.12",
 ]
 
@@ -797,6 +799,7 @@ version = "0.1.0"
 dependencies = [
  "cargo-gpu-install",
  "flux_shader_types",
+ "flux_spirv",
  "shaderc",
 ]
 
@@ -808,6 +811,17 @@ dependencies = [
  "glam",
  "trybuild",
 ]
+
+[[package]]
+name = "flux_shader_watch"
+version = "0.1.0"
+dependencies = [
+ "flux_shader_build",
+]
+
+[[package]]
+name = "flux_spirv"
+version = "0.1.0"
 
 [[package]]
 name = "fnv"

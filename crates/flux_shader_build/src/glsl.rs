@@ -32,8 +32,12 @@ layout(set = {GLOBAL_SET}, binding = {SAMPLER_BINDING}) uniform sampler flux_sam
 /// Every `.vert`, `.frag` and `.comp` file in `dir`, compiled for the
 /// engine's floor (Vulkan 1.3). `.glsl` files are includes, compiled only
 /// where included; hidden files are skipped; anything else is an error.
-pub fn compile_dir(dir: &Path) -> Result<Vec<CompiledShader>, Error> {
-    println!("cargo:rerun-if-changed={}", dir.display());
+/// In a `build_script`, every file read is reported to cargo, so editing it
+/// reruns the script.
+pub fn compile_dir(dir: &Path, build_script: bool) -> Result<Vec<CompiledShader>, Error> {
+    if build_script {
+        println!("cargo:rerun-if-changed={}", dir.display());
+    }
 
     let compiler =
         shaderc::Compiler::new().map_err(|e| format!("failed to initialize shaderc: {e}"))?;
@@ -45,7 +49,9 @@ pub fn compile_dir(dir: &Path) -> Result<Vec<CompiledShader>, Error> {
         shaderc::TargetEnv::Vulkan,
         shaderc::EnvVersion::Vulkan1_3 as u32,
     );
-    options.set_include_callback(resolve_include);
+    options.set_include_callback(move |requested, kind, requesting, depth| {
+        resolve_include(requested, kind, requesting, depth, build_script)
+    });
 
     let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut shaders = Vec::new();
@@ -111,6 +117,7 @@ fn resolve_include(
     kind: shaderc::IncludeType,
     requesting: &str,
     _depth: usize,
+    build_script: bool,
 ) -> shaderc::IncludeCallbackResult {
     match kind {
         shaderc::IncludeType::Standard if requested == BINDLESS_INCLUDE => {
@@ -130,7 +137,9 @@ fn resolve_include(
                 .join(requested);
             let content =
                 fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            println!("cargo:rerun-if-changed={}", path.display());
+            if build_script {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
             Ok(shaderc::ResolvedInclude {
                 resolved_name: path.display().to_string(),
                 content,
@@ -184,7 +193,7 @@ mod tests {
                 (".DS_Store", "tooling noise"),
             ],
         );
-        let mut shaders = compile_dir(&dir.0).expect("compiles");
+        let mut shaders = compile_dir(&dir.0, false).expect("compiles");
         shaders.sort_by_key(|shader| shader.stage);
 
         assert_eq!(shaders.len(), 2);
@@ -214,7 +223,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(compile_dir(&dir.0).expect("compiles").len(), 1);
+        assert_eq!(compile_dir(&dir.0, false).expect("compiles").len(), 1);
     }
 
     #[test]
@@ -231,7 +240,7 @@ mod tests {
                  }\n",
             )],
         );
-        assert_eq!(compile_dir(&dir.0).expect("compiles").len(), 1);
+        assert_eq!(compile_dir(&dir.0, false).expect("compiles").len(), 1);
         let include = bindless_glsl();
         assert!(include.contains(&format!(
             "layout(set = {GLOBAL_SET}, binding = {TEXTURE_BINDING}) uniform texture2D flux_textures[];"
@@ -250,13 +259,13 @@ mod tests {
                 "#version 460\n#include <flux/nope.glsl>\nvoid main() {}\n",
             )],
         );
-        let error = compile_dir(&dir.0).expect_err("unknown include");
+        let error = compile_dir(&dir.0, false).expect_err("unknown include");
         assert!(format!("{error}").contains("flux/bindless.glsl"), "{error}");
     }
 
     #[test]
     fn a_file_that_is_no_shader_is_an_error() {
         let dir = TempDir::with("stray", &[("notes.txt", "")]);
-        assert!(compile_dir(&dir.0).is_err());
+        assert!(compile_dir(&dir.0, false).is_err());
     }
 }

@@ -1,0 +1,12 @@
+[package]
+name = "flux_spirv"
+version.workspace = true
+edition.workspace = true
+description = "Reads SPIR-V modules: their instructions and entry points"
+
+# No dependencies: shared by the engine (at runtime) and the shader build
+# tooling, which must not pull each other in.
+[dependencies]
+
+[lints]
+workspace = true

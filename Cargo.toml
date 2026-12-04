@@ -9,7 +9,9 @@ members = [
     "crates/flux_renderer/macros",
     "crates/flux_renderer/vulkan",
     "crates/flux_shader_build",
+    "crates/flux_spirv",
     "crates/flux_shader_types",
+    "crates/flux_shader_watch",
     "src/sandbox",
     "examples/external_shaders",
 ]
@@ -34,6 +36,7 @@ flux_renderer_macros = { path = "crates/flux_renderer/macros" }
 flux_renderer_vulkan = { path = "crates/flux_renderer/vulkan", default-features = false }
 flux_shader_build = { path = "crates/flux_shader_build" }
 flux_shader_types = { path = "crates/flux_shader_types" }
+flux_spirv = { path = "crates/flux_spirv" }
 
 # External dependencies
 anyhow = "1.0.104"

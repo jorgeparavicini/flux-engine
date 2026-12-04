@@ -26,11 +26,14 @@ pub use pipeline::cache::{CacheRejection, CacheStart, PipelineCache};
 pub use pipeline::desc::{
     Blend, BlendComponent, ColorTarget, DepthState, DynamicState, GraphicsPipelineDesc,
 };
-pub use pipeline::registry::{GraphicsPipelines, PipelineBackend, PipelineId};
+pub use pipeline::hot_reload::{ShaderReloader, create_shader_reloader, reload_shaders};
+pub use pipeline::library::{CodeRejection, ShaderLibrary};
+pub use pipeline::registry::{GraphicsPipelines, PipelineBackend, PipelineId, ReloadReport};
 pub use pipeline::shader::{ShaderModule, ShaderSource, ShaderStage, shaders};
 pub use present::presenter::FRAMES_IN_FLIGHT;
 pub use render::forward::{ForwardPush, FrameData, ViewData, forward_pipeline_desc};
 pub use render::schedule::{render_schedule, setup, shutdown_schedule, startup_schedule};
 pub use resource::gpu_buffer::GpuBuffer;
 pub use resource::gpu_image::{GpuImage, GpuImageDesc};
+pub use resource::retire::Retirer;
 pub use resource::upload::{StagingRing, StagingSlice, Uploader};

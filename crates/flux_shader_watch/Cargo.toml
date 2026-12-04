@@ -1,0 +1,12 @@
+[package]
+name = "flux_shader_watch"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Recompiles shader catalogs when their sources change, for hot reload"
+
+[dependencies]
+flux_shader_build = { workspace = true, features = ["rust"] }
+
+[lints]
+workspace = true

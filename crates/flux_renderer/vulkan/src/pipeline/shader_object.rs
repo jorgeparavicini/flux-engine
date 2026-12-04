@@ -13,7 +13,9 @@ use crate::binding::global::GlobalDescriptors;
 use crate::device::logical::RenderDevice;
 use crate::error::RendererError;
 use crate::pipeline::desc::{ColorTarget, DynamicState, GraphicsPipelineDesc};
+use crate::pipeline::library::ShaderLibrary;
 use crate::pipeline::shader::ShaderSource;
+use crate::resource::retire::{Retired, Retirer};
 
 /// The graphics stages every bind sets. A stage the description lacks is
 /// bound to a null shader, which unbinds whatever an earlier bind left
@@ -33,14 +35,16 @@ pub struct ShaderObjects {
     color_targets: Vec<ColorTarget>,
 }
 
-/// The create infos for `desc`'s stages, vertex first. Every shader gets the
-/// shared layout's `set_layouts` and `push_constant_ranges`.
+/// The create infos for `desc`'s stages, vertex first, from their code in
+/// `library`. Every shader gets the shared layout's `set_layouts` and
+/// `push_constant_ranges`.
 ///
 /// A vertex and fragment pair is linked, so the driver can optimize across
 /// the two as it would for a pipeline; a lone vertex shader stays unlinked.
 #[must_use]
 pub fn create_infos<'a>(
     desc: &GraphicsPipelineDesc,
+    library: &'a ShaderLibrary,
     set_layouts: &'a [vk::DescriptorSetLayout],
     push_constant_ranges: &'a [vk::PushConstantRange],
 ) -> Vec<vk::ShaderCreateInfoEXT<'a>> {
@@ -61,7 +65,7 @@ pub fn create_infos<'a>(
             .stage(source.stage.flags())
             .next_stage(next_stage)
             .code_type(vk::ShaderCodeTypeEXT::SPIRV)
-            .code(bytemuck::cast_slice(source.spirv))
+            .code(bytemuck::cast_slice(library.code(source)))
             .name(source.entry_point)
             .set_layouts(set_layouts)
             .push_constant_ranges(push_constant_ranges)
@@ -87,10 +91,11 @@ impl ShaderObjects {
         device: &RenderDevice,
         loader: &ash::ext::shader_object::Device,
         set_layouts: &[vk::DescriptorSetLayout],
+        library: &ShaderLibrary,
         desc: &GraphicsPipelineDesc,
     ) -> Result<Self, RendererError> {
         let push_constant_ranges = GlobalDescriptors::push_constant_ranges();
-        let infos = create_infos(desc, set_layouts, &push_constant_ranges);
+        let infos = create_infos(desc, library, set_layouts, &push_constant_ranges);
         // A failed call may still have created some of the shaders.
         let shaders =
             unsafe { loader.create_shaders(&infos, None) }.map_err(|(created, result)| {
@@ -178,6 +183,16 @@ impl ShaderObjects {
         }
     }
 
+    /// Hands the shaders to `retirer`, which destroys them once no frame in
+    /// flight can bind them. For shaders replaced while rendering.
+    pub fn retire(&self, retirer: &Retirer) {
+        for shader in [self.vertex, self.fragment] {
+            if shader != vk::ShaderEXT::null() {
+                retirer.retire(Retired::Shader(shader));
+            }
+        }
+    }
+
     /// Destroys the shaders. Only once the GPU is done with every command
     /// buffer that bound them.
     pub fn destroy(&self, loader: &ash::ext::shader_object::Device) {
@@ -224,7 +239,8 @@ mod tests {
     fn a_vertex_fragment_pair_is_linked_and_chained() {
         let set_layouts = [vk::DescriptorSetLayout::null()];
         let ranges = GlobalDescriptors::push_constant_ranges();
-        let infos = create_infos(&desc(), &set_layouts, &ranges);
+        let library = ShaderLibrary::new();
+        let infos = create_infos(&desc(), &library, &set_layouts, &ranges);
 
         assert_eq!(infos.len(), 2);
         let (vertex, fragment) = (&infos[0], &infos[1]);
@@ -241,7 +257,8 @@ mod tests {
     fn a_depth_only_description_creates_one_unlinked_shader() {
         let mut depth_only = desc();
         depth_only.fragment = None;
-        let infos = create_infos(&depth_only, &[], &[]);
+        let library = ShaderLibrary::new();
+        let infos = create_infos(&depth_only, &library, &[], &[]);
 
         assert_eq!(infos.len(), 1);
         assert_eq!(infos[0].stage, vk::ShaderStageFlags::VERTEX);
@@ -257,7 +274,8 @@ mod tests {
     fn every_shader_carries_its_spirv_and_entry_point() {
         let set_layouts = [vk::DescriptorSetLayout::null()];
         let ranges = GlobalDescriptors::push_constant_ranges();
-        let infos = create_infos(&desc(), &set_layouts, &ranges);
+        let library = ShaderLibrary::new();
+        let infos = create_infos(&desc(), &library, &set_layouts, &ranges);
 
         for (info, source) in infos
             .iter()
@@ -278,7 +296,8 @@ mod tests {
     fn every_shader_uses_the_shared_layout() {
         let set_layouts = [vk::DescriptorSetLayout::null()];
         let ranges = GlobalDescriptors::push_constant_ranges();
-        let infos = create_infos(&desc(), &set_layouts, &ranges);
+        let library = ShaderLibrary::new();
+        let infos = create_infos(&desc(), &library, &set_layouts, &ranges);
 
         for info in &infos {
             assert_eq!(info.set_layout_count, 1);

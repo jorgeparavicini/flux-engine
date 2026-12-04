@@ -55,6 +55,11 @@ pub enum Retired {
     Image(vk::Image),
     ImageView(vk::ImageView),
     Memory(Allocation),
+    /// A pipeline replaced while frames using it may be in flight.
+    Pipeline(vk::Pipeline),
+    /// A shader object replaced while frames using it may be in flight.
+    /// Only retired on devices with `VK_EXT_shader_object`.
+    Shader(vk::ShaderEXT),
 }
 
 /// A cloneable hand-in for retired handles; resource wrappers send their
@@ -80,20 +85,26 @@ impl Retirer {
 /// wait proves the GPU is done.
 pub struct RetireQueue {
     device: ash::Device,
+    /// Destroys retired shader objects; `None` where the device has none.
+    shader_object: Option<ash::ext::shader_object::Device>,
     sender: Sender<Retired>,
     receiver: Receiver<Retired>,
     bins: RetireBins<Retired>,
 }
 
 impl RetireQueue {
-    /// Implementation checklist:
-    /// 1. one `channel()`; keep both ends (senders are cloned on demand)
-    /// 2. bins sized to `slots`
+    /// A queue destroying through `device`, and through `shader_object`
+    /// for retired shader objects, with one bin per frame slot.
     #[must_use]
-    pub fn new(device: ash::Device, slots: usize) -> Self {
+    pub fn new(
+        device: ash::Device,
+        shader_object: Option<ash::ext::shader_object::Device>,
+        slots: usize,
+    ) -> Self {
         let (sender, receiver) = channel();
         Self {
             device,
+            shader_object,
             sender,
             receiver,
             bins: RetireBins::new(slots),
@@ -108,11 +119,6 @@ impl RetireQueue {
 
     /// Called once per frame after `slot`'s fence wait: bins everything
     /// retired since the last frame and destroys what the wait released.
-    ///
-    /// Implementation checklist:
-    /// 1. `try_recv` until empty, `bins.retire` each
-    /// 2. `bins.advance(slot)`; destroy every released item (match on
-    ///    [`Retired`]; `Memory` goes back through `allocator.free`)
     pub fn advance(&mut self, slot: usize, allocator: &mut dyn GpuAllocator) {
         self.retire_received();
 
@@ -143,6 +149,12 @@ impl RetireQueue {
                     self.device.destroy_image_view(image_view, None);
                 }
                 Retired::Memory(allocation) => allocator.free(allocation),
+                Retired::Pipeline(pipeline) => self.device.destroy_pipeline(pipeline, None),
+                Retired::Shader(shader) => self
+                    .shader_object
+                    .as_ref()
+                    .expect("shader objects are retired only on devices that create them")
+                    .destroy_shader(shader, None),
             }
         });
     }

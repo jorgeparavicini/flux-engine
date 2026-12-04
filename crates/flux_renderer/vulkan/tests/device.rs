@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use flux_renderer_api::settings::{AppInfo, RendererSettings};
 use flux_renderer_vulkan::ash::vk;
 use flux_renderer_vulkan::{
-    Blend, CacheRejection, CacheStart, ColorTarget, DEFAULT_BLOCK_SIZE, DepthState, DynamicState,
-    FRAMES_IN_FLIGHT, ForwardPush, FrameData, GlobalDescriptors, GpuBuffer, GpuImage, GpuImageDesc,
-    GpuMemory, GraphicsPipelineDesc, GraphicsPipelines, MemoryUsage, PUSH_CONSTANT_BYTES,
-    PipelineBackend, PipelineCache, RenderDevice, ShaderModule, ShaderSource, StagingRing,
-    StagingSlice, Uploader, ViewData, forward_pipeline_desc, shaders, take_validation_errors,
+    Blend, CacheRejection, CacheStart, CodeRejection, ColorTarget, DEFAULT_BLOCK_SIZE, DepthState,
+    DynamicState, FRAMES_IN_FLIGHT, ForwardPush, FrameData, GlobalDescriptors, GpuBuffer, GpuImage,
+    GpuImageDesc, GpuMemory, GraphicsPipelineDesc, GraphicsPipelines, MemoryUsage,
+    PUSH_CONSTANT_BYTES, PipelineBackend, PipelineCache, PipelineId, RenderDevice, ShaderModule,
+    ShaderSource, ShaderStage, StagingRing, StagingSlice, Uploader, ViewData,
+    forward_pipeline_desc, shaders, take_validation_errors,
 };
 
 /// Records `record` into a one-shot command buffer on the graphics queue,
@@ -469,7 +470,7 @@ fn every_catalog_shader_loads_validation_clean() {
         let modules: Vec<_> = ShaderSource::all()
             .iter()
             .map(|source| {
-                ShaderModule::new(&device, source).unwrap_or_else(|e| {
+                ShaderModule::new(&device, source, source.spirv).unwrap_or_else(|e| {
                     panic!("{} {:?} failed to load: {e}", source.name, source.stage)
                 })
             })
@@ -605,8 +606,12 @@ fn compute_writes_land_through_a_buffer_device_address() {
         .expect("target buffer");
         assert_ne!(target.address(), 0, "a bound buffer has an address");
 
-        let shader =
-            ShaderModule::new(&device, &shaders::fill_sequence::COMPUTE).expect("fill shader");
+        let shader = ShaderModule::new(
+            &device,
+            &shaders::fill_sequence::COMPUTE,
+            shaders::fill_sequence::COMPUTE.spirv,
+        )
+        .expect("fill shader");
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(shader.source().stage.flags())
             .module(shader.raw())
@@ -1089,6 +1094,160 @@ fn an_unusable_cache_file_is_ignored_and_replaced() {
         CacheStart::Rejected(CacheRejection::NotACacheFile),
     );
     saved_driver_data(&device, &path);
+
+    drop(device);
+    drop(instance);
+    let errors = take_validation_errors();
+    assert!(errors.is_empty(), "validation errors recorded: {errors:#?}");
+}
+
+/// The pixels of an 8x8 `R8G8B8A8_UNORM` target after drawing the fullscreen
+/// triangle with `pipeline` (built for that format, no depth), pushing
+/// `color`.
+fn fill(
+    device: &RenderDevice,
+    memory: &mut GpuMemory,
+    table: &GlobalDescriptors,
+    pipelines: &GraphicsPipelines,
+    pipeline: PipelineId,
+    color: [f32; 4],
+) -> Vec<u8> {
+    let extent = vk::Extent2D {
+        width: 8,
+        height: 8,
+    };
+    let (target, readback) = color_target(device, memory, vk::Format::R8G8B8A8_UNORM, extent);
+    let mut state = DynamicState::new(extent);
+    state.cull_mode = vk::CullModeFlags::NONE;
+    render_and_read_back(device, &target, None, &readback, |cmd| {
+        pipelines.bind(cmd, pipeline, &state);
+        table.bind(cmd, vk::PipelineBindPoint::GRAPHICS);
+        table.push(cmd, &color);
+        unsafe { device.cmd_draw(cmd, 3, 1, 0, 0) };
+    });
+    readback.read_all()
+}
+
+/// A fragment shader writing a constant color, compiled now: code the build
+/// never saw, as a hot reload brings.
+fn constant_color_fragment(rgba: &str) -> Vec<u32> {
+    let source = format!(
+        "#version 460\nlayout(location = 0) out vec4 color;\nvoid main() {{ color = vec4({rgba}); }}\n"
+    );
+    shaderc::Compiler::new()
+        .expect("shaderc")
+        .compile_into_spirv(
+            &source,
+            shaderc::ShaderKind::Fragment,
+            "reloaded.frag",
+            "main",
+            None,
+        )
+        .expect("compiles")
+        .as_binary()
+        .to_vec()
+}
+
+#[test]
+fn a_reloaded_shader_rebuilds_its_pipelines_in_place() {
+    const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+
+    let _ = pretty_env_logger::try_init();
+    let app = AppInfo {
+        name: "flux hot reload tests".to_owned(),
+        ..AppInfo::default()
+    };
+    let (instance, device) =
+        RenderDevice::new_headless(&app, &RendererSettings::default()).expect("headless device");
+
+    {
+        let mut memory = GpuMemory::new(&device);
+        let table = GlobalDescriptors::new(&device).expect("global descriptors");
+        let mut pipelines =
+            GraphicsPipelines::new(&device, &table, PipelineBackend::preferred(&device), None)
+                .expect("pipeline registry");
+        let solid = GraphicsPipelineDesc {
+            name: "solid color",
+            vertex: &shaders::fullscreen::VERTEX,
+            fragment: Some(&shaders::solid_color::FRAGMENT),
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            color_targets: vec![ColorTarget {
+                format: vk::Format::R8G8B8A8_UNORM,
+                blend: None,
+            }],
+            depth_format: None,
+        };
+        // Shares the vertex shader only: untouched by a fragment reload.
+        let depth_only = GraphicsPipelineDesc {
+            name: "depth only",
+            fragment: None,
+            color_targets: Vec::new(),
+            depth_format: Some(vk::Format::D32_SFLOAT),
+            ..solid.clone()
+        };
+        let id = pipelines.get_or_create(&device, &solid).expect("solid");
+        pipelines
+            .get_or_create(&device, &depth_only)
+            .expect("depth only");
+
+        let before = fill(&device, &mut memory, &table, &pipelines, id, RED);
+        assert!(
+            before
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [255, 0, 0, 255])
+        );
+
+        let green = constant_color_fragment("0.0, 1.0, 0.0, 1.0");
+        let report = pipelines
+            .reload(
+                &device,
+                &memory.retirer(),
+                &shaders::solid_color::FRAGMENT,
+                green,
+            )
+            .expect("fragment code for a fragment shader");
+        assert_eq!(report.rebuilt, [id], "only pipelines built from it");
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+
+        // The same id draws the new code; the push is ignored by it.
+        let after = fill(&device, &mut memory, &table, &pipelines, id, RED);
+        assert!(
+            after
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [0, 255, 0, 255]),
+            "the reloaded shader runs under the same id"
+        );
+
+        // Code for another stage is refused, and nothing changes.
+        let refused = pipelines.reload(
+            &device,
+            &memory.retirer(),
+            &shaders::solid_color::FRAGMENT,
+            shaders::fullscreen::VERTEX.spirv.to_vec(),
+        );
+        assert!(matches!(
+            refused,
+            Err(CodeRejection::WrongStage {
+                expected: ShaderStage::Fragment,
+                ..
+            })
+        ));
+        assert_eq!(
+            fill(&device, &mut memory, &table, &pipelines, id, RED),
+            after
+        );
+        assert_eq!(pipelines.len(), 2, "rebuilt in place, never added");
+
+        // The replaced pipeline was retired; draining destroys it.
+        device.wait_idle();
+        drop(pipelines);
+        drop(table);
+        memory.drain();
+    }
 
     drop(device);
     drop(instance);
