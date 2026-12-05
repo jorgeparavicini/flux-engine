@@ -1,3 +1,5 @@
 [toolchain]
 channel = "nightly-2026-08-30"
-components = ["clippy", "rustfmt"]
+# rust-src: compile errors quote the standard library, and the trybuild
+# expectations in `flux_shader_types` include those quotes.
+components = ["clippy", "rustfmt", "rust-src"]
