@@ -5,7 +5,8 @@
 //! and wired up here, so consumers depend only on this crate.
 
 pub use flux_renderer_api as api;
-pub use flux_renderer_macros::Vertex;
+/// Types shared with shaders: vertices, push constants, buffer contents.
+pub use flux_shader_types as shader_types;
 
 pub use flux_renderer_api::settings::{AppInfo, AppVersion, RendererSettings};
 pub use flux_renderer_api::surface::{PresentTarget, SurfaceProvider};

@@ -9,7 +9,7 @@
 
 #![no_std]
 
-use glam::Vec4;
+use glam::{Mat4, Vec3, Vec4};
 
 // ── The binding interface ──────────────────────────────────────────────────
 //
@@ -57,3 +57,52 @@ pub struct SolidColorPush {
 
 const _: () = assert!(size_of::<SolidColorPush>() == 16);
 const _: () = assert_push_constants::<SolidColorPush>();
+
+// ── The forward pass ───────────────────────────────────────────────────────
+//
+// The forward shaders read `Vertex` and `ViewData` through buffer device
+// addresses, laid out with GLSL's `scalar` block layout: no padding beyond
+// each field's own size. `<flux/types.glsl>` declares both for GLSL, checked
+// against these definitions when shaders compile.
+
+/// One mesh vertex, as the forward pass pulls it by `gl_VertexIndex`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(target_arch = "spirv"), derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct Vertex {
+    /// Object space.
+    pub position: Vec3,
+    /// Linear RGB, interpolated across the triangle.
+    pub color: Vec3,
+}
+
+const _: () = assert!(size_of::<Vertex>() == 24);
+
+/// What every draw of a frame shares, written once per frame slot.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(target_arch = "spirv"), derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct ViewData {
+    /// World space to clip space.
+    pub view_projection: Mat4,
+}
+
+const _: () = assert!(size_of::<ViewData>() == 64);
+
+/// The forward shader's push constants: where this draw's data lives.
+///
+/// GLSL declares the two addresses as buffer references of its own types,
+/// so this block is mirrored by hand in `forward.vert`; its size is what
+/// both sides check.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "spirv"), derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct ForwardPush {
+    /// Device address of the mesh's [`Vertex`] array.
+    pub vertices: u64,
+    /// Device address of this frame slot's [`ViewData`].
+    pub view: u64,
+}
+
+const _: () = assert!(size_of::<ForwardPush>() == 16);
+const _: () = assert_push_constants::<ForwardPush>();

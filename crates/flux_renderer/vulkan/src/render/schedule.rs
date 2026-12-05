@@ -14,11 +14,12 @@ use crate::render::frame::{
     PresentationOutdated, clear_presentation_outdated, presentation_outdated, presentation_rebuilt,
     render, wait_device_idle,
 };
-use crate::render::mesh::{CoolVertex, MeshComponent, VulkanMesh, upload_meshes};
+use crate::render::mesh::{MeshComponent, VulkanMesh, upload_meshes};
 use crate::resource::depth::{DepthBuffer, create_depth_buffer};
 use crate::resource::upload::{StagingRing, Uploader, create_upload_path};
 use flux_ecs::{Commands, Entity, Query, Schedule, World};
-use flux_renderer_api::mesh::Mesh;
+use flux_renderer_api::mesh::{Mesh, Vertex};
+use glam::Vec3;
 use log::debug;
 
 /// Inserts the renderer's initial state: the demo mesh and the presentation
@@ -26,17 +27,17 @@ use log::debug;
 pub fn setup(world: &mut World) {
     let mesh = Mesh {
         vertices: vec![
-            CoolVertex {
-                position: [0.0, -0.5, 0.0],
-                color: [1.0, 0.0, 0.0],
+            Vertex {
+                position: Vec3::new(0.0, -0.5, 0.0),
+                color: Vec3::new(1.0, 0.0, 0.0),
             },
-            CoolVertex {
-                position: [0.5, 0.5, 0.0],
-                color: [0.0, 1.0, 0.0],
+            Vertex {
+                position: Vec3::new(0.5, 0.5, 0.0),
+                color: Vec3::new(0.0, 1.0, 0.0),
             },
-            CoolVertex {
-                position: [-0.5, 0.5, 0.0],
-                color: [0.0, 0.0, 1.0],
+            Vertex {
+                position: Vec3::new(-0.5, 0.5, 0.0),
+                color: Vec3::new(0.0, 0.0, 1.0),
             },
         ],
         indices: Some(vec![0, 2, 1]),

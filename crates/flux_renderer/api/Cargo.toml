@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 flux_ecs = { workspace = true }
+flux_shader_types = { workspace = true }
 raw-window-handle = { workspace = true }
 
 [lints]

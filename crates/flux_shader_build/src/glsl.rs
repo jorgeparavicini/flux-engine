@@ -7,6 +7,7 @@ use flux_shader_types::{GLOBAL_SET, PUSH_CONSTANT_BYTES, SAMPLER_BINDING, TEXTUR
 
 use crate::Error;
 use crate::catalog::CompiledShader;
+use crate::types::{TYPES_INCLUDE, types_glsl};
 
 /// The built-in include declaring the engine's bindless table, at the set
 /// and bindings the engine builds it with.
@@ -111,7 +112,8 @@ pub fn compile_dir(dir: &Path, build_script: bool) -> Result<Vec<CompiledShader>
 }
 
 /// Resolves `#include "file"` next to the including file, and
-/// `#include <flux/...>` to the built-in includes.
+/// `#include <flux/...>` to the built-in includes: the bindless table and
+/// the shared types.
 fn resolve_include(
     requested: &str,
     kind: shaderc::IncludeType,
@@ -126,9 +128,15 @@ fn resolve_include(
                 content: bindless_glsl(),
             })
         }
+        shaderc::IncludeType::Standard if requested == TYPES_INCLUDE => {
+            Ok(shaderc::ResolvedInclude {
+                resolved_name: format!("<{TYPES_INCLUDE}>"),
+                content: types_glsl().map_err(|e| e.to_string())?,
+            })
+        }
         shaderc::IncludeType::Standard => Err(format!(
-            "unknown include <{requested}>; the built-in one is <{BINDLESS_INCLUDE}>, \
-             and files of your own are included with quotes"
+            "unknown include <{requested}>; the built-in ones are <{BINDLESS_INCLUDE}> and \
+             <{TYPES_INCLUDE}>, and files of your own are included with quotes"
         )),
         shaderc::IncludeType::Relative => {
             let path = Path::new(requesting)
@@ -251,7 +259,30 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_builtin_include_is_an_error_naming_the_known_one() {
+    fn the_types_include_declares_the_shared_types() {
+        let dir = TempDir::with(
+            "types",
+            &[(
+                "pulled.vert",
+                "#version 460
+                 #extension GL_EXT_buffer_reference : require
+                 #extension GL_EXT_scalar_block_layout : require
+                 #include <flux/types.glsl>
+                 layout(buffer_reference, scalar) readonly buffer Vertices { Vertex data[]; };
+                 layout(buffer_reference, scalar) readonly buffer View { ViewData data; };
+                 layout(push_constant, scalar) uniform Push { Vertices vertices; View view; } push;
+                 void main() {
+                     Vertex v = push.vertices.data[gl_VertexIndex];
+                     gl_Position = push.view.data.view_projection * vec4(v.position, 1.0);
+                 }
+",
+            )],
+        );
+        assert_eq!(compile_dir(&dir.0, false).expect("compiles").len(), 1);
+    }
+
+    #[test]
+    fn an_unknown_builtin_include_is_an_error_naming_the_known_ones() {
         let dir = TempDir::with(
             "unknown",
             &[(
@@ -261,6 +292,7 @@ mod tests {
         );
         let error = compile_dir(&dir.0, false).expect_err("unknown include");
         assert!(format!("{error}").contains("flux/bindless.glsl"), "{error}");
+        assert!(format!("{error}").contains("flux/types.glsl"), "{error}");
     }
 
     #[test]

@@ -23,7 +23,9 @@
 //! becomes `shaders::<name>::VERTEX` (and so on), entry point `main`.
 //! `.glsl` files are only included. `#include "file.glsl"` resolves next to
 //! the including file; `#include <flux/bindless.glsl>` declares the engine's
-//! bindless table at the bindings the engine builds it with.
+//! bindless table at the bindings the engine builds it with, and
+//! `#include <flux/types.glsl>` the plain-data types of `flux_shader_types`
+//! (`Vertex`, `ViewData`), checked against their Rust layouts.
 //!
 //! **Rust** (feature `rust`): a rust-gpu shader crate whose entry points are
 //! named after their stage inside a module named after the shader
@@ -45,6 +47,7 @@ mod rust;
 // SPIR-V is parsed only for Rust shaders, whose stage is read from the module.
 #[cfg(any(feature = "rust", test))]
 mod spirv;
+pub mod types;
 
 use std::fmt;
 use std::path::{Path, PathBuf};

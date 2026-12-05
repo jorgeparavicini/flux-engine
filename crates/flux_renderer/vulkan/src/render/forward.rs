@@ -6,10 +6,10 @@
 //! slot's [`ViewData`].
 
 use ash::vk;
-use bytemuck::{Pod, Zeroable};
 use flux_ecs::{Commands, Single, SystemParam};
-use glam::Mat4;
 use log::{debug, info, warn};
+
+pub use flux_shader_types::{ForwardPush, ViewData};
 
 use crate::binding::global::GlobalDescriptors;
 use crate::device::logical::RenderDevice;
@@ -24,25 +24,6 @@ use crate::present::presenter::{FRAMES_IN_FLIGHT, Presenter};
 use crate::resource::depth::DepthBuffer;
 use crate::resource::gpu_buffer::GpuBuffer;
 use crate::resource::upload::StagingRing;
-
-/// The forward shader's push-constant block. Mirrors `Push` in
-/// `forward.vert`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct ForwardPush {
-    /// The mesh's vertex buffer.
-    pub vertices: vk::DeviceAddress,
-    /// This frame slot's [`ViewData`].
-    pub view: vk::DeviceAddress,
-}
-
-/// What every draw of a frame shares. Mirrors `View` in `forward.vert`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct ViewData {
-    /// World space to clip space.
-    pub view_projection: Mat4,
-}
 
 /// The forward pipeline for `color_format` targets with a `depth_format`
 /// depth attachment: the forward shaders, triangle lists, opaque color.
@@ -230,20 +211,7 @@ pub fn create_frame_data(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binding::global::PUSH_CONSTANT_BYTES;
     use crate::pipeline::shader::shaders;
-
-    #[test]
-    fn the_push_block_matches_the_shader_and_fits() {
-        // Two 64-bit addresses, as `Push` in forward.vert declares.
-        assert_eq!(size_of::<ForwardPush>(), 16);
-        assert!(size_of::<ForwardPush>() <= PUSH_CONSTANT_BYTES as usize);
-    }
-
-    #[test]
-    fn view_data_is_one_matrix() {
-        assert_eq!(size_of::<ViewData>(), 64);
-    }
 
     #[test]
     fn the_forward_pipeline_draws_opaque_triangles_with_depth() {

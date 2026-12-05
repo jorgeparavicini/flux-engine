@@ -6,7 +6,6 @@ members = [
     "crates/flux_memory/macros",
     "crates/flux_renderer",
     "crates/flux_renderer/api",
-    "crates/flux_renderer/macros",
     "crates/flux_renderer/vulkan",
     "crates/flux_shader_build",
     "crates/flux_spirv",
@@ -32,7 +31,6 @@ flux_memory = { path = "crates/flux_memory" }
 flux_memory_macros = { path = "crates/flux_memory/macros" }
 flux_renderer = { path = "crates/flux_renderer" }
 flux_renderer_api = { path = "crates/flux_renderer/api" }
-flux_renderer_macros = { path = "crates/flux_renderer/macros" }
 flux_renderer_vulkan = { path = "crates/flux_renderer/vulkan", default-features = false }
 flux_shader_build = { path = "crates/flux_shader_build" }
 flux_shader_types = { path = "crates/flux_shader_types" }

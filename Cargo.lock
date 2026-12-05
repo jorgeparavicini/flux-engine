@@ -748,8 +748,8 @@ version = "0.1.0"
 dependencies = [
  "flux_ecs",
  "flux_renderer_api",
- "flux_renderer_macros",
  "flux_renderer_vulkan",
+ "flux_shader_types",
 ]
 
 [[package]]
@@ -757,15 +757,8 @@ name = "flux_renderer_api"
 version = "0.1.0"
 dependencies = [
  "flux_ecs",
+ "flux_shader_types",
  "raw-window-handle",
-]
-
-[[package]]
-name = "flux_renderer_macros"
-version = "0.1.0"
-dependencies = [
- "flux_renderer_api",
- "syn 3.0.4",
 ]
 
 [[package]]
@@ -779,7 +772,6 @@ dependencies = [
  "dirs",
  "flux_ecs",
  "flux_renderer_api",
- "flux_renderer_macros",
  "flux_shader_build",
  "flux_shader_types",
  "flux_spirv",

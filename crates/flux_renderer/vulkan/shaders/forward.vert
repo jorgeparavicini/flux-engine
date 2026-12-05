@@ -6,22 +6,19 @@
 // in the push constants; the pipeline declares no vertex input. For indexed
 // draws `gl_VertexIndex` is the index buffer's value.
 
-// Mirrors the CPU vertex (`CoolVertex`): six tightly packed floats.
-struct Vertex {
-    vec3 position;
-    vec3 color;
-};
+// `Vertex` and `ViewData`, as `flux_shader_types` defines them.
+#include <flux/types.glsl>
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer VertexBuffer {
     Vertex data[];
 };
 
-// Mirrors `ViewData`: written once per frame slot.
+// Written once per frame slot.
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer View {
-    mat4 view_projection;
+    ViewData data;
 };
 
-// Mirrors `ForwardPush`.
+// Mirrors `ForwardPush`: the two addresses, as the buffers they name.
 layout(push_constant, scalar) uniform Push {
     VertexBuffer vertices;
     View view;
@@ -31,6 +28,6 @@ layout(location = 0) out vec3 outColor;
 
 void main() {
     Vertex vertex = push.vertices.data[gl_VertexIndex];
-    gl_Position = push.view.view_projection * vec4(vertex.position, 1.0);
+    gl_Position = push.view.data.view_projection * vec4(vertex.position, 1.0);
     outColor = vertex.color;
 }

@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use flux_renderer_api::mesh::Vertex;
 use flux_renderer_api::settings::{AppInfo, RendererSettings};
 use flux_renderer_vulkan::ash::vk;
 use flux_renderer_vulkan::{
@@ -14,6 +15,7 @@ use flux_renderer_vulkan::{
     ShaderSource, ShaderStage, StagingRing, StagingSlice, Uploader, ViewData,
     forward_pipeline_desc, shaders, take_validation_errors,
 };
+use glam::Vec3;
 
 /// Records `record` into a one-shot command buffer on the graphics queue,
 /// which unlike the uploader's transfer queue can also dispatch compute,
@@ -846,8 +848,8 @@ fn frame_data_has_one_view_buffer_per_frame_slot() {
     assert!(errors.is_empty(), "validation errors recorded: {errors:#?}");
 }
 
-/// Renders the forward pipeline on `backend` into an 8x8 image and returns
-/// its pixels. Three triangles go through vertex pulling, drawn as the
+/// Renders the forward pipeline on `backend`, with `fragment` as its
+/// fragment stage, into an 8x8 image and returns its pixels. Three triangles go through vertex pulling, drawn as the
 /// forward pass draws meshes (back-face culling, opaque depth):
 ///
 /// - near (z 0.25), red: the top-left half, below the diagonal
@@ -855,24 +857,26 @@ fn frame_data_has_one_view_buffer_per_frame_slot() {
 ///   depth test keeps the red half
 /// - nearest (z 0.1), blue: the whole target but wound clockwise, so it is
 ///   back-facing and culled
-fn render_forward(device: &RenderDevice, backend: PipelineBackend) -> Vec<u8> {
+fn render_forward(
+    device: &RenderDevice,
+    backend: PipelineBackend,
+    fragment: &'static ShaderSource,
+) -> Vec<u8> {
     const SIZE: u32 = 8;
     const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
     const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
-    // Position, then color: the forward shader's scalar `Vertex`. In
-    // framebuffer space (y down) top-left, bottom-left, top-right is
+    // In framebuffer space (y down) top-left, bottom-left, top-right is
     // counter-clockwise, the front face.
-    #[rustfmt::skip]
-    const VERTICES: [[f32; 6]; 9] = [
-        [-1.0, -1.0, 0.25,  1.0, 0.0, 0.0],
-        [-1.0,  1.0, 0.25,  1.0, 0.0, 0.0],
-        [ 1.0, -1.0, 0.25,  1.0, 0.0, 0.0],
-        [-1.0, -1.0, 0.75,  0.0, 1.0, 0.0],
-        [-1.0,  3.0, 0.75,  0.0, 1.0, 0.0],
-        [ 3.0, -1.0, 0.75,  0.0, 1.0, 0.0],
-        [-1.0, -1.0, 0.1,   0.0, 0.0, 1.0],
-        [ 3.0, -1.0, 0.1,   0.0, 0.0, 1.0],
-        [-1.0,  3.0, 0.1,   0.0, 0.0, 1.0],
+    let triangle = |z: f32, color: Vec3, corners: [[f32; 2]; 3]| {
+        corners.map(|[x, y]| Vertex {
+            position: Vec3::new(x, y, z),
+            color,
+        })
+    };
+    let vertices = [
+        triangle(0.25, Vec3::X, [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0]]),
+        triangle(0.75, Vec3::Y, [[-1.0, -1.0], [-1.0, 3.0], [3.0, -1.0]]),
+        triangle(0.1, Vec3::Z, [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]]),
     ];
 
     let extent = vk::Extent2D {
@@ -883,20 +887,24 @@ fn render_forward(device: &RenderDevice, backend: PipelineBackend) -> Vec<u8> {
     let table = GlobalDescriptors::new(device).expect("global descriptors");
     let mut pipelines =
         GraphicsPipelines::new(device, &table, backend, None).expect("pipeline registry");
+    let desc = GraphicsPipelineDesc {
+        fragment: Some(fragment),
+        ..forward_pipeline_desc(FORMAT, DEPTH_FORMAT)
+    };
     let forward = pipelines
-        .get_or_create(device, &forward_pipeline_desc(FORMAT, DEPTH_FORMAT))
+        .get_or_create(device, &desc)
         .expect("forward pipeline");
 
-    let mut vertices = GpuBuffer::new(
+    let mut vertex_buffer = GpuBuffer::new(
         device,
         &mut memory,
-        size_of_val(&VERTICES) as u64,
+        size_of_val(&vertices) as u64,
         vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
         MemoryUsage::CpuToGpu,
         "forward test vertices",
     )
     .expect("vertex buffer");
-    vertices.write(0, bytemuck::cast_slice(&VERTICES));
+    vertex_buffer.write(0, bytemuck::cast_slice(&vertices));
     let mut frame_data = FrameData::new(device, &mut memory).expect("frame data");
     frame_data.write_view(
         0,
@@ -929,7 +937,7 @@ fn render_forward(device: &RenderDevice, backend: PipelineBackend) -> Vec<u8> {
         table.push(
             cmd,
             &ForwardPush {
-                vertices: vertices.address(),
+                vertices: vertex_buffer.address(),
                 view: frame_data.view_address(0),
             },
         );
@@ -940,7 +948,13 @@ fn render_forward(device: &RenderDevice, backend: PipelineBackend) -> Vec<u8> {
     let pixels = readback.read_all();
 
     drop((
-        pipelines, table, vertices, frame_data, target, readback, depth,
+        pipelines,
+        table,
+        vertex_buffer,
+        frame_data,
+        target,
+        readback,
+        depth,
     ));
     device.wait_idle();
     memory.drain();
@@ -960,7 +974,11 @@ fn the_forward_pass_renders_alike_on_every_available_backend() {
     let (instance, device) =
         RenderDevice::new_headless(&app, &RendererSettings::default()).expect("headless device");
 
-    let pixels = render_forward(&device, PipelineBackend::Pipelines);
+    let pixels = render_forward(
+        &device,
+        PipelineBackend::Pipelines,
+        &shaders::forward::FRAGMENT,
+    );
     let (texels, _) = pixels.as_chunks::<4>();
     for (index, texel) in texels.iter().enumerate() {
         let (column, row) = (index % 8, index / 8);
@@ -979,7 +997,11 @@ fn the_forward_pass_renders_alike_on_every_available_backend() {
     }
 
     if device.gates.shader_object {
-        let shader_object_pixels = render_forward(&device, PipelineBackend::ShaderObjects);
+        let shader_object_pixels = render_forward(
+            &device,
+            PipelineBackend::ShaderObjects,
+            &shaders::forward::FRAGMENT,
+        );
         assert!(
             shader_object_pixels == pixels,
             "shader objects render exactly what pipelines render"
@@ -1394,6 +1416,30 @@ mod rust_shaders {
                 "{label}: renders exactly what the GLSL pair renders"
             );
         }
+
+        drop(device);
+        drop(instance);
+        let errors = take_validation_errors();
+        assert!(errors.is_empty(), "validation errors recorded: {errors:#?}");
+    }
+
+    #[test]
+    fn the_rust_forward_fragment_renders_like_the_glsl_one() {
+        let _ = pretty_env_logger::try_init();
+        let app = AppInfo {
+            name: "flux forward shader language tests".to_owned(),
+            ..AppInfo::default()
+        };
+        let (instance, device) = RenderDevice::new_headless(&app, &RendererSettings::default())
+            .expect("headless device");
+
+        // The GLSL vertex stage's output feeds either fragment stage.
+        let backend = PipelineBackend::preferred(&device);
+        assert_eq!(
+            render_forward(&device, backend, &shaders::rust::forward::FRAGMENT),
+            render_forward(&device, backend, &shaders::forward::FRAGMENT),
+            "renders exactly what forward.frag renders"
+        );
 
         drop(device);
         drop(instance);

@@ -17,7 +17,6 @@ hot-reload = []
 [dependencies]
 flux_ecs = { workspace = true }
 flux_renderer_api = { workspace = true }
-flux_renderer_macros = { workspace = true }
 flux_shader_types = { workspace = true }
 flux_spirv = { workspace = true }
 
