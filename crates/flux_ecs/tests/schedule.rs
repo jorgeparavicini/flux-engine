@@ -1,0 +1,564 @@
+//! Systems and schedules.
+
+use flux_ecs::{
+    Added, BoxError, Changed, ChildOf, Commands, Component, Entity, EventReader, EventWriter,
+    IntoSystems, Local, NonSend, NonSendMut, NonSendResources, Query, Res, ResMut, Resource,
+    Schedule, Single, Sources, SystemParam, SystemSet, With, Without, World, propagate,
+};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::{self, ThreadId};
+use std::time::Duration;
+
+#[derive(Component, Copy, Clone, PartialEq, Debug)]
+struct A(u32);
+#[derive(Component, Copy, Clone, PartialEq, Debug)]
+struct B(u32);
+#[derive(Component, Copy, Clone, PartialEq, Debug)]
+#[component(tracked)]
+struct T(u32);
+#[derive(Component)]
+struct Tag;
+#[derive(Resource, Default)]
+struct Log(Vec<&'static str>);
+#[derive(Resource, Default, PartialEq, Debug)]
+struct Counter(u32);
+
+fn schedule<M>(systems: impl IntoSystems<M>) -> Schedule {
+    let mut schedule = Schedule::new();
+    schedule.add(systems);
+    schedule
+}
+
+fn panic_message(run: impl FnOnce()) -> String {
+    let panic = catch_unwind(AssertUnwindSafe(run)).expect_err("should have panicked");
+    match panic.downcast::<String>() {
+        Ok(message) => *message,
+        Err(panic) => (*panic.downcast::<&str>().unwrap()).to_owned(),
+    }
+}
+
+macro_rules! log {
+    ($($name:ident),*) => {
+        $(fn $name(mut log: ResMut<Log>) {
+            log.0.push(stringify!($name));
+        })*
+    };
+}
+log!(one, two, three, four);
+
+fn order<M>(systems: impl IntoSystems<M>) -> Vec<&'static str> {
+    let mut world = World::new();
+    world.insert_resource(Log::default());
+    schedule(systems).run(&mut world).unwrap();
+    world.remove_resource::<Log>().unwrap().0
+}
+
+#[test]
+fn systems_that_conflict_run_in_the_order_added_unless_told_otherwise() {
+    struct Late;
+    impl SystemSet for Late {}
+
+    assert_eq!(order((one, two, three)), ["one", "two", "three"]);
+    assert_eq!(
+        order((one.after(three), two, three)),
+        ["two", "three", "one"]
+    );
+    assert_eq!(
+        order((one, two, three.before(one))),
+        ["two", "three", "one"]
+    );
+    assert_eq!(
+        order(((one, two).in_set(Late), (three, four).before(Late))),
+        ["three", "four", "one", "two"]
+    );
+    assert_eq!(
+        order((((three, four), one).chain(), two.before(three))),
+        ["four", "two", "three", "one"]
+    );
+}
+
+#[test]
+fn sets_can_be_ordered_before_they_have_members() {
+    struct Early;
+    impl SystemSet for Early {}
+    struct Late;
+    impl SystemSet for Late {}
+
+    let mut world = World::new();
+    world.insert_resource(Log::default());
+    let mut schedule = Schedule::new();
+    schedule.order_sets(Early, Late);
+    schedule.add(one.in_set(Late)).add(two.in_set(Early));
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.resource::<Log>().unwrap().0, ["two", "one"]);
+}
+
+#[test]
+fn faulty_schedules_are_explained() {
+    let mut world = World::new();
+    world.insert_resource(Log::default());
+    let cycle = panic_message(|| {
+        let _ = schedule((one.after(two), two.after(one))).run(&mut world);
+    });
+    assert!(cycle.contains("cycle") && cycle.contains("one"), "{cycle}");
+    let missing = panic_message(|| {
+        let _ = schedule(one.after(two)).run(&mut world);
+    });
+    assert!(missing.contains("two") && missing.contains("not in the schedule"));
+
+    fn aliasing(_: Query<&mut A>, _: Query<&A, With<B>>) {}
+    let conflict = panic_message(|| {
+        let _ = schedule(aliasing).run(&mut world);
+    });
+    assert!(
+        conflict.contains("aliasing") && conflict.contains("::A`"),
+        "{conflict}"
+    );
+
+    fn writes(_: ResMut<Counter>) -> bool {
+        true
+    }
+    let condition = panic_message(|| {
+        let _ = schedule(one.run_if(writes)).run(&mut world);
+    });
+    assert!(condition.contains("may only read"), "{condition}");
+}
+
+#[test]
+fn filters_on_table_components_settle_conflicts_and_sparse_ones_do_not() {
+    #[derive(Component)]
+    #[component(sparse)]
+    struct Loose;
+
+    fn apart(_: Query<&mut A, With<Tag>>, _: Query<&A, Without<Tag>>) {}
+    fn entangled(_: Query<&mut A, With<Loose>>, _: Query<&A, Without<Loose>>) {}
+    let mut world = World::new();
+    world.run_system(apart).unwrap();
+    panic_message(|| world.run_system(entangled).unwrap());
+}
+
+/// A resource system groups share, through a derived parameter.
+#[derive(SystemParam)]
+struct Bank<'w, 's> {
+    accounts: Query<'w, 's, &'static mut A>,
+    counter: ResMut<'w, Counter>,
+    runs: Local<'s, u32>,
+}
+
+#[test]
+fn derived_parameters_declare_what_they_contain() {
+    static INSIDE: AtomicU32 = AtomicU32::new(0);
+    fn enter(mut bank: Bank) {
+        assert_eq!(INSIDE.fetch_add(1, Ordering::SeqCst), 0, "ran together");
+        thread::sleep(Duration::from_micros(200));
+        for account in &mut bank.accounts {
+            account.0 += 1;
+        }
+        bank.counter.0 += 1;
+        *bank.runs += 1;
+        INSIDE.fetch_sub(1, Ordering::SeqCst);
+    }
+    fn also_enter(bank: (Bank, Commands)) {
+        enter(bank.0);
+    }
+
+    let mut world = World::new();
+    world.insert_resource(Counter(0));
+    let entity = world.spawn(A(0));
+    let mut schedule = schedule((enter, also_enter));
+    let runs = if cfg!(miri) { 3 } else { 100 };
+    for _ in 0..runs {
+        schedule.run(&mut world).unwrap();
+    }
+    assert_eq!(world.get(entity), Some(&A(2 * runs)));
+}
+
+#[test]
+fn systems_that_do_not_conflict_run_at_the_same_time() {
+    static MEETING: Barrier = Barrier::new(2);
+    fn left(_: Query<&mut A, With<Tag>>) {
+        MEETING.wait();
+    }
+    fn right(_: Query<&mut A, Without<Tag>>) {
+        MEETING.wait();
+    }
+    if thread::available_parallelism().is_ok_and(|threads| threads.get() > 1) {
+        schedule((left, right)).run(&mut World::new()).unwrap();
+    }
+}
+
+#[test]
+fn commands_are_visible_to_whatever_is_ordered_after() {
+    fn insert(mut commands: Commands) {
+        // Neither of the two takes the id the other was promised.
+        commands.insert_resource(Counter(1));
+        let parent = commands.spawn(A(1)).id();
+        commands.spawn((B(2), ChildOf(parent))).insert(Tag);
+    }
+    fn check(
+        counter: Res<Counter>,
+        parent: Single<(Entity, &A)>,
+        child: Single<&ChildOf, With<Tag>>,
+    ) {
+        assert_eq!(*counter, Counter(1));
+        assert_eq!(child.0, parent.0);
+    }
+    for single_threaded in [false, true] {
+        let mut world = World::new();
+        let mut schedule = schedule((insert, check).chain());
+        schedule.single_threaded(single_threaded);
+        schedule.run(&mut world).unwrap();
+        assert_eq!(world.len(), 2);
+    }
+}
+
+#[test]
+fn a_missing_resource_is_an_error_that_names_it() {
+    fn needs(_: Res<Counter>) {}
+    fn copes(counter: Option<Res<Counter>>) {
+        assert!(counter.is_none());
+    }
+    let mut world = World::new();
+    schedule(copes).run(&mut world).unwrap();
+    let error = schedule(needs).run(&mut world).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("needs") && message.contains("Counter"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_failed_system_changes_no_structure_and_misses_nothing() {
+    #[derive(Resource, Default)]
+    struct Handle(Option<Entity>);
+
+    fn fail_once(
+        mut commands: Commands,
+        changed: Query<&T, Changed<T>>,
+        mut handle: ResMut<Handle>,
+        mut runs: Local<u32>,
+    ) -> Result<(), BoxError> {
+        *runs += 1;
+        assert_eq!(changed.count(), usize::from(*runs < 3));
+        let entity = commands.spawn(A(*runs)).id();
+        if *runs == 1 {
+            handle.0 = Some(entity);
+            return Err("not today".into());
+        }
+        Ok(())
+    }
+    fn later(mut counter: ResMut<Counter>, _: Query<&A>) {
+        counter.0 += 1;
+    }
+
+    let mut world = World::new();
+    world.insert_resource(Handle::default());
+    world.insert_resource(Counter(0));
+    world.spawn(T(0));
+    let mut schedule = schedule((fail_once, later).chain());
+    let error = schedule.run(&mut world).unwrap_err();
+    assert_eq!(error.failures.len(), 1);
+    assert!(error.to_string().contains("not today"));
+    assert_eq!(world.len(), 1);
+    assert_eq!(world.resource(), Some(&Counter(0)), "nothing after it ran");
+
+    schedule.run(&mut world).unwrap();
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.len(), 3);
+    let leaked = world.resource::<Handle>().unwrap().0.unwrap();
+    assert!(
+        !world.is_alive(leaked),
+        "the leaked id names no other entity"
+    );
+}
+
+#[test]
+fn a_panic_waits_for_the_others_and_comes_through() {
+    fn explode(mut commands: Commands) {
+        commands.spawn(A(1));
+        panic!("kaboom");
+    }
+    fn work(mut values: Query<&mut B>) {
+        thread::sleep(Duration::from_millis(5));
+        values.iter_mut().for_each(|b| b.0 += 1);
+    }
+    let mut world = World::new();
+    let entity = world.spawn(B(0));
+    let mut schedule = schedule((explode, work));
+    let message = panic_message(|| {
+        let _ = schedule.run(&mut world);
+    });
+    assert_eq!(message, "kaboom");
+    assert_eq!(world.get(entity), Some(&B(1)));
+    assert_eq!(world.len(), 1);
+}
+
+#[test]
+fn conditions_decide_and_a_skipped_system_misses_nothing() {
+    fn even(counter: Res<Counter>) -> bool {
+        counter.0.is_multiple_of(2)
+    }
+    fn count(mut counter: ResMut<Counter>) {
+        counter.0 += 1;
+    }
+    fn react(added: Query<&T, Added<T>>, mut log: ResMut<Log>) {
+        log.0.extend(added.iter().map(|_| "added"));
+    }
+    let mut world = World::new();
+    world.insert_resource(Counter(1));
+    world.insert_resource(Log::default());
+    world.spawn(T(0));
+    let mut schedule = schedule((react.run_if(even), count).chain());
+    schedule.run(&mut world).unwrap();
+    assert!(world.resource::<Log>().unwrap().0.is_empty());
+    schedule.run(&mut world).unwrap();
+    schedule.run(&mut world).unwrap();
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.resource::<Log>().unwrap().0, ["added"]);
+}
+
+#[test]
+fn non_send_values_stay_on_the_calling_thread() {
+    struct Window(Rc<ThreadId>);
+    fn draw(window: NonSend<Window>, _: Query<&A>) {
+        assert_eq!(*window.0, thread::current().id());
+    }
+    fn resize(mut window: NonSendMut<Window>) {
+        window.0 = Rc::clone(&window.0);
+        assert_eq!(*window.0, thread::current().id());
+    }
+    fn elsewhere(_: Query<&mut B>) {}
+
+    let mut values = NonSendResources::new();
+    values.insert(Window(Rc::new(thread::current().id())));
+    let mut world = World::new();
+    let mut schedule = schedule((draw, elsewhere, resize));
+    for _ in 0..20 {
+        schedule.run_with(&mut world, &mut values).unwrap();
+    }
+    let error = schedule.run(&mut world).unwrap_err();
+    assert!(error.to_string().contains("Window"));
+}
+
+#[test]
+fn events_reach_every_reader_once_even_in_the_first_frame() {
+    fn send(mut events: EventWriter<u32>, mut next: Local<u32>) {
+        events.send(*next);
+        events.send_batch([*next + 1]);
+        *next += 2;
+    }
+    fn receive(mut events: EventReader<u32>, mut expected: Local<u32>) {
+        for &event in events.read() {
+            assert_eq!(event, *expected);
+            *expected += 1;
+        }
+        assert_eq!(events.missed(), 0);
+        assert!(expected.is_multiple_of(2) && *expected > 0);
+    }
+    fn dawdle(mut events: EventReader<u32>) {
+        assert!(events.read().take(1).count() <= 1);
+    }
+    let mut world = World::new();
+    let mut schedule = schedule((send, receive, dawdle));
+    for _ in 0..5 {
+        schedule.run(&mut world).unwrap();
+        world.end_frame();
+    }
+}
+
+#[test]
+fn events_expire_whether_read_or_not() {
+    let mut world = World::new();
+    world.send_event(1_u8);
+    world.end_frame();
+    world.send_event(2_u8);
+    let count = |mut events: EventReader<u8>| events.read().copied().collect::<Vec<_>>();
+    assert_eq!(world.run_system(count).unwrap(), [1, 2]);
+    world.end_frame();
+    assert_eq!(world.run_system(count).unwrap(), [2]);
+    world.end_frame();
+    assert_eq!(world.run_system(count).unwrap(), [0_u8; 0]);
+}
+
+#[test]
+fn a_schedule_moved_to_another_world_starts_over() {
+    fn count(mut runs: Local<u32>, mut counter: ResMut<Counter>, _: Query<&A>) {
+        *runs += 1;
+        counter.0 = *runs;
+    }
+    let mut schedule = schedule(count);
+    for _ in 0..2 {
+        let mut world = World::new();
+        world.insert_resource(Counter(0));
+        world.spawn(A(0));
+        schedule.run(&mut world).unwrap();
+        schedule.run(&mut world).unwrap();
+        assert_eq!(world.resource(), Some(&Counter(2)));
+    }
+}
+
+#[test]
+fn exclusive_systems_run_alone_and_see_everything() {
+    fn spawn(mut commands: Commands) {
+        commands.spawn(A(1));
+    }
+    fn alone(world: &mut World) -> Result<(), BoxError> {
+        assert_eq!(world.len(), 1);
+        world.spawn(A(2));
+        Ok(())
+    }
+    fn after(all: Query<&A>) {
+        assert_eq!(all.count(), 2);
+    }
+    schedule((spawn, alone, after))
+        .run(&mut World::new())
+        .unwrap();
+}
+
+#[test]
+fn a_replaced_world_is_noticed() {
+    fn replace(world: &mut World) {
+        *world = World::new();
+    }
+    let message = panic_message(|| {
+        let _ = schedule((replace, one)).run(&mut World::new());
+    });
+    assert!(message.contains("replaced the world"), "{message}");
+}
+
+#[test]
+fn implicit_order_is_reported() {
+    fn read(_: Query<&A>) {}
+    fn write(_: Query<&mut A>) {}
+    fn write_after(_: Query<&mut A>) {}
+    let mut world = World::new();
+    let mut schedule = schedule((write, read, write_after.after(write)));
+    let pairs = schedule.implicit_order(&mut world);
+    let pairs: Vec<_> = pairs
+        .iter()
+        .map(|pair| {
+            assert!(pair.contested.ends_with("::A"));
+            (pair.first.contains("write"), pair.second.ends_with("read"))
+        })
+        .collect();
+    assert_eq!(pairs, [(true, true), (false, false)]);
+}
+
+#[test]
+fn propagation_reaches_every_level_and_lone_roots() {
+    #[derive(Component, Clone, PartialEq, Debug)]
+    struct Depth(u32);
+
+    let mut world = World::new();
+    let lone = world.spawn((A(5), Depth(0)));
+    let root = world.spawn((A(1), Depth(0)));
+    let mut level = vec![root];
+    let mut all = vec![vec![root]];
+    for _ in 0..if cfg!(miri) { 4 } else { 12 } {
+        let children = level.iter().flat_map(|&parent| [parent; 2]);
+        level = world.spawn_batch(children.map(|parent| (A(1), Depth(0), ChildOf(parent))));
+        all.push(level.clone());
+    }
+    let system = propagate(
+        |own: &A| Depth(own.0),
+        |parent: &Depth, own: &A| Depth(parent.0 + own.0),
+    );
+    schedule(system).run(&mut world).unwrap();
+    assert_eq!(world.get(lone), Some(&Depth(5)));
+    for (depth, level) in (1..).zip(&all) {
+        assert!(level.iter().all(|&e| world.get(e) == Some(&Depth(depth))));
+    }
+}
+
+/// The same systems over the same worlds must leave the same traces, however
+/// many threads there are.
+#[test]
+fn threads_do_not_change_the_outcome() {
+    #[derive(Resource, Default)]
+    struct Trace(Vec<(u8, u64, u32)>);
+
+    fn spawn_a(mut commands: Commands, mut n: Local<u32>) {
+        for _ in 0..*n % 5 {
+            let entity = commands.spawn((A(*n), T(*n))).id();
+            commands.spawn((B(*n), ChildOf(entity)));
+        }
+        *n += 1;
+    }
+    fn spawn_b(mut commands: Commands, mut n: Local<u32>, mut sent: EventWriter<Entity>) {
+        for _ in 0..*n % 3 {
+            sent.send(commands.spawn((B(*n), T(1))).id());
+        }
+        *n += 1;
+    }
+    fn despawn(mut commands: Commands, candidates: Query<(Entity, &A)>) {
+        for (entity, _) in candidates.iter().step_by(4) {
+            commands.entity(entity).despawn();
+        }
+    }
+    fn mutate(mut values: Query<(&A, &mut T)>) {
+        values.par_for_each_batched(2, |(a, mut t)| {
+            if a.0 % 2 == 0 {
+                t.0 += a.0;
+            }
+        });
+    }
+    fn swap(mut b: Query<(Entity, &mut B)>, mut commands: Commands) {
+        for (entity, b) in &mut b {
+            b.0 += 1;
+            if b.0 % 7 == 0 {
+                commands.entity(entity).insert(Tag).remove::<T>();
+            }
+        }
+    }
+    fn trace_changes(changed: Query<(Entity, &T), Changed<T>>, mut trace: ResMut<Trace>) {
+        trace
+            .0
+            .extend(changed.iter().map(|(e, t)| (0, e.to_bits(), t.0)));
+    }
+    fn trace_added(added: Query<(Entity, &T), Added<T>>, mut trace: ResMut<Trace>) {
+        trace
+            .0
+            .extend(added.iter().map(|(e, t)| (1, e.to_bits(), t.0)));
+    }
+    fn trace_events(mut events: EventReader<Entity>, b: Query<&B>, mut trace: ResMut<Trace>) {
+        let events = events.read();
+        trace
+            .0
+            .extend(events.map(|&e| (2, e.to_bits(), b.get(e).unwrap().0)));
+    }
+    fn trace_children(children: Sources<ChildOf>, all: Query<Entity>, mut trace: ResMut<Trace>) {
+        let counts = all
+            .iter()
+            .map(|e| (3, e.to_bits(), children.of(e).len() as u32));
+        trace.0.extend(counts);
+    }
+
+    let run = |single_threaded| {
+        let mut world = World::new();
+        world.insert_resource(Trace::default());
+        let mut schedule = Schedule::new();
+        schedule.single_threaded(single_threaded);
+        schedule.add((spawn_a, spawn_b, despawn, mutate.after(spawn_a)));
+        schedule.add((
+            swap,
+            trace_changes,
+            trace_added,
+            trace_events,
+            trace_children,
+        ));
+        for _ in 0..if cfg!(miri) { 5 } else { 60 } {
+            schedule.run(&mut world).unwrap();
+            world.end_frame();
+        }
+        world.remove_resource::<Trace>().unwrap().0
+    };
+    let expected = run(true);
+    assert!(expected.len() > 50);
+    for _ in 0..if cfg!(miri) { 1 } else { 10 } {
+        assert!(run(false) == expected, "a pooled run differs");
+    }
+}

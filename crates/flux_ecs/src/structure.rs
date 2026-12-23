@@ -1,0 +1,638 @@
+//! Structural change: the only module that moves rows, writes entity
+//! locations and maintains relation links.
+//!
+//! No operation here runs user code while rows, locations and links disagree.
+//! Values that leave are dropped last, when a panicking destructor can do no
+//! more than leak the values after it.
+
+use crate::Entity;
+use crate::bundle::{Bundle, BundleId, Bundles, Visitor};
+use crate::component::{Component, ComponentId, Components, Storage};
+use crate::entity::{Entities, Location};
+use crate::hash::FastMap;
+use crate::relation::{Links, RelationKind};
+use crate::storage::{SparseSet, Table, TableId, Tables};
+use crate::tick::Tick;
+use std::mem::ManuallyDrop;
+
+/// Every entity of a world and every component value.
+#[derive(Default)]
+pub struct Structure {
+    pub components: Components,
+    pub entities: Entities,
+    pub tables: Tables,
+    /// By component id; `None` for components kept in tables.
+    sparse: Vec<Option<SparseSet>>,
+    /// The components kept in sparse sets.
+    sparse_ids: Vec<ComponentId>,
+    relations: Vec<RelationIndex>,
+    pub bundles: Bundles,
+    inserts: Plans<InsertPlan>,
+    removals: Plans<RemovePlan>,
+}
+
+/// One plan per table and bundle, made when first needed.
+struct Plans<P> {
+    list: Vec<P>,
+    by_key: FastMap<(TableId, BundleId), usize>,
+    /// The last answer: structural changes tend to come in rows of the same.
+    recent: Option<((TableId, BundleId), usize)>,
+}
+
+impl<P> Default for Plans<P> {
+    fn default() -> Self {
+        Self {
+            list: Vec::new(),
+            by_key: FastMap::default(),
+            recent: None,
+        }
+    }
+}
+
+impl<P> Plans<P> {
+    #[inline]
+    fn find(&mut self, table: TableId, bundle: BundleId) -> Option<usize> {
+        let key = (table, bundle);
+        match self.recent {
+            Some((recent, plan)) if recent == key => Some(plan),
+            _ => {
+                let plan = *self.by_key.get(&key)?;
+                self.recent = Some((key, plan));
+                Some(plan)
+            }
+        }
+    }
+
+    fn add(&mut self, table: TableId, bundle: BundleId, plan: P) -> usize {
+        self.list.push(plan);
+        self.by_key.insert((table, bundle), self.list.len() - 1);
+        self.list.len() - 1
+    }
+}
+
+/// One relation and its links.
+pub struct RelationIndex {
+    pub id: ComponentId,
+    pub kind: RelationKind,
+    pub links: Links,
+}
+
+/// What inserting a bundle into an entity of some table takes.
+struct InsertPlan {
+    to: TableId,
+    /// Column pairs (from, to) of the components the entity keeps.
+    kept: Box<[(usize, usize)]>,
+    /// One per bundle component, in visiting order.
+    fields: Box<[Field]>,
+}
+
+/// Where a bundle component goes.
+#[derive(Copy, Clone)]
+enum Field {
+    /// A column the entity did not have.
+    New(usize),
+    /// A column that already holds a value.
+    Replace(usize),
+    /// A sparse set, where only the entity itself tells if it had a value.
+    Sparse(ComponentId),
+}
+
+/// What removing a bundle from an entity of some table takes.
+struct RemovePlan {
+    to: TableId,
+    kept: Box<[(usize, usize)]>,
+    /// The removed columns whose values need dropping.
+    drops: Box<[usize]>,
+}
+
+/// Which components of an inserted bundle replaced a value, by position.
+#[derive(Copy, Clone, Default)]
+pub struct Replaced(u128);
+
+impl Replaced {
+    pub const fn contains(self, position: usize) -> bool {
+        self.0 & (1 << position) != 0
+    }
+
+    const fn insert(&mut self, position: usize) {
+        self.0 |= 1 << position;
+    }
+}
+
+impl Structure {
+    /// `T`'s id, with the storage it needs in place.
+    pub fn register<T: Component>(&mut self) -> ComponentId {
+        let id = self.components.register::<T>();
+        self.prepare_storage();
+        id
+    }
+
+    /// `B`'s id, with the storage its components need in place.
+    pub fn register_bundle<B: Bundle>(&mut self) -> BundleId {
+        let id = self.bundles.register::<B>(&mut self.components);
+        self.prepare_storage();
+        id
+    }
+
+    #[inline]
+    fn prepare_storage(&mut self) {
+        if self.sparse.len() < self.components.len() {
+            self.prepare_new_storage();
+        }
+    }
+
+    #[cold]
+    fn prepare_new_storage(&mut self) {
+        for id in self.components.ids().skip(self.sparse.len()) {
+            let info = self.components.info(id);
+            if let Some(kind) = info.relation {
+                self.relations.push(RelationIndex {
+                    id,
+                    kind,
+                    links: Links::default(),
+                });
+            }
+            let is_sparse = info.storage == Storage::Sparse;
+            if is_sparse {
+                self.sparse_ids.push(id);
+            }
+            self.sparse
+                .push(is_sparse.then(|| SparseSet::new(Table::new([id].into(), &self.components))));
+        }
+    }
+
+    pub fn sparse(&self, id: ComponentId) -> Option<&SparseSet> {
+        self.sparse[id.index()].as_ref()
+    }
+
+    /// The sparse components that `entity` has.
+    pub fn sparse_of(&self, entity: Entity) -> impl Iterator<Item = ComponentId> {
+        self.sparse_ids
+            .iter()
+            .copied()
+            .filter(move |&id| self.sparse(id).is_some_and(|set| set.row(entity).is_some()))
+    }
+
+    pub fn relations(&self) -> &[RelationIndex] {
+        &self.relations
+    }
+
+    /// The links of relation `id`.
+    pub fn links(&self, id: ComponentId) -> Option<&Links> {
+        let index = self.relations.iter().find(|index| index.id == id)?;
+        Some(&index.links)
+    }
+
+    /// The table and row that hold `entity`'s value of component `id`.
+    #[inline]
+    pub fn find(&self, entity: Entity, id: ComponentId) -> Option<(&Table, usize, usize)> {
+        let location = self.entities.location(entity)?;
+        if let Some(set) = &self.sparse[id.index()] {
+            return Some((set.table(), 0, set.row(entity)?));
+        }
+        let table = self.tables.get(location.table);
+        Some((table, table.column_index(id)?, location.row as usize))
+    }
+
+    /// The components of a live entity.
+    pub fn components_of(&self, entity: Entity) -> impl Iterator<Item = ComponentId> {
+        let table = self
+            .entities
+            .location(entity)
+            .map(|at| self.tables.get(at.table));
+        let in_table = table.map_or(&[][..], Table::components).iter().copied();
+        in_table.chain(self.sparse_of(entity))
+    }
+
+    /// The position of the plan for inserting `bundle` into an entity of
+    /// table `from`.
+    fn insert_plan(&mut self, from: TableId, bundle: BundleId) -> usize {
+        if let Some(plan) = self.inserts.find(from, bundle) {
+            return plan;
+        }
+        let ids = &self.bundles.info(bundle).components;
+        let is_sparse = |id: ComponentId| self.sparse[id.index()].is_some();
+        let mut target = self.tables.get(from).components().to_vec();
+        target.extend(ids.iter().copied().filter(|&id| !is_sparse(id)));
+        target.sort_unstable();
+        target.dedup();
+        let to = self.tables.get_or_create(&target, &self.components);
+
+        let (before, after) = (self.tables.get(from), self.tables.get(to));
+        let fields = ids.iter().map(|&id| match after.column_index(id) {
+            None => Field::Sparse(id),
+            Some(column) if before.has(id) => Field::Replace(column),
+            Some(column) => Field::New(column),
+        });
+        let plan = InsertPlan {
+            to,
+            kept: shared_columns(before, after),
+            fields: fields.collect(),
+        };
+        self.inserts.add(from, bundle, plan)
+    }
+
+    /// The position of the plan for removing `bundle` from an entity of table
+    /// `from`.
+    fn remove_plan(&mut self, from: TableId, bundle: BundleId) -> usize {
+        if let Some(plan) = self.removals.find(from, bundle) {
+            return plan;
+        }
+        let ids = &self.bundles.info(bundle).components;
+        let mut target = self.tables.get(from).components().to_vec();
+        target.retain(|id| !ids.contains(id));
+        let to = self.tables.get_or_create(&target, &self.components);
+
+        let (before, after) = (self.tables.get(from), self.tables.get(to));
+        let is_removed = |&column: &usize| !after.has(before.components()[column]);
+        let plan = RemovePlan {
+            to,
+            kept: shared_columns(before, after),
+            drops: before.drops().iter().copied().filter(is_removed).collect(),
+        };
+        self.removals.add(from, bundle, plan)
+    }
+
+    /// Makes room for `count` more entities with exactly bundle `id`.
+    pub fn reserve(&mut self, id: BundleId, count: usize) {
+        let plan = self.insert_plan(TableId::EMPTY, id);
+        let to = self.inserts.list[plan].to;
+        self.tables.get_mut(to).reserve(count);
+    }
+
+    /// Creates an entity per bundle, whose id is `id`.
+    pub fn spawn<B: Bundle>(
+        &mut self,
+        id: BundleId,
+        bundles: impl Iterator<Item = B>,
+        tick: Tick,
+        mut spawned: impl FnMut(Entity),
+    ) {
+        let plan = self.insert_plan(TableId::EMPTY, id);
+        let plan = &self.inserts.list[plan];
+        let table = self.tables.get_mut(plan.to);
+        table.reserve(bundles.size_hint().0);
+        for bundle in bundles {
+            let mut bundle = ManuallyDrop::new(bundle);
+            let row = table.len();
+            let entity = self.entities.alloc_at(location_of(plan.to, row));
+            let mut writer = Writer {
+                entity,
+                row,
+                tick,
+                table: &mut *table,
+                sparse: &mut self.sparse,
+                fields: &plan.fields,
+                position: 0,
+                replaced: Replaced::default(),
+            };
+            // SAFETY: a table reached from the empty one has only columns
+            // that the bundle fills. The bundle is not dropped, and as the
+            // entity is new, all of it was moved out of.
+            unsafe {
+                writer.table.push(entity);
+                B::visit(&raw mut *bundle, &mut writer);
+            }
+            spawned(entity);
+        }
+    }
+
+    /// Inserts `bundle`, whose id is `id`, into `entity`, which is alive. An
+    /// entity without a location gets one. Replaced values are dropped last.
+    pub fn insert<B: Bundle>(
+        &mut self,
+        entity: Entity,
+        id: BundleId,
+        bundle: B,
+        tick: Tick,
+    ) -> Replaced {
+        let mut bundle = ManuallyDrop::new(bundle);
+        let location = self.entities.location(entity);
+        let from = location.map_or(TableId::EMPTY, |location| location.table);
+        let plan = self.insert_plan(from, id);
+        let plan = &self.inserts.list[plan];
+
+        let row = match location {
+            Some(location) if plan.to == from => location.row as usize,
+            Some(location) => {
+                let (source, target) = self.tables.get_two(from, plan.to);
+                // SAFETY: `kept` pairs the columns both tables have, and the
+                // columns only `target` has are the plan's `New` fields,
+                // written below before anything else happens.
+                unsafe {
+                    move_row(
+                        &mut self.entities,
+                        source,
+                        location.row as usize,
+                        target,
+                        plan.to,
+                        &plan.kept,
+                    )
+                }
+            }
+            None => {
+                let table = self.tables.get_mut(plan.to);
+                // SAFETY: coming from the empty table, every column is one of
+                // the plan's `New` fields, written below.
+                let row = unsafe { table.push(entity) };
+                self.entities.place(entity, location_of(plan.to, row));
+                row
+            }
+        };
+
+        let mut writer = Writer {
+            entity,
+            row,
+            tick,
+            table: self.tables.get_mut(plan.to),
+            sparse: &mut self.sparse,
+            fields: &plan.fields,
+            position: 0,
+            replaced: Replaced::default(),
+        };
+        // SAFETY: the bundle is ours, and is not dropped as a whole. After
+        // this, its replaced fields hold the old values and the others have
+        // been moved out of.
+        unsafe { B::visit(&raw mut *bundle, &mut writer) };
+        let replaced = writer.replaced;
+
+        if replaced.0 != 0 {
+            let mut dropper = ReplacedDropper {
+                position: 0,
+                replaced,
+            };
+            // SAFETY: as above; the replaced values are dropped once, here.
+            unsafe { B::visit(&raw mut *bundle, &mut dropper) };
+        }
+        replaced
+    }
+
+    /// Updates the links of relation `id` after `entity` received a value.
+    /// Returns the target.
+    pub fn link(&mut self, entity: Entity, id: ComponentId) -> Entity {
+        let kind = self.components.info(id).relation.expect("a relation");
+        let (table, column, row) = self.find(entity, id).expect("just inserted");
+        // SAFETY: the row exists and the column holds the relation `kind`
+        // describes.
+        let target = unsafe { kind.target(table.column(column).ptr(row)) };
+        let index = self.relations.iter_mut().find(|index| index.id == id);
+        index
+            .expect("registered as a relation")
+            .links
+            .link(entity, target);
+        target
+    }
+
+    /// Removes the components of bundle `id` that `entity` has, and drops
+    /// their values last.
+    pub fn remove(&mut self, entity: Entity, id: BundleId) {
+        let Some(location) = self.entities.location(entity) else {
+            return;
+        };
+        let from = location.table;
+        let plan = self.remove_plan(from, id);
+        let plan = &self.removals.list[plan];
+        if plan.to != from {
+            let (source, target) = self.tables.get_two(from, plan.to);
+            // SAFETY: a table reached by removal has only columns that `kept`
+            // fills.
+            unsafe {
+                move_row(
+                    &mut self.entities,
+                    source,
+                    location.row as usize,
+                    target,
+                    plan.to,
+                    &plan.kept,
+                );
+            }
+        }
+        let ids = &self.bundles.info(id).components;
+        let mut left_sparse = 0_u128;
+        for (position, id) in ids.iter().enumerate() {
+            unlink(&mut self.relations, *id, entity);
+            if let Some(set) = &mut self.sparse[id.index()]
+                && set.detach(entity)
+            {
+                left_sparse |= 1 << position;
+            }
+        }
+
+        if plan.to != from {
+            for &column in &plan.drops {
+                // SAFETY: the row was detached above, and this column is not
+                // one of those moved out.
+                unsafe { self.tables.get(from).drop_detached(column) };
+            }
+        }
+        for (position, id) in ids.iter().enumerate() {
+            if left_sparse & (1 << position) != 0 {
+                let set = self.sparse[id.index()].as_ref().expect("detached above");
+                // SAFETY: a row was detached from this set above.
+                unsafe { set.table().drop_detached(0) };
+            }
+        }
+    }
+
+    /// Takes `T`, whose id is `id` and whose bundle is `bundle`, off `entity`.
+    pub fn take<T: Component>(
+        &mut self,
+        entity: Entity,
+        id: ComponentId,
+        bundle: BundleId,
+    ) -> Option<T> {
+        let (table, column, row) = self.find(entity, id)?;
+        // SAFETY: the row exists and the column holds `T`s. The value left
+        // behind is overwritten below, or wrapped so it is never dropped.
+        let value = unsafe { table.column(column).ptr(row).cast::<T>().read() };
+        unlink(&mut self.relations, id, entity);
+        if let Some(set) = &mut self.sparse[id.index()] {
+            set.detach(entity);
+            return Some(value);
+        }
+        let location = self.entities.location(entity).expect("found above");
+        let plan = self.remove_plan(location.table, bundle);
+        let plan = &self.removals.list[plan];
+        let (source, target) = self.tables.get_two(location.table, plan.to);
+        // SAFETY: as in `remove`; `T`'s value was moved out above and is not
+        // dropped.
+        unsafe {
+            move_row(
+                &mut self.entities,
+                source,
+                location.row as usize,
+                target,
+                plan.to,
+                &plan.kept,
+            );
+        }
+        Some(value)
+    }
+
+    /// Ends `entity`'s life and drops its values last. Its links are gone
+    /// afterwards; links *to* it are the caller's business.
+    pub fn despawn(&mut self, entity: Entity) {
+        let location = self.entities.location(entity);
+        if !self.entities.free(entity) {
+            return;
+        }
+        for index in &mut self.relations {
+            index.links.unlink(entity);
+        }
+        let Some(location) = location else {
+            return;
+        };
+        let table = self.tables.get_mut(location.table);
+        // SAFETY: locations always name existing rows.
+        let moved = unsafe { table.detach(location.row as usize) };
+        if let Some(moved) = moved {
+            self.entities.place(moved, location);
+        }
+        let mut left_sparse = Vec::new();
+        for id in &self.sparse_ids {
+            let set = self.sparse[id.index()]
+                .as_mut()
+                .expect("a sparse component");
+            if set.detach(entity) && !set.table().drops().is_empty() {
+                left_sparse.push(id.index());
+            }
+        }
+
+        let table = self.tables.get(location.table);
+        for &column in table.drops() {
+            // SAFETY: the row was detached above with all its values.
+            unsafe { table.drop_detached(column) };
+        }
+        for index in left_sparse {
+            let set = self.sparse[index].as_ref().expect("detached above");
+            // SAFETY: a row was detached from this set above.
+            unsafe { set.table().drop_detached(0) };
+        }
+    }
+}
+
+/// The column pairs of the components both tables have.
+fn shared_columns(from: &Table, to: &Table) -> Box<[(usize, usize)]> {
+    from.components()
+        .iter()
+        .enumerate()
+        .filter_map(|(column, &id)| Some((column, to.column_index(id)?)))
+        .collect()
+}
+
+fn unlink(relations: &mut [RelationIndex], id: ComponentId, entity: Entity) {
+    if let Some(index) = relations.iter_mut().find(|index| index.id == id) {
+        index.links.unlink(entity);
+    }
+}
+
+#[inline]
+fn location_of(table: TableId, row: usize) -> Location {
+    Location {
+        table,
+        row: u32::try_from(row).expect("no more rows than entities"),
+    }
+}
+
+/// Moves the `kept` columns of a row from `source` to a new row of `target`,
+/// which is table `to`, and updates the locations of both entities involved.
+/// The other values of the source row are left as [`Table::detach`] does.
+///
+/// # Safety
+///
+/// `row` exists, `kept` pairs columns of the same component, and the caller
+/// initialises the remaining columns of the new row before anything else uses
+/// the table.
+#[inline]
+unsafe fn move_row(
+    entities: &mut Entities,
+    source: &mut Table,
+    row: usize,
+    target: &mut Table,
+    to: TableId,
+    kept: &[(usize, usize)],
+) -> usize {
+    let entity = source.entities()[row];
+    let from = entities.location(entity).expect("has a row");
+    // SAFETY: every column of the new row is written here or by the caller.
+    let new_row = unsafe { target.push(entity) };
+    for &(column, new_column) in kept {
+        let value = source.column(column);
+        // SAFETY: the same component; the source row is detached below and
+        // this value of it is never dropped.
+        unsafe { target.column_mut(new_column).move_from(new_row, value, row) };
+    }
+    // SAFETY: `row` exists.
+    if let Some(moved) = unsafe { source.detach(row) } {
+        entities.place(moved, from);
+    }
+    entities.place(entity, location_of(to, new_row));
+    new_row
+}
+
+/// Writes the values of a bundle into storage.
+struct Writer<'a> {
+    entity: Entity,
+    row: usize,
+    tick: Tick,
+    table: &'a mut Table,
+    sparse: &'a mut [Option<SparseSet>],
+    fields: &'a [Field],
+    position: usize,
+    replaced: Replaced,
+}
+
+impl Visitor for Writer<'_> {
+    #[inline]
+    unsafe fn field<T: Component>(&mut self, value: *mut T) {
+        let (table, column, row, is_new) = match self.fields[self.position] {
+            Field::New(column) => (&mut *self.table, column, self.row, true),
+            Field::Replace(column) => (&mut *self.table, column, self.row, false),
+            Field::Sparse(id) => {
+                let set = self.sparse[id.index()]
+                    .as_mut()
+                    .expect("a sparse component");
+                match set.row(self.entity) {
+                    Some(row) => (set.table_mut(), 0, row, false),
+                    None => {
+                        // SAFETY: the only column is written right below.
+                        let row = unsafe { set.push(self.entity) };
+                        (set.table_mut(), 0, row, true)
+                    }
+                }
+            }
+        };
+        let column = table.column_mut(column);
+        // SAFETY: plans pair every field with the column of its component, so
+        // the slot is a `T`: uninitialised if new, initialised otherwise. The
+        // caller vouches for `value`.
+        unsafe {
+            let slot = column.ptr(row).cast::<T>();
+            if is_new {
+                slot.copy_from_nonoverlapping(value, 1);
+                column.enter_new(row, self.tick);
+            } else {
+                slot.swap(value);
+                column.set_changed(row, self.tick);
+                self.replaced.insert(self.position);
+            }
+        }
+        self.position += 1;
+    }
+}
+
+/// Drops the old values that a [`Writer`] left in a bundle.
+struct ReplacedDropper {
+    position: usize,
+    replaced: Replaced,
+}
+
+impl Visitor for ReplacedDropper {
+    unsafe fn field<T: Component>(&mut self, value: *mut T) {
+        if self.replaced.contains(self.position) {
+            // SAFETY: the writer swapped an initialised `T` in here.
+            unsafe { value.drop_in_place() };
+        }
+        self.position += 1;
+    }
+}

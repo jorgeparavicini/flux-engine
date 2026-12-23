@@ -21,8 +21,8 @@ pub use flux_renderer_vulkan::{render_schedule, shutdown_schedule, startup_sched
 /// settings, then installs the active backend's initial state.
 #[cfg(feature = "vulkan")]
 pub fn setup(world: &mut flux_ecs::World, app: AppInfo, settings: RendererSettings) {
-    world.insert_singleton(app);
-    world.insert_singleton(settings);
+    world.insert_resource(app);
+    world.insert_resource(settings);
     flux_renderer_vulkan::setup(world);
 }
 

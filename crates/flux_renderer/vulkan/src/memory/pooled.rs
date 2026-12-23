@@ -114,6 +114,9 @@ pub struct BlockMemory {
 // owns; it is only dereferenced through allocations handed out under
 // exclusive access to the allocator.
 unsafe impl Send for BlockMemory {}
+// SAFETY: a shared block hands out nothing; suballocating from it, which is
+// what reads the pointer, takes exclusive access to the allocator.
+unsafe impl Sync for BlockMemory {}
 
 /// Suballocates large device-memory blocks; falls back to one dedicated
 /// allocation per request for anything of half a block or more. Every

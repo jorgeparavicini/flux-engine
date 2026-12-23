@@ -1,237 +1,236 @@
-use std::hash::{Hash, Hasher};
+//! Component types and what a world knows about each.
 
-/// Stable, compile-time identity of a component type.
+use crate::Entity;
+use crate::hash::FastMap;
+use crate::relation::RelationKind;
+use crate::tick::{Mut, Stamp};
+use crate::world::DeferredWorld;
+use std::alloc::Layout;
+use std::any::{TypeId, type_name};
+use std::ops::DerefMut;
+
+/// Data that can be attached to an entity, at most once per type.
 ///
-/// A 128-bit FNV-1a hash of the type's canonical path. Unlike `TypeId`, it is
-/// a true `const`, and `==` is usable in const context (requires the
-/// `const_trait_impl` and `const_cmp` features in the comparing crate).
-#[derive(Copy, Clone, Eq)]
-pub struct ComponentKey(u128);
-
-const impl PartialEq for ComponentKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl Hash for ComponentKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-    }
-}
-
-impl ComponentKey {
-    /// Computes the key for a type path.
-    ///
-    /// `path` must be the type's defining module path followed by `::` and the
-    /// bare type name, e.g. `my_crate::physics::Position`, with no leading `::` and
-    /// no generic arguments. `#[derive(Component)]` produces this form via
-    /// `concat!(module_path!(), "::", "TypeName")`; manual `Component`
-    /// implementations must use the same form.
-    #[must_use]
-    pub const fn from_path(path: &str) -> Self {
-        const FNV_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-        const FNV_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013B;
-        let mut hash = FNV_OFFSET_BASIS;
-        let bytes = path.as_bytes();
-        let mut index = 0;
-        while index < bytes.len() {
-            hash ^= bytes[index] as u128;
-            hash = hash.wrapping_mul(FNV_PRIME);
-            index += 1;
-        }
-        Self(hash)
-    }
-}
-
-impl std::fmt::Debug for ComponentKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ComponentKey({:#034x})", self.0)
-    }
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-/// How a component's values are stored.
-pub enum StorageClass {
-    /// Dense per-archetype columns; the default, fastest to iterate.
-    Chunked,
-    /// Reserved for components on a small, rapidly changing set of entities.
-    SparseSet,
-    /// Zero-sized marker: present in the archetype, occupies no memory.
-    Tag,
-}
-
-/// A type that can be attached to an entity.
+/// Implement it with `#[derive(Component)]`, which accepts:
 ///
-/// Implement with `#[derive(Component)]`. An entity has at most one value of
-/// each component type.
-pub trait Component: 'static {
-    /// This type's stable identity; see [`ComponentKey`].
-    const KEY: ComponentKey;
-    /// How values of this type are stored.
-    const STORAGE: StorageClass = StorageClass::Chunked;
-    /// Whether this type must stay on the thread that created it.
-    /// Set by `#[component(non_send)]`.
-    const NON_SEND: bool = false;
-
-    /// Whether presence can be toggled per entity without an archetype move.
-    /// Set by `#[component(toggleable)]`.
-    const TOGGLEABLE: bool = false;
-
-    /// Called after this component is added to one or more entities, with the
-    /// affected entities as a single slice per structural change.
-    const ON_ADD: Option<crate::world::Hook> = None;
-
-    /// Called before this component is removed from one or more entities,
-    /// while they still hold it, with the affected entities as a single slice.
-    const ON_REMOVE: Option<crate::world::Hook> = None;
-}
-
+/// - `#[component(sparse)]`: see [`Storage::Sparse`];
+/// - `#[component(tracked)]`: see [`Tracked`];
+/// - `#[component(on_add = path, on_replace = path, on_remove = path)]`: see
+///   [`Hook`];
+/// - `#[component(relation)]`: see [`Relation`](crate::Relation).
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` is not `Send + Sync`, so it cannot be a component",
-    note = "add `#[component(non_send)]` to pin it to the main thread"
+    message = "`{Self}` is not a component",
+    note = "add `#[derive(Component)]` to `{Self}`"
 )]
-/// Marker satisfied by every `Send + Sync` type; asserted by
-/// `#[derive(Component)]` unless the type opts out with
-/// `#[component(non_send)]`.
-pub trait ThreadSafeComponent: Send + Sync {}
+pub trait Component: Send + Sync + Sized + 'static {
+    /// Where values are kept.
+    const STORAGE: Storage = Storage::Table;
+    /// Called when a value arrives, changes hands or leaves.
+    const HOOKS: Hooks = Hooks::NONE;
+    /// Set for components that point at another entity.
+    const RELATION: Option<RelationKind> = None;
+    /// How values may be written: [`Untracked`], [`Tracked`] or [`Immutable`].
+    type Writes: Writes;
+}
 
-#[diagnostic::do_not_recommend]
-impl<T: Send + Sync> ThreadSafeComponent for T {}
+/// Where a component's values are kept.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Storage {
+    /// Next to the entity's other components: the fastest to iterate.
+    Table,
+    /// In a set of its own, so adding and removing it moves nothing else.
+    /// For components that come and go, and markers that switch things on
+    /// and off.
+    Sparse,
+}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-    use std::mem::size_of;
+/// A way of writing a component; see [`Component::Writes`].
+pub trait Writes: 'static {
+    /// Whether every row keeps its own ticks, rather than sharing its block's.
+    const TRACKS_ROWS: bool;
+}
 
-    // Published FNV-1a 128-bit test vectors (from the FNV reference test suite).
-    const FNV_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-    const FNV_A: u128 = 0xd228_cb69_6f1a_8caf_7891_2b70_4e4a_8964;
-    const FNV_FOOBAR: u128 = 0x343e_1662_793c_64bf_6f0d_3597_ba44_6f18;
+/// A way of writing that allows writing in place.
+#[diagnostic::on_unimplemented(
+    message = "this component cannot be changed in place",
+    note = "relations are replaced instead, by inserting a new value"
+)]
+pub trait WritesInPlace: Writes {
+    /// What `&mut T` in a query yields.
+    type Mut<'w, T: 'w>: DerefMut<Target = T>;
 
-    #[test]
-    fn key_is_16_bytes() {
-        assert_eq!(size_of::<ComponentKey>(), 16);
+    /// Wraps a value on its way out of storage. The value's block has already
+    /// been stamped, or is stamped through `stamp`.
+    #[doc(hidden)]
+    fn wrap<'w, T>(value: &'w mut T, stamp: impl FnOnce() -> Stamp<'w>) -> Self::Mut<'w, T>;
+}
+
+/// Plain `&mut T` access. Changes are recorded per block of rows, which
+/// [`MaybeChanged`](crate::MaybeChanged) can see.
+pub struct Untracked;
+
+/// Changes are recorded per entity, so [`Added`](crate::Added) and
+/// [`Changed`](crate::Changed) work and are exact. Mutable access yields
+/// [`Mut`], which marks a value only when it is actually written.
+pub struct Tracked;
+
+/// Values are only ever replaced as a whole; arrivals are tracked per entity.
+pub struct Immutable;
+
+impl Writes for Untracked {
+    const TRACKS_ROWS: bool = false;
+}
+
+impl WritesInPlace for Untracked {
+    type Mut<'w, T: 'w> = &'w mut T;
+
+    #[inline]
+    fn wrap<'w, T>(value: &'w mut T, _stamp: impl FnOnce() -> Stamp<'w>) -> &'w mut T {
+        value
     }
+}
 
-    #[test]
-    fn empty_path_hashes_to_the_fnv_offset_basis() {
-        // FNV-1a of zero bytes is the offset basis by definition; this pins
-        // the constant and catches an off-by-one in the loop.
-        assert_eq!(ComponentKey::from_path("").0, FNV_OFFSET_BASIS);
+impl Writes for Tracked {
+    const TRACKS_ROWS: bool = true;
+}
+
+impl WritesInPlace for Tracked {
+    type Mut<'w, T: 'w> = Mut<'w, T>;
+
+    #[inline]
+    fn wrap<'w, T>(value: &'w mut T, stamp: impl FnOnce() -> Stamp<'w>) -> Mut<'w, T> {
+        Mut::new(value, stamp())
     }
+}
 
-    #[test]
-    fn matches_published_fnv1a_128_test_vectors() {
-        // Pins the algorithm as FNV-1a (xor THEN multiply), the prime, and
-        // byte order. A home-grown variant would silently diverge.
-        assert_eq!(ComponentKey::from_path("a").0, FNV_A);
-        assert_eq!(ComponentKey::from_path("foobar").0, FNV_FOOBAR);
+impl Writes for Immutable {
+    const TRACKS_ROWS: bool = true;
+}
+
+/// A reaction to a component arriving or leaving.
+///
+/// It runs once per operation with every entity affected, after an arrival
+/// and before a departure, so the value is readable either way. It may read
+/// and write values and queue commands; those apply when the operation that
+/// caused it is complete.
+pub type Hook = fn(&mut DeferredWorld<'_>, &[Entity]);
+
+/// The [`Hook`]s of one component type.
+#[derive(Copy, Clone, Debug)]
+pub struct Hooks {
+    /// After entities that did not have the component received it.
+    pub on_add: Option<Hook>,
+    /// After an existing value was replaced by inserting another.
+    pub on_replace: Option<Hook>,
+    /// Before the component leaves, by removal or despawn.
+    pub on_remove: Option<Hook>,
+}
+
+impl Hooks {
+    pub const NONE: Self = Self {
+        on_add: None,
+        on_replace: None,
+        on_remove: None,
+    };
+}
+
+/// Dense index of a component type in one world.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ComponentId(u32);
+
+impl ComponentId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
     }
+}
 
-    #[test]
-    fn is_deterministic() {
-        let p = "my_crate::physics::Position";
-        assert_eq!(ComponentKey::from_path(p), ComponentKey::from_path(p));
-    }
+/// What the type-erased parts of a world need to know about a component.
+pub struct ComponentInfo {
+    pub name: &'static str,
+    pub layout: Layout,
+    pub drop: Option<unsafe fn(*mut u8, usize)>,
+    pub storage: Storage,
+    pub track_rows: bool,
+    pub hooks: Hooks,
+    pub relation: Option<RelationKind>,
+}
 
-    #[test]
-    fn distinct_paths_give_distinct_keys() {
-        // Realistic paths plus adversarial near-misses: case, separator
-        // placement, prefixes, and unicode.
-        let paths = [
-            "",
-            "a",
-            "A",
-            "a::b",
-            "a::B",
-            "ab::c",
-            "a::bc",
-            "a::b::c",
-            "a::b::",
-            "::a::b",
-            "my_crate::Position",
-            "my_crate::position",
-            "my_crate::Position2",
-            "my_crate::physics::Position",
-            "my_crate::render::Position",
-            "my_crate::Velocity",
-            "flux_renderer::instance::SurfaceProviderResource",
-            "flux_renderer::instance::VulkanInstance",
-            "ünïcode::Pösition",
-        ];
-        let keys: HashSet<ComponentKey> =
-            paths.iter().map(|p| ComponentKey::from_path(p)).collect();
-        assert_eq!(
-            keys.len(),
-            paths.len(),
-            "every distinct path must yield a distinct key"
-        );
-    }
+/// The component types a world has met.
+#[derive(Default)]
+pub struct Components {
+    infos: Vec<ComponentInfo>,
+    by_type: FastMap<TypeId, ComponentId>,
+}
 
-    #[test]
-    fn is_usable_in_const_context_and_const_comparable() {
-        // Keys must be usable as `const` items and comparable in const context.
-        const POS: ComponentKey = ComponentKey::from_path("x::Position");
-        const VEL: ComponentKey = ComponentKey::from_path("x::Velocity");
-        const _: () = assert!(POS != VEL);
-        const _: () = assert!(POS == ComponentKey::from_path("x::Position"));
-        assert_ne!(POS, VEL);
-    }
-
-    #[test]
-    #[allow(
-        clippy::assertions_on_constants,
-        reason = "deliberately checks compile-time constants"
-    )]
-    fn const_equality_agrees_with_runtime_equality() {
-        const A: ComponentKey = ComponentKey::from_path("a");
-        const B: ComponentKey = ComponentKey::from_path("b");
-        const A_EQ_A: bool = A == A;
-        const A_EQ_B: bool = A == B;
-        assert_eq!(A_EQ_A, A == A);
-        assert_eq!(A_EQ_B, A == B);
-        assert!(A_EQ_A);
-        assert!(!A_EQ_B);
-    }
-
-    #[test]
-    fn debug_prints_fixed_width_hex() {
-        let k = ComponentKey::from_path("");
-        assert_eq!(
-            format!("{k:?}"),
-            "ComponentKey(0x6c62272e07bb014262b821756295c58d)"
-        );
-        // Small values are zero-padded to the full 32 hex digits.
-        assert_eq!(
-            format!("{:?}", ComponentKey(1)),
-            format!("ComponentKey({:#034x})", 1u128)
-        );
-        assert!(format!("{:?}", ComponentKey(1)).ends_with("0001)"));
-    }
-
-    #[test]
-    #[allow(
-        clippy::assertions_on_constants,
-        reason = "deliberately checks compile-time constants"
-    )]
-    fn manual_component_impl_gets_the_documented_defaults() {
-        struct Manual;
-        impl Component for Manual {
-            const KEY: ComponentKey = ComponentKey::from_path("tests::Manual");
+impl Components {
+    /// `T`'s id, assigned on first use.
+    ///
+    /// # Panics
+    ///
+    /// If `T` claims to be another type's relation.
+    pub fn register<T: Component>(&mut self) -> ComponentId {
+        if let Some(id) = self.get::<T>() {
+            return id;
         }
-        assert_eq!(Manual::STORAGE, StorageClass::Chunked);
-        assert!(!Manual::NON_SEND);
-        assert_eq!(Manual::KEY, ComponentKey::from_path("tests::Manual"));
+        let relation = T::RELATION;
+        assert!(
+            relation.is_none_or(|kind| kind.describes::<T>()),
+            "`{}` declares the relation of another component",
+            type_name::<T>()
+        );
+        let id = ComponentId(u32::try_from(self.infos.len()).expect("out of component ids"));
+        self.infos.push(ComponentInfo {
+            name: type_name::<T>(),
+            layout: Layout::new::<T>(),
+            drop: std::mem::needs_drop::<T>().then_some(drop_values::<T> as _),
+            storage: T::STORAGE,
+            track_rows: <T::Writes as Writes>::TRACKS_ROWS,
+            hooks: T::HOOKS,
+            relation,
+        });
+        self.by_type.insert(TypeId::of::<T>(), id);
+        id
     }
 
-    #[test]
-    fn component_key_is_hashable_and_copy() {
-        let k = ComponentKey::from_path("k");
-        let copy = k;
-        let mut set = HashSet::new();
-        set.insert(k);
-        assert!(set.contains(&copy));
+    /// `T`'s id, if this world has met it.
+    #[inline]
+    pub fn get<T: Component>(&self) -> Option<ComponentId> {
+        self.by_type.get(&TypeId::of::<T>()).copied()
+    }
+
+    #[inline]
+    pub fn info(&self, id: ComponentId) -> &ComponentInfo {
+        &self.infos[id.index()]
+    }
+
+    pub const fn len(&self) -> usize {
+        self.infos.len()
+    }
+
+    /// Every id assigned so far, in order.
+    pub fn ids(&self) -> impl Iterator<Item = ComponentId> + use<> {
+        (0..u32::try_from(self.infos.len()).expect("ids fit")).map(ComponentId)
+    }
+}
+
+/// # Safety
+///
+/// `values` points at `count` initialised `T`s that are not used again.
+unsafe fn drop_values<T>(values: *mut u8, count: usize) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        std::ptr::slice_from_raw_parts_mut(values.cast::<T>(), count).drop_in_place();
+    }
+}
+
+impl ComponentInfo {
+    /// Whether anything besides storage has to happen when a value arrives
+    /// or leaves.
+    pub const fn is_reactive(&self) -> bool {
+        self.relation.is_some()
+            || self.hooks.on_add.is_some()
+            || self.hooks.on_replace.is_some()
+            || self.hooks.on_remove.is_some()
     }
 }

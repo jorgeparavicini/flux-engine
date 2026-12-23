@@ -1,0 +1,276 @@
+//! Queries, filters and change detection.
+
+use flux_ecs::{
+    Added, Changed, Component, Entity, MaybeChanged, Mut, Or, Query, QueryError, QueryFilter,
+    QueryState, SingleError, With, Without, World,
+};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
+
+#[derive(Component, Copy, Clone, PartialEq, Debug)]
+struct A(u32);
+#[derive(Component, Copy, Clone, PartialEq, Debug)]
+#[component(tracked)]
+struct T(u32);
+#[derive(Component, Copy, Clone, PartialEq, Debug)]
+#[component(sparse, tracked)]
+struct S(u32);
+#[derive(Component)]
+struct Tag;
+
+fn seen<F: QueryFilter>(world: &mut World, state: &mut QueryState<Entity, F>) -> Vec<Entity> {
+    let mut entities: Vec<Entity> = state.on(world).iter().collect();
+    entities.sort_unstable();
+    entities
+}
+
+#[test]
+fn added_and_changed_name_exactly_the_entities_concerned() {
+    let mut world = World::new();
+    let many = world.spawn_batch((0..600).map(|n| (T(n), A(n))));
+    let mut added = world.query_filtered::<Entity, Added<T>>();
+    let mut changed = world.query_filtered::<Entity, Changed<T>>();
+    assert_eq!(seen(&mut world, &mut added).len(), 600);
+    assert_eq!(seen(&mut world, &mut changed).len(), 600);
+
+    let new = world.spawn((T(0), A(0)));
+    assert_eq!(seen(&mut world, &mut added), [new], "not its neighbours");
+
+    // Moving the newest row into an old block, or an entity to another
+    // table, is no news about their values.
+    world.despawn(many[3]);
+    world.insert(many[4], Tag);
+    assert_eq!(seen(&mut world, &mut added), []);
+
+    assert_eq!(seen(&mut world, &mut changed), [new]);
+    world.get_mut::<T>(many[500]).unwrap().0 += 1;
+    let _untouched = world.get_mut::<T>(many[501]).unwrap();
+    world.insert(many[4], T(9));
+    assert_eq!(seen(&mut world, &mut changed), [many[4], many[500]]);
+}
+
+#[test]
+fn a_change_travels_with_an_entity_that_moves() {
+    let mut world = World::new();
+    let entities = world.spawn_batch((0..600).map(|n| (T(n), A(n), S(n))));
+    let mut changed = world.query_filtered::<Entity, Changed<T>>();
+    let mut sparse = world.query_filtered::<Entity, Changed<S>>();
+    let mut maybe = world.query_filtered::<Entity, MaybeChanged<A>>();
+    seen(&mut world, &mut changed);
+    seen(&mut world, &mut sparse);
+    seen(&mut world, &mut maybe);
+
+    let last = entities[599];
+    world.get_mut::<T>(last).unwrap().0 = 0;
+    world.get_mut::<S>(last).unwrap().0 = 0;
+    world.get_mut::<A>(last).unwrap().0 = 0;
+    world.despawn(entities[0]); // the last row takes its place
+    world.insert(last, Tag); // and then moves away
+    assert_eq!(seen(&mut world, &mut changed), [last]);
+    assert_eq!(seen(&mut world, &mut sparse), [last]);
+    assert!(seen(&mut world, &mut maybe).contains(&last));
+    assert_eq!(seen(&mut world, &mut maybe), []);
+}
+
+#[test]
+fn mutable_access_counts_as_a_change_only_when_used() {
+    let mut world = World::new();
+    world.spawn_batch((0..3).map(|n| (T(n), A(n))));
+    let mut changed = world.query_filtered::<&T, Changed<T>>();
+    let mut writer = world.query::<&mut T>();
+    changed.on(&mut world);
+
+    for mut t in &mut writer.on(&mut world) {
+        assert!(!t.set_if_neq(T(t.0)));
+        if t.0 == 1 {
+            t.0 = 10;
+        }
+    }
+    let found: Vec<u32> = changed.on(&mut world).iter().map(|t| t.0).collect();
+    assert_eq!(found, [10]);
+}
+
+#[test]
+fn a_reader_does_not_see_its_own_writes_again() {
+    let mut world = World::new();
+    world.spawn(T(0));
+    let mut state = world.query_filtered::<&mut T, Changed<T>>();
+    let mut runs = 0;
+    for _ in 0..3 {
+        for mut t in &mut state.on(&mut world) {
+            t.0 += 1;
+            runs += 1;
+        }
+    }
+    assert_eq!(runs, 1);
+}
+
+#[test]
+fn every_way_of_visiting_applies_the_same_filters() {
+    fn check<F: QueryFilter>(world: &mut World, expected: usize) {
+        fn state<F: QueryFilter>(world: &mut World) -> QueryState<(Entity, &'static A), F> {
+            world.query_filtered()
+        }
+        let one_by_one = state::<F>(world).on(world).iter().map(|(e, _)| e).collect();
+        let mut folded = Vec::new();
+        state::<F>(world)
+            .on(world)
+            .iter()
+            .for_each(|(e, _)| folded.push(e));
+        let parallel = Mutex::new(Vec::new());
+        state::<F>(world)
+            .on(world)
+            .par_for_each_batched(7, |(e, _)| parallel.lock().unwrap().push(e));
+        for mut found in [one_by_one, folded, parallel.into_inner().unwrap()] {
+            found.sort_unstable();
+            found.dedup();
+            assert_eq!(found.len(), expected, "{}", std::any::type_name::<F>());
+        }
+    }
+
+    let mut world = World::new();
+    let n = if cfg!(miri) { 300 } else { 3000 };
+    let entities = world.spawn_batch((0..n).map(|n| (A(n), T(n))));
+    for (position, &entity) in entities.iter().enumerate() {
+        if position % 3 == 0 {
+            world.insert(entity, S(0));
+        }
+        if position % 5 == 0 {
+            world.insert(entity, Tag);
+        }
+    }
+    let n = entities.len();
+    check::<()>(&mut world, n);
+    check::<With<S>>(&mut world, n / 3);
+    check::<Without<S>>(&mut world, n - n / 3);
+    check::<(With<S>, With<Tag>)>(&mut world, n / 15);
+    check::<(Without<S>, Without<Tag>)>(&mut world, n - n / 3 - n / 5 + n / 15);
+    check::<Or<(With<S>, With<Tag>)>>(&mut world, n / 3 + n / 5 - n / 15);
+    check::<Or<(Changed<S>, With<Tag>)>>(&mut world, n / 3 + n / 5 - n / 15);
+    check::<Changed<T>>(&mut world, n);
+}
+
+#[test]
+fn filters_reject_in_parallel_what_they_reject_in_order() {
+    let mut world = World::new();
+    let entities = world.spawn_batch((0..2000).map(T));
+    let mut state = world.query_filtered::<&mut T, Changed<T>>();
+    state.on(&mut world).par_for_each(|_| {});
+    world.get_mut::<T>(entities[77]).unwrap().0 = 0;
+    let visited = Mutex::new(0);
+    let visit = |_: Mut<'_, T>| *visited.lock().unwrap() += 1;
+    state.on(&mut world).par_for_each(visit);
+    assert_eq!(*visited.lock().unwrap(), 1);
+}
+
+#[test]
+fn parallel_writes_reach_every_match_and_only_those() {
+    let mut world = World::new();
+    let n = if cfg!(miri) { 600 } else { 20_000 };
+    let entities = world.spawn_batch((0..n).map(|n| (A(n), T(n))));
+    for &entity in entities.iter().step_by(2) {
+        world.insert(entity, S(0));
+    }
+    let mut state = world.query_filtered::<(&mut A, &mut T), With<S>>();
+    state.on(&mut world).par_for_each_batched(3, |(a, mut t)| {
+        a.0 += 1;
+        t.0 += 1;
+    });
+    for (n, &entity) in (0..).zip(&entities) {
+        let expected = n + (n + 1) % 2;
+        assert_eq!(world.get::<A>(entity), Some(&A(expected)));
+        assert_eq!(world.get::<T>(entity), Some(&T(expected)));
+    }
+}
+
+#[test]
+fn lookups_say_why_they_fail() {
+    let mut world = World::new();
+    let both = world.spawn((A(1), S(1)));
+    let one = world.spawn(A(2));
+    let dead = world.spawn(A(3));
+    world.despawn(dead);
+    let mut state = world.query::<(&mut A, &S)>();
+    let mut query = state.on(&mut world);
+    query.get_mut(both).unwrap().0.0 = 10;
+    assert_eq!(query.get(both).unwrap().0, &A(10));
+    assert_eq!(query.get(one), Err(QueryError::NoMatch(one)));
+    assert_eq!(query.get(dead), Err(QueryError::NoSuchEntity(dead)));
+}
+
+#[test]
+fn several_entities_can_be_borrowed_at_once_but_not_one_twice() {
+    let mut world = World::new();
+    let [x, y] = [A(1), A(2)].map(|a| world.spawn(a));
+    let mut state = world.query::<&mut A>();
+    let mut query = state.on(&mut world);
+    let [a, b] = query.get_many_mut([x, y]).unwrap();
+    std::mem::swap(a, b);
+    assert!(query.get_many_mut([x, x]).is_err());
+    assert_eq!((query.get(x), query.get(y)), (Ok(&A(2)), Ok(&A(1))));
+}
+
+#[test]
+fn single_insists_on_one() {
+    let mut world = World::new();
+    let mut state = world.query::<&A>();
+    assert_eq!(state.read(&world).single(), Err(SingleError::NoMatch));
+    world.spawn(A(1));
+    assert_eq!(state.read(&world).single(), Ok(&A(1)));
+    world.spawn((A(2), Tag));
+    assert_eq!(
+        state.read(&world).single(),
+        Err(SingleError::SeveralMatches)
+    );
+}
+
+#[test]
+fn slices_cover_every_row() {
+    let mut world = World::new();
+    world.spawn_batch((0..1000).map(|n| (A(n), Tag)));
+    world.spawn_batch((0..10).map(A));
+    let mut state = world.query::<(Entity, &mut A)>();
+    let mut rows = 0;
+    for (entities, values) in state.on(&mut world).chunks_mut() {
+        assert_eq!(entities.len(), values.len());
+        values.iter_mut().for_each(|a| a.0 = 1);
+        rows += values.len();
+    }
+    assert_eq!(rows, 1010);
+    let sum: u32 = world.query::<&A>().read(&world).iter().map(|a| a.0).sum();
+    assert_eq!(sum, 1010);
+}
+
+#[test]
+fn a_query_refuses_another_world() {
+    let mut first = World::new();
+    first.spawn(A(1));
+    let mut state = first.query::<&mut A>();
+    assert_eq!(state.on(&mut first).count(), 1);
+    let mut other = World::new();
+    assert!(catch_unwind(AssertUnwindSafe(|| state.on(&mut other).count())).is_err());
+    assert_eq!(state.on(&mut first).count(), 1);
+}
+
+#[test]
+fn components_added_to_the_world_later_are_found() {
+    let mut world = World::new();
+    let mut state = world.query_filtered::<&A, Without<Tag>>();
+    assert!(state.on(&mut world).is_empty());
+    world.spawn((A(1), T(1)));
+    world.spawn((A(2), Tag));
+    assert_eq!(state.on(&mut world).single(), Ok(&A(1)));
+}
+
+#[test]
+fn queries_can_be_nested_when_they_only_read() {
+    let mut world = World::new();
+    world.spawn_batch((1..=3).map(A));
+    let products = world.run_system(|numbers: Query<&A>| {
+        let pairs = numbers
+            .iter()
+            .flat_map(|a| numbers.iter().map(move |b| a.0 * b.0));
+        pairs.sum::<u32>()
+    });
+    assert_eq!(products.unwrap(), 36);
+}

@@ -17,7 +17,12 @@ flecs_ecs = "0.2.2"
 shipyard = "0.9.3" # 0.11 does not compile on the pinned nightly
 
 [dev-dependencies]
+mimalloc = { version = "0.1", default-features = false }
 criterion = { version = "0.8.2", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
 
 [profile.bench]
 lto = "thin"

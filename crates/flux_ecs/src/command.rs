@@ -1,0 +1,259 @@
+//! Changes recorded now and applied later.
+
+use crate::bundle::Bundle;
+use crate::entity::{Entities, Lane};
+use crate::resource::Resource;
+use crate::{Entity, World};
+use std::mem::MaybeUninit;
+
+/// Recorded changes to a world, in order.
+///
+/// Closures are stored inline, one after another, so recording a change
+/// allocates only when the buffer grows.
+#[derive(Default)]
+pub struct CommandQueue {
+    /// A [`Header`] and the closure it describes, repeated; neither is
+    /// aligned.
+    bytes: Vec<MaybeUninit<u8>>,
+    /// Where the first closure not yet run starts.
+    next: usize,
+}
+
+struct Header {
+    /// Moves the closure out of the buffer, and calls it with the world or,
+    /// without one, drops it.
+    consume: unsafe fn(*const u8, Option<&mut World>),
+    size: usize,
+}
+
+// SAFETY: the buffer only holds closures that are `Send`.
+unsafe impl Send for CommandQueue {}
+// SAFETY: a shared queue gives no access to its closures.
+unsafe impl Sync for CommandQueue {}
+
+impl CommandQueue {
+    pub const fn is_empty(&self) -> bool {
+        self.next == self.bytes.len()
+    }
+
+    pub fn push<C: FnOnce(&mut World) + Send + 'static>(&mut self, command: C) {
+        /// # Safety
+        ///
+        /// `at` points at a `C` that is not used again.
+        unsafe fn consume<C: FnOnce(&mut World)>(at: *const u8, world: Option<&mut World>) {
+            // SAFETY: guaranteed by the caller.
+            let command = unsafe { at.cast::<C>().read_unaligned() };
+            if let Some(world) = world {
+                command(world);
+            }
+        }
+
+        let header = Header {
+            consume: consume::<C>,
+            size: size_of::<C>(),
+        };
+        let start = self.bytes.len();
+        self.bytes.reserve(size_of::<Header>() + size_of::<C>());
+        // SAFETY: the space was just reserved, and the bytes need no
+        // initialisation.
+        unsafe {
+            let at = self.bytes.as_mut_ptr().add(start);
+            at.cast::<Header>().write_unaligned(header);
+            at.add(size_of::<Header>())
+                .cast::<C>()
+                .write_unaligned(command);
+            self.bytes
+                .set_len(start + size_of::<Header>() + size_of::<C>());
+        }
+    }
+
+    /// Consumes the next closure. Returns false if there is none.
+    fn consume_next(&mut self, world: Option<&mut World>) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        // SAFETY: `next` is the start of a header followed by its closure.
+        // It moves on before the closure runs, so even one that panics is
+        // consumed only once.
+        unsafe {
+            let at = self.bytes.as_ptr().add(self.next).cast::<u8>();
+            let Header { consume, size } = at.cast::<Header>().read_unaligned();
+            self.next += size_of::<Header>() + size;
+            consume(at.add(size_of::<Header>()), world);
+        }
+        true
+    }
+
+    /// Runs everything recorded, in order, and leaves the queue empty.
+    pub fn apply(&mut self, world: &mut World) {
+        while self.consume_next(Some(world)) {}
+        self.clear();
+    }
+
+    /// Drops everything recorded.
+    pub fn clear(&mut self) {
+        while self.consume_next(None) {}
+        self.bytes.clear();
+        self.next = 0;
+    }
+}
+
+impl Drop for CommandQueue {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// What one [`Commands`] parameter of a system recorded during a run.
+#[derive(Default)]
+pub struct Deferred {
+    pub queue: CommandQueue,
+    /// How many entities it reserved.
+    pub reserved: usize,
+}
+
+/// Where the ids of entities spawned by commands come from.
+enum Ids<'w, 's> {
+    /// Shared with the other systems of a stage: reserved, and brought to
+    /// life when the stage ends.
+    Reserved {
+        entities: &'w Entities,
+        lane: Lane,
+        taken: &'s mut usize,
+    },
+    /// With the world to ourselves: alive at once.
+    Allocated(&'s mut Entities),
+}
+
+/// Records changes to the world, to be applied when nothing is looking.
+///
+/// As a system parameter, the changes apply before any system ordered after
+/// this one runs, in the order they were recorded. If the system fails they
+/// are discarded.
+///
+/// Changes to an entity that is dead by the time they apply do nothing.
+pub struct Commands<'w, 's> {
+    queue: &'s mut CommandQueue,
+    ids: Ids<'w, 's>,
+}
+
+impl<'w, 's> Commands<'w, 's> {
+    pub(crate) const fn reserving(
+        deferred: &'s mut Deferred,
+        entities: &'w Entities,
+        lane: Lane,
+    ) -> Self {
+        Self {
+            queue: &mut deferred.queue,
+            ids: Ids::Reserved {
+                entities,
+                lane,
+                taken: &mut deferred.reserved,
+            },
+        }
+    }
+
+    pub(crate) const fn allocating(
+        queue: &'s mut CommandQueue,
+        entities: &'s mut Entities,
+    ) -> Self {
+        Self {
+            queue,
+            ids: Ids::Allocated(entities),
+        }
+    }
+
+    /// Spawns an entity. Its id can be used right away, for instance inside
+    /// other components.
+    pub fn spawn<B: Bundle>(&mut self, bundle: B) -> EntityCommands<'_, 'w, 's> {
+        let entity = match &mut self.ids {
+            Ids::Reserved {
+                entities,
+                lane,
+                taken,
+            } => {
+                let entity = entities.reserve(*lane, **taken);
+                **taken += 1;
+                entity
+            }
+            Ids::Allocated(entities) => entities.alloc(),
+        };
+        self.queue.push(move |world| {
+            world.insert(entity, bundle);
+        });
+        self.entity(entity)
+    }
+
+    /// Spawns one entity per bundle, faster than one at a time.
+    pub fn spawn_batch<B: Bundle>(
+        &mut self,
+        bundles: impl IntoIterator<Item = B> + Send + 'static,
+    ) {
+        self.queue.push(|world| {
+            world.spawn_batch(bundles);
+        });
+    }
+
+    /// Commands for one entity.
+    pub const fn entity(&mut self, entity: Entity) -> EntityCommands<'_, 'w, 's> {
+        EntityCommands {
+            commands: self,
+            entity,
+        }
+    }
+
+    pub fn insert_resource<T: Resource>(&mut self, value: T) {
+        self.queue.push(|world| {
+            world.insert_resource(value);
+        });
+    }
+
+    pub fn remove_resource<T: Resource>(&mut self) {
+        self.queue.push(|world| {
+            world.remove_resource::<T>();
+        });
+    }
+
+    /// Records any other change.
+    pub fn queue(&mut self, change: impl FnOnce(&mut World) + Send + 'static) {
+        self.queue.push(change);
+    }
+}
+
+/// [`Commands`] for one entity.
+pub struct EntityCommands<'c, 'w, 's> {
+    commands: &'c mut Commands<'w, 's>,
+    entity: Entity,
+}
+
+impl EntityCommands<'_, '_, '_> {
+    #[must_use]
+    pub const fn id(&self) -> Entity {
+        self.entity
+    }
+
+    /// Adds the bundle's components, replacing those the entity has.
+    pub fn insert<B: Bundle>(&mut self, bundle: B) -> &mut Self {
+        let entity = self.entity;
+        self.commands.queue.push(move |world| {
+            world.insert(entity, bundle);
+        });
+        self
+    }
+
+    /// Removes those of the bundle's components that the entity has.
+    pub fn remove<B: Bundle>(&mut self) -> &mut Self {
+        let entity = self.entity;
+        self.commands.queue.push(move |world| {
+            world.remove::<B>(entity);
+        });
+        self
+    }
+
+    pub fn despawn(&mut self) {
+        let entity = self.entity;
+        self.commands.queue.push(move |world| {
+            world.despawn(entity);
+        });
+    }
+}

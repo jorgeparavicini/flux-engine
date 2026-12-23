@@ -1,0 +1,180 @@
+//! The entities that share one set of components, one column per component.
+
+use super::column::Column;
+use crate::component::{ComponentId, Components};
+use crate::entity::Entity;
+
+/// Marks a component that a table does not have.
+const NO_COLUMN: u16 = u16::MAX;
+
+/// Rows of entities with identical components. Rows are contiguous: removing
+/// one moves the last into its place.
+pub struct Table {
+    /// Sorted, without duplicates.
+    components: Box<[ComponentId]>,
+    /// Parallel to `components`.
+    columns: Box<[Column]>,
+    /// Column of every component id up to the largest one present.
+    lookup: Box<[u16]>,
+    /// The columns whose values need dropping.
+    drops: Box<[usize]>,
+    /// The components that react to leaving.
+    on_remove: Box<[ComponentId]>,
+    entities: Vec<Entity>,
+    /// Rows every column has room for.
+    capacity: usize,
+}
+
+impl Table {
+    /// # Panics
+    ///
+    /// If `components` is not sorted and free of duplicates.
+    pub fn new(components: Box<[ComponentId]>, infos: &Components) -> Self {
+        assert!(
+            components.is_sorted_by(|a, b| a < b),
+            "a table's components are sorted and unique"
+        );
+        let mut lookup = vec![NO_COLUMN; components.last().map_or(0, |id| id.index() + 1)];
+        for (column, id) in components.iter().enumerate() {
+            lookup[id.index()] = u16::try_from(column).expect("fewer than 65535 components");
+        }
+        let columns: Box<[Column]> = components
+            .iter()
+            .map(|&id| Column::new(infos.info(id)))
+            .collect();
+        let reacts = |&id: &ComponentId| infos.info(id).hooks.on_remove.is_some();
+        Self {
+            on_remove: components.iter().copied().filter(reacts).collect(),
+            drops: (0..columns.len())
+                .filter(|&column| columns[column].needs_drop())
+                .collect(),
+            columns,
+            components,
+            lookup: lookup.into(),
+            entities: Vec::new(),
+            capacity: 0,
+        }
+    }
+
+    pub const fn len(&self) -> usize {
+        self.entities.len()
+    }
+
+    pub fn entities(&self) -> &[Entity] {
+        &self.entities
+    }
+
+    pub const fn components(&self) -> &[ComponentId] {
+        &self.components
+    }
+
+    #[inline]
+    pub fn column_index(&self, id: ComponentId) -> Option<usize> {
+        match self.lookup.get(id.index()) {
+            Some(&column) if column != NO_COLUMN => Some(usize::from(column)),
+            _ => None,
+        }
+    }
+
+    pub fn has(&self, id: ComponentId) -> bool {
+        self.column_index(id).is_some()
+    }
+
+    #[inline]
+    pub const fn column(&self, index: usize) -> &Column {
+        &self.columns[index]
+    }
+
+    pub const fn column_mut(&mut self, index: usize) -> &mut Column {
+        &mut self.columns[index]
+    }
+
+    pub const fn drops(&self) -> &[usize] {
+        &self.drops
+    }
+
+    pub const fn on_remove(&self) -> &[ComponentId] {
+        &self.on_remove
+    }
+
+    /// Makes room for `additional` more rows.
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        let needed = self.len() + additional;
+        if needed > self.capacity {
+            self.grow(needed);
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, needed: usize) {
+        let capacity = needed.max(self.capacity * 2).max(4);
+        for column in &mut self.columns {
+            // SAFETY: every column was last grown to `self.capacity`.
+            unsafe { column.grow(self.capacity, capacity) };
+        }
+        self.capacity = capacity;
+    }
+
+    /// Appends a row for `entity` and returns it.
+    ///
+    /// # Safety
+    ///
+    /// Before anything else uses the table, every column of the row is
+    /// initialised and its ticks entered.
+    #[inline]
+    pub unsafe fn push(&mut self, entity: Entity) -> usize {
+        self.reserve(1);
+        self.entities.push(entity);
+        self.len() - 1
+    }
+
+    /// Takes `row` out by moving the last row into it, and returns the entity
+    /// that moved, if any.
+    ///
+    /// The values of the removed row are now past the end, where
+    /// [`drop_detached`](Self::drop_detached) finds them. Values the caller
+    /// already moved elsewhere are garbage there and must not be dropped.
+    ///
+    /// # Safety
+    ///
+    /// `row` is an existing row.
+    #[inline]
+    pub unsafe fn detach(&mut self, row: usize) -> Option<Entity> {
+        let last = self.len() - 1;
+        for column in &mut self.columns {
+            // SAFETY: both rows exist.
+            unsafe { column.swap_with_last(row, last) };
+        }
+        self.entities.swap_remove(row);
+        (row != last).then(|| self.entities[row])
+    }
+
+    /// Drops the value [`detach`](Self::detach) left behind in `column`.
+    ///
+    /// # Safety
+    ///
+    /// A row was just detached, and its value in `column` was neither moved
+    /// out nor dropped.
+    pub unsafe fn drop_detached(&self, column: usize) {
+        // SAFETY: the detached row sits right after the last one.
+        unsafe { self.columns[column].drop_values(self.len(), 1) };
+    }
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        let len = self.len();
+        // Should a destructor panic, the remaining values leak.
+        self.entities.clear();
+        for column in &mut self.columns {
+            // SAFETY: rows below `len` are initialised, and the entity list
+            // was cleared, so nothing reaches them again.
+            unsafe { column.drop_values(0, len) };
+        }
+        for column in &mut self.columns {
+            // SAFETY: all columns were last grown to `capacity`.
+            unsafe { column.release(self.capacity) };
+        }
+    }
+}

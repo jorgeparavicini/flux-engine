@@ -1,33 +1,127 @@
-use crate::component::ComponentKey;
-use crate::entity::Entity;
+//! Components that point at another entity, and the index of who points where.
 
-/// A typed, directed link from one entity to another.
+use crate::Entity;
+use crate::component::{Component, Immutable};
+use crate::entity_map::EntityMap;
+use crate::hash::FastMap;
+use flux_ecs_macros::Component;
+use std::any::TypeId;
+
+/// A component that links its entity, the *source*, to a *target* entity.
 ///
-/// A relation carries no data of its own: the target entity is part of the
-/// component id of the `(relation, target)` pair, so `(ChildOf, a)` and
-/// `(ChildOf, b)` are distinct components an entity's signature can hold. An
-/// entity holds at most one instance of a given relation at a time.
-pub trait Relation: 'static {
-    /// This relation's stable identity, shared by all of its pairs.
-    const KEY: ComponentKey;
+/// ```
+/// use flux_ecs::{Component, Entity, World};
+///
+/// #[derive(Component)]
+/// #[component(relation)]
+/// struct Targets(Entity);
+///
+/// let mut world = World::new();
+/// let target = world.spawn(());
+/// let missile = world.spawn(Targets(target));
+/// assert_eq!(world.sources::<Targets>(target), [missile]);
+///
+/// world.despawn(target);
+/// assert!(world.get::<Targets>(missile).is_none(), "nothing left to target");
+/// ```
+///
+/// `#[component(relation = despawn)]` despawns the sources with their target
+/// instead of unlinking them. Relations are replaced, never changed in place,
+/// which is what keeps the index in step.
+pub trait Relation: Component<Writes = Immutable> {
+    /// What becomes of the sources when their target is despawned.
+    const ON_TARGET_DESPAWN: OnTargetDespawn;
 
-    /// When true, `relate` refuses an edge that would form a cycle, keeping
-    /// the relation a forest so depth is well-defined.
-    const ACYCLIC: bool = false;
+    fn target(&self) -> Entity;
 }
 
-/// The parent link. `relate::<ChildOf>(child, parent)` records that `child`
-/// is a child of `parent`; despawning `parent` despawns the whole subtree.
-pub struct ChildOf;
-
-impl Relation for ChildOf {
-    const KEY: ComponentKey = ComponentKey::from_path("flux_ecs::ChildOf");
-    const ACYCLIC: bool = true;
-}
-
-/// What a relation-pair component id stands for.
+/// What becomes of a relation's sources when their target is despawned.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct RelationTarget {
-    pub relation: ComponentKey,
-    pub target: Entity,
+pub enum OnTargetDespawn {
+    /// They lose the relation.
+    Unlink,
+    /// They are despawned too.
+    Despawn,
+}
+
+/// The parent of an entity. Children are despawned with their parent.
+#[derive(Component, Copy, Clone, PartialEq, Eq, Debug)]
+#[component(relation = despawn)]
+pub struct ChildOf(pub Entity);
+
+/// A [`Relation`] with its type erased.
+#[derive(Copy, Clone, Debug)]
+pub struct RelationKind {
+    source: fn() -> TypeId,
+    pub(crate) on_target_despawn: OnTargetDespawn,
+    target: unsafe fn(*const u8) -> Entity,
+}
+
+impl RelationKind {
+    #[must_use]
+    pub const fn of<R: Relation>() -> Self {
+        /// # Safety
+        ///
+        /// `value` points at an `R`.
+        unsafe fn target<R: Relation>(value: *const u8) -> Entity {
+            // SAFETY: guaranteed by the caller.
+            unsafe { &*value.cast::<R>() }.target()
+        }
+        Self {
+            source: TypeId::of::<R>,
+            on_target_despawn: R::ON_TARGET_DESPAWN,
+            target: target::<R>,
+        }
+    }
+
+    pub(crate) fn describes<T: 'static>(self) -> bool {
+        (self.source)() == TypeId::of::<T>()
+    }
+
+    /// # Safety
+    ///
+    /// `value` points at a value of the component this describes.
+    pub(crate) unsafe fn target(self, value: *const u8) -> Entity {
+        // SAFETY: guaranteed by the caller.
+        unsafe { (self.target)(value) }
+    }
+}
+
+/// Who points at whom, for one relation.
+#[derive(Default)]
+pub struct Links {
+    sources: FastMap<Entity, Vec<Entity>>,
+    /// Per source: its target, and its position among that target's sources.
+    /// The target is recorded so that unlinking never asks the component.
+    links: EntityMap<Option<(Entity, u32)>>,
+}
+
+impl Links {
+    /// The sources of `target`. Their order is deterministic but arbitrary.
+    pub fn sources(&self, target: Entity) -> &[Entity] {
+        self.sources.get(&target).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn link(&mut self, source: Entity, target: Entity) {
+        self.unlink(source);
+        let sources = self.sources.entry(target).or_default();
+        let position = u32::try_from(sources.len()).expect("fewer sources than entities");
+        sources.push(source);
+        *self.links.get_mut(source.index()) = Some((target, position));
+    }
+
+    /// Forgets `source`'s link, if it has one.
+    pub fn unlink(&mut self, source: Entity) {
+        let Some((target, position)) = self.links.get(source.index()) else {
+            return;
+        };
+        *self.links.get_mut(source.index()) = None;
+        let sources = self.sources.get_mut(&target).expect("linked above");
+        sources.swap_remove(position as usize);
+        if let Some(moved) = sources.get(position as usize) {
+            *self.links.get_mut(moved.index()) = Some((target, position));
+        } else if sources.is_empty() {
+            self.sources.remove(&target);
+        }
+    }
 }

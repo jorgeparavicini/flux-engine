@@ -1,880 +1,536 @@
-use crate::access::AccessList;
-use crate::entity::Entity;
-use crate::grant::AccessGrant;
-use crate::query::data::QueryData;
-pub use crate::world::WorldCells;
-use crate::{Component, Query, QueryFilter, QueryState, World};
+use super::function::init_param;
+use crate::World;
+use crate::access::{QueryAccess, SystemAccess};
+use crate::command::{Commands, Deferred};
+use crate::component::ComponentId;
+use crate::entity::{Entity, Lane};
+use crate::query::{PreparedQuery, Query, QueryData, QueryFilter, prepare};
+use crate::relation::{Links, Relation};
+use crate::resource::{NonSendResources, Res, ResMut, Resource, ResourceId};
+use crate::tick::Run;
+use std::any::type_name;
+use std::cell::UnsafeCell;
+use std::fmt;
+use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 
-/// One component a system accesses, refined to the archetypes it touches.
-pub struct RefinedTerm {
-    pub(crate) key: crate::ComponentKey,
-    pub(crate) write: bool,
-    /// Matched archetypes, sorted ascending.
-    pub(crate) archetypes: Vec<crate::storage::archetype::ArchetypeId>,
-}
-
-/// A system's access, refined per component to the archetypes it reaches.
-#[derive(Default)]
-pub struct RefinedAccess {
-    pub(crate) terms: Vec<RefinedTerm>,
-}
-
-impl RefinedAccess {
-    /// Whether two refined accesses conflict: a shared component with a write,
-    /// over intersecting archetype sets.
-    pub(crate) fn conflicts_with(&self, other: &Self) -> bool {
-        for a in &self.terms {
-            for b in &other.terms {
-                if a.key == b.key
-                    && (a.write || b.write)
-                    && intersects(&a.archetypes, &b.archetypes)
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-}
-
-/// Merge-scan intersection of two ascending archetype-id slices.
-fn intersects(
-    a: &[crate::storage::archetype::ArchetypeId],
-    b: &[crate::storage::archetype::ArchetypeId],
-) -> bool {
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => return true,
-        }
-    }
-    false
-}
-
-/// A value a system receives per run, fetched from the world.
+/// An argument of a system.
+///
+/// Tuples of parameters are parameters, and `#[derive(SystemParam)]` makes one
+/// of a struct whose fields are.
 ///
 /// # Safety
 ///
-/// `ACCESS` must declare every component access the fetched item can perform.
+/// `init` declares everything the fetched item can touch.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a system parameter",
-    note = "system functions take `Query<..>`, `Single<..>`, or `Local<..>` arguments"
+    note = "parameters are `Query`, `Single`, `Res`, `ResMut`, `Commands`, `EventReader`, `EventWriter`, `Local`, `Sources`, `NonSend`, `NonSendMut`, `ParamSet`, `Option`s of those that may be missing, tuples, and structs with `#[derive(SystemParam)]`"
 )]
-pub unsafe trait SystemParam {
-    /// Access this parameter declares; checked against a system's other
-    /// parameters at compile time.
-    const ACCESS: AccessList;
+pub unsafe trait SystemParam: Sized {
+    /// Kept by the system between runs.
+    type State: Send + Sync + 'static;
+    type Item<'w, 's>: SystemParam<State = Self::State>;
 
-    /// Per-system state persisting across runs.
-    type State: 'static;
+    /// Prepares the state and declares what fetching touches. A parameter
+    /// made of others initialises each through [`SystemAccess::param`].
+    fn init(world: &mut World, access: &mut SystemAccess) -> Self::State;
 
-    /// What the system function receives.
-    type Item<'w, 's>;
-
-    fn init(world: &mut World) -> Self::State;
-
-    /// Fetches the item at `version`, the world version of the current run.
+    /// # Errors
+    ///
+    /// If the parameter is not available now; the system then does not run.
     ///
     /// # Safety
     ///
-    /// The caller guarantees the union of all simultaneously fetched
-    /// parameters' access lists is conflict-free.
+    /// `state` was made for this world, and nothing that conflicts with the
+    /// declared access is in use.
     unsafe fn fetch<'w, 's>(
         state: &'s mut Self::State,
-        cells: &WorldCells<'w>,
-        version: u64,
-    ) -> Self::Item<'w, 's>;
-
-    /// Applies deferred work after the system ran. Most parameters have none.
-    #[allow(unused_variables)]
-    fn apply(state: &mut Self::State, world: &mut World) {}
-
-    /// Drops deferred work after the system failed.
-    #[allow(unused_variables)]
-    fn discard(state: &mut Self::State) {}
-
-    /// Refreshes state against the world and reports the archetypes this
-    /// parameter's access reaches. Default: nothing (no component access).
-    #[allow(unused_variables)]
-    fn refined_access(state: &mut Self::State, cells: &WorldCells<'_>, out: &mut RefinedAccess) {}
+        cx: &SystemCx<'w, 's>,
+    ) -> Result<Self::Item<'w, 's>, ParamError>;
 }
 
-unsafe impl<D, F> SystemParam for Query<'_, '_, D, F>
-where
-    D: QueryData + 'static,
-    F: QueryFilter + 'static,
-{
-    const ACCESS: AccessList = D::ACCESS;
-    type State = QueryState<D, F>;
+/// What parameters are fetched from.
+pub struct SystemCx<'w, 's> {
+    pub(crate) world: &'w World,
+    pub(super) non_send: Option<&'w NonSendResources>,
+    pub(crate) run: Run,
+    pub(super) first_lane: Lane,
+    /// One per `Commands`; each is only borrowed by its own.
+    pub(super) deferred: &'s [UnsafeCell<Deferred>],
+}
+
+/// Why a parameter is not available.
+#[derive(Debug)]
+pub struct ParamError(String);
+
+impl ParamError {
+    pub(crate) fn missing<T>() -> Self {
+        Self(format!(
+            "`{}` does not exist; was it inserted, and by a system this one is ordered after?",
+            type_name::<T>()
+        ))
+    }
+}
+
+impl fmt::Display for ParamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ParamError {}
+
+impl SystemAccess {
+    /// Initialises a parameter that is part of another.
+    ///
+    /// # Panics
+    ///
+    /// If it conflicts with the parameters initialised before it.
+    pub fn param<P: SystemParam>(&mut self, world: &mut World) -> P::State {
+        init_param::<P>(world, self)
+    }
+}
+
+// SAFETY: declares what the query declares.
+unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Query<'_, '_, D, F> {
+    type State = PreparedQuery<D, F>;
     type Item<'w, 's> = Query<'w, 's, D, F>;
 
-    fn init(_world: &mut World) -> Self::State {
-        QueryState::new()
-    }
-
-    fn refined_access(state: &mut Self::State, cells: &WorldCells<'_>, out: &mut RefinedAccess) {
-        state.refresh(cells.archetypes, cells.reg);
-        for term in D::ACCESS.terms() {
-            out.terms.push(RefinedTerm {
-                key: term.key,
-                write: term.write,
-                archetypes: state.matched().to_vec(),
-            });
-        }
+    fn init(world: &mut World, access: &mut SystemAccess) -> Self::State {
+        let mut query = QueryAccess::default();
+        let state = prepare::<D, F>(world, &mut query);
+        access.add_query(query);
+        state
     }
 
     unsafe fn fetch<'w, 's>(
         state: &'s mut Self::State,
-        cells: &WorldCells<'w>,
-        version: u64,
-    ) -> Self::Item<'w, 's> {
-        let last_seen = state.advance_cursor(version);
-        state.refresh(cells.archetypes, cells.reg);
-        Query {
-            chunks: cells.chunks,
-            archetypes: cells.archetypes,
-            reg: cells.reg,
-            grant: AccessGrant::at_version(D::ACCESS, version),
-            state,
-            last_seen,
-        }
+        cx: &SystemCx<'w, 's>,
+    ) -> Result<Query<'w, 's, D, F>, ParamError> {
+        // SAFETY: the access was declared.
+        Ok(unsafe { state.query(cx.world, cx.run) })
     }
 }
 
-/// Per-system state: defaulted on the system's first run, persisting across
-/// its runs, independent between system instances.
+/// The one entity that matches a query, as a system parameter.
+///
+/// The system fails if there is none, or more than one; ask for
+/// `Option<Single<..>>` if there may be none.
+pub struct Single<'w, D: QueryData, F: QueryFilter = ()> {
+    item: D::Item<'w>,
+    _filter: PhantomData<fn() -> F>,
+}
+
+impl<'w, D: QueryData, F: QueryFilter> Single<'w, D, F> {
+    pub fn into_inner(self) -> D::Item<'w> {
+        self.item
+    }
+}
+
+impl<'w, D: QueryData, F: QueryFilter> Deref for Single<'w, D, F> {
+    type Target = D::Item<'w>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.item
+    }
+}
+
+impl<D: QueryData, F: QueryFilter> DerefMut for Single<'_, D, F> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.item
+    }
+}
+
+// SAFETY: declares what the query declares.
+unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Single<'_, D, F> {
+    type State = PreparedQuery<D, F>;
+    type Item<'w, 's> = Single<'w, D, F>;
+
+    fn init(world: &mut World, access: &mut SystemAccess) -> Self::State {
+        Query::<D, F>::init(world, access)
+    }
+
+    unsafe fn fetch<'w, 's>(
+        state: &'s mut Self::State,
+        cx: &SystemCx<'w, 's>,
+    ) -> Result<Single<'w, D, F>, ParamError> {
+        // SAFETY: passed on from the caller.
+        let single: Option<Self::Item<'w, 's>> = unsafe { Option::<Self>::fetch(state, cx) }?;
+        single.ok_or_else(|| ParamError(format!("no entity matches `{}`", type_name::<Self>())))
+    }
+}
+
+// SAFETY: declares what the query declares.
+unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Option<Single<'_, D, F>> {
+    type State = PreparedQuery<D, F>;
+    type Item<'w, 's> = Option<Single<'w, D, F>>;
+
+    fn init(world: &mut World, access: &mut SystemAccess) -> Self::State {
+        Query::<D, F>::init(world, access)
+    }
+
+    unsafe fn fetch<'w, 's>(
+        state: &'s mut Self::State,
+        cx: &SystemCx<'w, 's>,
+    ) -> Result<Option<Single<'w, D, F>>, ParamError> {
+        // SAFETY: the access was declared.
+        let query: Query<'w, 's, D, F> = unsafe { state.query(cx.world, cx.run) };
+        let mut matches = query.into_iter_mut();
+        let Some(item) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err(ParamError(format!(
+                "more than one entity matches `{}`",
+                type_name::<Self>()
+            )));
+        }
+        Ok(Some(Single {
+            item,
+            _filter: PhantomData,
+        }))
+    }
+}
+
+/// Implements a resource parameter, and `Option` of it.
+macro_rules! resource_param {
+    ($name:ident, $bound:path, $write:expr, |$state:ident, $cx:ident| $fetch:expr) => {
+        // SAFETY: declares the use of `T`.
+        unsafe impl<T: $bound> SystemParam for $name<'_, T> {
+            type State = ResourceId;
+            type Item<'w, 's> = $name<'w, T>;
+
+            fn init(world: &mut World, access: &mut SystemAccess) -> ResourceId {
+                <Option<Self>>::init(world, access)
+            }
+
+            unsafe fn fetch<'w, 's>(
+                state: &'s mut ResourceId,
+                cx: &SystemCx<'w, 's>,
+            ) -> Result<$name<'w, T>, ParamError> {
+                // SAFETY: passed on from the caller.
+                let value: Option<$name<'w, T>> = unsafe { <Option<Self>>::fetch(state, cx) }?;
+                value.ok_or_else(ParamError::missing::<T>)
+            }
+        }
+
+        // SAFETY: declares the use of `T`.
+        unsafe impl<T: $bound> SystemParam for Option<$name<'_, T>> {
+            type State = ResourceId;
+            type Item<'w, 's> = Option<$name<'w, T>>;
+
+            fn init(world: &mut World, access: &mut SystemAccess) -> ResourceId {
+                let id = world.resources.register::<T>();
+                access.add_resource(id, $write);
+                $name::<T>::declare(access);
+                id
+            }
+
+            unsafe fn fetch<'w, 's>(
+                &mut $state: &'s mut ResourceId,
+                $cx: &SystemCx<'w, 's>,
+            ) -> Result<Option<$name<'w, T>>, ParamError> {
+                Ok($fetch)
+            }
+        }
+    };
+}
+
+impl<T> Res<'_, T> {
+    const fn declare(_access: &mut SystemAccess) {}
+}
+
+impl<T> ResMut<'_, T> {
+    const fn declare(_access: &mut SystemAccess) {}
+}
+
+resource_param!(Res, Resource, false, |id, cx| {
+    // SAFETY: the declared read excludes writers.
+    let found = unsafe { cx.world.resources.get::<T>(id) };
+    found.map(|(value, ticks)| Res::new(value, ticks, cx.run))
+});
+
+resource_param!(ResMut, Resource, true, |id, cx| {
+    // SAFETY: the declared write excludes every other use.
+    let found = unsafe { cx.world.resources.get_mut::<T>(id) };
+    found.map(|(value, ticks)| ResMut::new(value, ticks, cx.run))
+});
+
+/// Shared access to a value in [`NonSendResources`], as a system parameter.
+/// It keeps the system on the thread that runs the schedule.
+pub struct NonSend<'w, T>(&'w T);
+
+/// Mutable access to a value in [`NonSendResources`], as a system parameter.
+/// It keeps the system on the thread that runs the schedule.
+pub struct NonSendMut<'w, T>(&'w mut T);
+
+impl<T> NonSend<'_, T> {
+    const fn declare(access: &mut SystemAccess) {
+        access.use_non_send();
+    }
+}
+
+impl<T> NonSendMut<'_, T> {
+    const fn declare(access: &mut SystemAccess) {
+        access.use_non_send();
+    }
+}
+
+impl<T> Deref for NonSend<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0
+    }
+}
+
+impl<T> Deref for NonSendMut<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0
+    }
+}
+
+impl<T> DerefMut for NonSendMut<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0
+    }
+}
+
+/// The bound that non-send values need.
+pub trait Any: 'static {}
+impl<T: 'static> Any for T {}
+
+resource_param!(NonSend, Any, false, |_id, cx| {
+    // SAFETY: the declared read excludes writers.
+    cx.non_send
+        .and_then(|values| unsafe { values.get_unchecked::<T>() })
+        .map(NonSend)
+});
+
+resource_param!(NonSendMut, Any, true, |_id, cx| {
+    // SAFETY: the declared write excludes every other use.
+    cx.non_send
+        .and_then(|values| unsafe { values.get_mut_unchecked::<T>() })
+        .map(NonSendMut)
+});
+
+// SAFETY: touches nothing but its own queue, and entities' ids, which do not
+// change while systems run.
+unsafe impl SystemParam for Commands<'_, '_> {
+    /// Which of the system's `Commands` this is.
+    type State = usize;
+    type Item<'w, 's> = Commands<'w, 's>;
+
+    fn init(_world: &mut World, access: &mut SystemAccess) -> usize {
+        access.add_commands()
+    }
+
+    unsafe fn fetch<'w, 's>(
+        &mut index: &'s mut usize,
+        cx: &SystemCx<'w, 's>,
+    ) -> Result<Commands<'w, 's>, ParamError> {
+        let lane = Lane {
+            index: cx.first_lane.index + index,
+            count: cx.first_lane.count,
+        };
+        // SAFETY: every `Commands` has an index of its own.
+        let deferred = unsafe { &mut *cx.deferred[index].get() };
+        Ok(Commands::reserving(
+            deferred,
+            &cx.world.structure.entities,
+            lane,
+        ))
+    }
+}
+
+/// A value the system keeps between runs, as a system parameter. It starts as
+/// the default.
 pub struct Local<'s, T>(&'s mut T);
 
 impl<T> Deref for Local<'_, T> {
     type Target = T;
 
-    fn deref(&self) -> &Self::Target {
+    fn deref(&self) -> &T {
         self.0
     }
 }
 
 impl<T> DerefMut for Local<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
+    fn deref_mut(&mut self) -> &mut T {
         self.0
     }
 }
 
+// SAFETY: touches only its own state.
 unsafe impl<T: Default + Send + Sync + 'static> SystemParam for Local<'_, T> {
-    const ACCESS: AccessList = AccessList::EMPTY;
     type State = T;
     type Item<'w, 's> = Local<'s, T>;
 
-    fn init(_world: &mut World) -> Self::State {
+    fn init(_world: &mut World, _access: &mut SystemAccess) -> T {
         T::default()
     }
 
     unsafe fn fetch<'w, 's>(
-        state: &'s mut Self::State,
-        _cells: &WorldCells<'w>,
-        _version: u64,
-    ) -> Self::Item<'w, 's> {
-        Local(state)
+        state: &'s mut T,
+        _cx: &SystemCx<'w, 's>,
+    ) -> Result<Local<'s, T>, ParamError> {
+        Ok(Local(state))
     }
 }
 
-/// The reference shapes [`Single`] supports.
-pub trait SingleData {
-    type Target: Component;
-    type Ref<'w>;
-
-    /// Projects the stored reference to the target component.
-    fn target<'w>(r: &'w Self::Ref<'_>) -> &'w Self::Target;
+/// Finds entities by whom they point at, as a system parameter: the children
+/// of a parent, for `Sources<ChildOf>`.
+pub struct Sources<'w, R> {
+    links: &'w Links,
+    _relation: PhantomData<fn() -> R>,
 }
 
-/// The mutable subset of [`SingleData`].
-pub trait SingleDataMut: SingleData {
-    /// Projects the stored reference to the target component, mutably.
-    fn target_mut<'w>(r: &'w mut Self::Ref<'_>) -> &'w mut Self::Target;
-}
+impl<R> Copy for Sources<'_, R> {}
 
-impl<T: Component> SingleData for &T {
-    type Target = T;
-    type Ref<'w> = &'w T;
-
-    fn target<'w>(r: &'w Self::Ref<'_>) -> &'w Self::Target {
-        r
+impl<R> Clone for Sources<'_, R> {
+    fn clone(&self) -> Self {
+        *self
     }
 }
 
-impl<T: Component> SingleData for &mut T {
-    type Target = T;
-    type Ref<'w> = &'w mut T;
-
-    fn target<'w>(r: &'w Self::Ref<'_>) -> &'w Self::Target {
-        r
+impl<'w, R: Relation> Sources<'w, R> {
+    /// The entities whose `R` points at `target`, in no particular order.
+    #[must_use]
+    pub fn of(&self, target: Entity) -> &'w [Entity] {
+        self.links.sources(target)
     }
 }
 
-impl<T: Component> SingleDataMut for &mut T {
-    fn target_mut<'w>(r: &'w mut Self::Ref<'_>) -> &'w mut Self::Target {
-        r
-    }
-}
+// SAFETY: links only change with the structure of the world, which no system
+// changes while others run.
+unsafe impl<R: Relation> SystemParam for Sources<'_, R> {
+    type State = ComponentId;
+    type Item<'w, 's> = Sources<'w, R>;
 
-/// The single entity holding a `T`, as a system parameter.
-///
-/// `Single<&T>` yields shared access and `Single<&mut T>` mutable access,
-/// via `Deref`/`DerefMut`. The world must contain exactly one entity with a
-/// `T` when the system runs; any other count is a panic naming the component.
-/// [`World::insert_singleton`] maintains that contract.
-pub struct Single<'w, D: SingleData> {
-    item: D::Ref<'w>,
-}
-
-impl<D: SingleData> Deref for Single<'_, D> {
-    type Target = D::Target;
-
-    fn deref(&self) -> &Self::Target {
-        D::target(&self.item)
-    }
-}
-
-impl<D: SingleDataMut> DerefMut for Single<'_, D> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        D::target_mut(&mut self.item)
-    }
-}
-
-/// Walks `state`'s matched chunks under a grant minted from `declared`; the
-/// parameter's own declaration, so an under-declared access fails the fetch.
-/// `None` when no entity matches; panics when more than one does.
-fn unique_row<'w, D, F>(
-    state: &mut QueryState<D, F>,
-    cells: &WorldCells<'w>,
-    version: u64,
-    declared: AccessList,
-    name: &str,
-) -> Option<D::Columns<'w>>
-where
-    D: QueryData + 'static,
-    F: QueryFilter + 'static,
-{
-    state.refresh(cells.archetypes, cells.reg);
-    let query: Query<'w, '_, D, F> = Query {
-        chunks: cells.chunks,
-        archetypes: cells.archetypes,
-        reg: cells.reg,
-        grant: AccessGrant::at_version(declared, version),
-        state,
-        last_seen: 0,
-    };
-
-    let mut found = None;
-    let mut count = 0usize;
-    let mut iter = query.chunks();
-    while let Some((columns, len, _mask)) = iter.next_chunk() {
-        count += len;
-        if len == 1 && found.is_none() {
-            found = Some(columns);
-        }
-    }
-    match (found, count) {
-        (Some(columns), 1) => Some(columns),
-        (_, 0) => None,
-        (_, n) => panic!("expected exactly one entity with a '{name}', found {n}"),
-    }
-}
-
-unsafe impl<T: Component> SystemParam for Single<'_, &T> {
-    const ACCESS: AccessList = AccessList::read(T::KEY);
-    type State = QueryState<&'static T>;
-    type Item<'w, 's> = Single<'w, &'w T>;
-
-    fn init(_world: &mut World) -> Self::State {
-        QueryState::new()
-    }
-
-    fn refined_access(state: &mut Self::State, cells: &WorldCells<'_>, out: &mut RefinedAccess) {
-        state.refresh(cells.archetypes, cells.reg);
-        for term in Self::ACCESS.terms() {
-            out.terms.push(RefinedTerm {
-                key: term.key,
-                write: term.write,
-                archetypes: state.matched().to_vec(),
-            });
-        }
+    fn init(world: &mut World, _access: &mut SystemAccess) -> ComponentId {
+        world.structure.register::<R>()
     }
 
     unsafe fn fetch<'w, 's>(
-        state: &'s mut Self::State,
-        cells: &WorldCells<'w>,
-        version: u64,
-    ) -> Self::Item<'w, 's> {
-        let columns = unique_row(
-            state,
-            cells,
-            version,
-            Self::ACCESS,
-            std::any::type_name::<T>(),
-        )
-        .unwrap_or_else(|| {
-            panic!(
-                "expected exactly one entity with a '{}', found none",
-                std::any::type_name::<T>()
-            )
-        });
-        Single { item: &columns[0] }
-    }
-}
-
-unsafe impl<T: Component> SystemParam for Single<'_, &mut T> {
-    const ACCESS: AccessList = AccessList::write(T::KEY);
-    type State = QueryState<&'static mut T>;
-    type Item<'w, 's> = Single<'w, &'w mut T>;
-
-    fn init(_world: &mut World) -> Self::State {
-        QueryState::new()
-    }
-
-    fn refined_access(state: &mut Self::State, cells: &WorldCells<'_>, out: &mut RefinedAccess) {
-        state.refresh(cells.archetypes, cells.reg);
-        for term in Self::ACCESS.terms() {
-            out.terms.push(RefinedTerm {
-                key: term.key,
-                write: term.write,
-                archetypes: state.matched().to_vec(),
-            });
-        }
-    }
-
-    unsafe fn fetch<'w, 's>(
-        state: &'s mut Self::State,
-        cells: &WorldCells<'w>,
-        version: u64,
-    ) -> Self::Item<'w, 's> {
-        let columns = unique_row(
-            state,
-            cells,
-            version,
-            Self::ACCESS,
-            std::any::type_name::<T>(),
-        )
-        .unwrap_or_else(|| {
-            panic!(
-                "expected exactly one entity with a '{}', found none",
-                std::any::type_name::<T>()
-            )
-        });
-        #[allow(clippy::into_iter_without_iter, clippy::explicit_into_iter_loop)]
-        #[allow(
-            clippy::useless_conversion,
-            reason = "into_iter consumes the slice reference, keeping the world lifetime; iter_mut would reborrow locally"
-        )]
-        let row = IntoIterator::into_iter(columns)
-            .next()
-            .expect("exactly one row");
-        Single { item: row }
-    }
-}
-
-unsafe impl<T: Component> SystemParam for Option<Single<'_, &T>> {
-    const ACCESS: AccessList = AccessList::read(T::KEY);
-    type State = QueryState<&'static T>;
-    type Item<'w, 's> = Option<Single<'w, &'w T>>;
-
-    fn init(_world: &mut World) -> Self::State {
-        QueryState::new()
-    }
-
-    fn refined_access(state: &mut Self::State, cells: &WorldCells<'_>, out: &mut RefinedAccess) {
-        state.refresh(cells.archetypes, cells.reg);
-        for term in Self::ACCESS.terms() {
-            out.terms.push(RefinedTerm {
-                key: term.key,
-                write: term.write,
-                archetypes: state.matched().to_vec(),
-            });
-        }
-    }
-
-    unsafe fn fetch<'w, 's>(
-        state: &'s mut Self::State,
-        cells: &WorldCells<'w>,
-        version: u64,
-    ) -> Self::Item<'w, 's> {
-        let columns = unique_row(
-            state,
-            cells,
-            version,
-            Self::ACCESS,
-            std::any::type_name::<T>(),
-        )?;
-        Some(Single { item: &columns[0] })
-    }
-}
-
-unsafe impl<T: Component> SystemParam for Option<Single<'_, &mut T>> {
-    const ACCESS: AccessList = AccessList::write(T::KEY);
-    type State = QueryState<&'static mut T>;
-    type Item<'w, 's> = Option<Single<'w, &'w mut T>>;
-
-    fn init(_world: &mut World) -> Self::State {
-        QueryState::new()
-    }
-
-    fn refined_access(state: &mut Self::State, cells: &WorldCells<'_>, out: &mut RefinedAccess) {
-        state.refresh(cells.archetypes, cells.reg);
-        for term in Self::ACCESS.terms() {
-            out.terms.push(RefinedTerm {
-                key: term.key,
-                write: term.write,
-                archetypes: state.matched().to_vec(),
-            });
-        }
-    }
-
-    unsafe fn fetch<'w, 's>(
-        state: &'s mut Self::State,
-        cells: &WorldCells<'w>,
-        version: u64,
-    ) -> Self::Item<'w, 's> {
-        let columns = unique_row(
-            state,
-            cells,
-            version,
-            Self::ACCESS,
-            std::any::type_name::<T>(),
-        )?;
-        #[allow(
-            clippy::useless_conversion,
-            reason = "into_iter consumes the slice reference, keeping the world lifetime"
-        )]
-        let row = IntoIterator::into_iter(columns).next().expect("unique row");
-        Some(Single { item: row })
-    }
-}
-
-/// Deferred world mutations, applied after the system runs.
-///
-/// A system's world view is shared, so it cannot change world structure
-/// directly. `Commands` queues the mutations; they apply in queue order when
-/// the system returns successfully, before the next system runs. A system
-/// that returns an error has no effects: its queue is dropped.
-///
-/// Spawned entities get their id immediately (reserved, alive once the
-/// commands apply). A system takes at most one `Commands`; a second one
-/// panics at apply time with a stale-reservation report.
-pub struct Commands<'s> {
-    queue: &'s mut CommandQueue,
-}
-
-/// One queued world mutation.
-enum Command {
-    Spawn {
-        entity: Entity,
-        bundle: Box<dyn AnyBundle>,
-    },
-    Despawn {
-        entity: Entity,
-    },
-    Insert {
-        entity: Entity,
-        value: Box<dyn AnyComponent>,
-    },
-    Remove {
-        entity: Entity,
-        remove: fn(&mut World, Entity),
-    },
-    InsertSingleton {
-        value: Box<dyn AnyComponent>,
-    },
-    RemoveSingleton {
-        remove: fn(&mut World),
-    },
-}
-
-/// Type-erased bundle payload of a queued spawn.
-trait AnyBundle: Send {
-    fn spawn_reserved(self: Box<Self>, world: &mut World, entity: Entity);
-}
-
-impl<B: crate::Bundle + Send + 'static> AnyBundle for B {
-    fn spawn_reserved(self: Box<Self>, world: &mut World, entity: Entity) {
-        world.spawn_reserved(entity, *self);
-    }
-}
-
-/// Type-erased component payload of a queued insert.
-trait AnyComponent: Send {
-    fn insert_into(self: Box<Self>, world: &mut World, entity: Entity);
-    fn insert_singleton_into(self: Box<Self>, world: &mut World);
-}
-
-impl<T: Component + Send> AnyComponent for T {
-    fn insert_into(self: Box<Self>, world: &mut World, entity: Entity) {
-        world.insert(entity, *self);
-    }
-
-    fn insert_singleton_into(self: Box<Self>, world: &mut World) {
-        world.insert_singleton(*self);
-    }
-}
-
-/// Queued world mutations of one system, with its entity reservations.
-#[derive(Default)]
-pub struct CommandQueue {
-    commands: Vec<Command>,
-    /// Predicted allocations, oldest last; refreshed at every fetch.
-    predicted: Vec<Entity>,
-    /// First fresh index past the allocator's slots at fetch time.
-    fresh: u32,
-}
-
-impl CommandQueue {
-    fn reserve(&mut self) -> Entity {
-        self.predicted.pop().unwrap_or_else(|| {
-            let entity = Entity::fresh(self.fresh);
-            self.fresh += 1;
-            entity
+        &mut id: &'s mut ComponentId,
+        cx: &SystemCx<'w, 's>,
+    ) -> Result<Sources<'w, R>, ParamError> {
+        Ok(Sources {
+            links: cx.world.structure.links(id).expect("a relation"),
+            _relation: PhantomData,
         })
     }
 }
 
-impl Commands<'_> {
-    /// Spawns an entity with the bundle's components, returning its id.
-    ///
-    /// The id is usable immediately, for instance in further commands, but
-    /// the entity is alive only once the commands apply.
-    pub fn spawn<B: crate::Bundle + Send + 'static>(&mut self, bundle: B) -> Entity {
-        let entity = self.queue.reserve();
-        self.queue.commands.push(Command::Spawn {
-            entity,
-            bundle: Box::new(bundle),
-        });
-        entity
-    }
+// SAFETY: declares a read of the whole world.
+unsafe impl SystemParam for &World {
+    type State = ();
+    type Item<'w, 's> = &'w World;
 
-    /// Despawns `entity`, dropping all of its components.
-    pub fn despawn(&mut self, entity: Entity) {
-        self.queue.commands.push(Command::Despawn { entity });
-    }
-
-    /// Adds `value` to `entity`, or replaces the entity's existing `T`.
-    pub fn insert<T: Component + Send>(&mut self, entity: Entity, value: T) {
-        self.queue.commands.push(Command::Insert {
-            entity,
-            value: Box::new(value),
-        });
-    }
-
-    /// Takes `T` off `entity`, dropping it.
-    pub fn remove<T: Component>(&mut self, entity: Entity) {
-        fn remove<T: Component>(world: &mut World, entity: Entity) {
-            world.remove::<T>(entity);
-        }
-        self.queue.commands.push(Command::Remove {
-            entity,
-            remove: remove::<T>,
-        });
-    }
-
-    /// Spawns or replaces the world's single `T`.
-    pub fn insert_singleton<T: Component + Send>(&mut self, value: T) {
-        self.queue.commands.push(Command::InsertSingleton {
-            value: Box::new(value),
-        });
-    }
-
-    /// Removes the world's single `T`, despawning its entity.
-    pub fn remove_singleton<T: Component>(&mut self) {
-        fn remove<T: Component>(world: &mut World) {
-            world.remove_singleton::<T>();
-        }
-        self.queue.commands.push(Command::RemoveSingleton {
-            remove: remove::<T>,
-        });
-    }
-}
-
-unsafe impl SystemParam for Commands<'_> {
-    const ACCESS: AccessList = AccessList::EMPTY;
-    type State = CommandQueue;
-    type Item<'w, 's> = Commands<'s>;
-
-    fn init(_world: &mut World) -> Self::State {
-        CommandQueue::default()
+    fn init(_world: &mut World, access: &mut SystemAccess) {
+        access.read_world();
     }
 
     unsafe fn fetch<'w, 's>(
-        state: &'s mut Self::State,
-        cells: &WorldCells<'w>,
-        _version: u64,
-    ) -> Self::Item<'w, 's> {
-        let (predicted, fresh) = cells.entities.reservation_snapshot();
-        state.predicted = predicted;
-        state.fresh = fresh;
-        Commands { queue: state }
-    }
-
-    fn apply(state: &mut Self::State, world: &mut World) {
-        for command in state.commands.drain(..) {
-            match command {
-                Command::Spawn { entity, bundle } => bundle.spawn_reserved(world, entity),
-                Command::Despawn { entity } => {
-                    world.despawn(entity);
-                }
-                Command::Insert { entity, value } => value.insert_into(world, entity),
-                Command::Remove { entity, remove } => remove(world, entity),
-                Command::InsertSingleton { value } => value.insert_singleton_into(world),
-                Command::RemoveSingleton { remove } => remove(world),
-            }
-        }
-    }
-
-    fn discard(state: &mut Self::State) {
-        state.commands.clear();
+        (): &'s mut (),
+        cx: &SystemCx<'w, 's>,
+    ) -> Result<&'w World, ParamError> {
+        Ok(cx.world)
     }
 }
 
-// Tuples of parameters are themselves parameters, so related requests can be
-// grouped and destructured: `fn sys(gpu: (Single<&Device>, Single<&Swapchain>))`.
-// SAFETY: the tuple's ACCESS is the concatenation of its members', so it
-// declares exactly what the members fetch.
-macro_rules! tuple_system_param {
-    ($(($p:ident, $s:ident)),+) => {
-        unsafe impl<$($p: SystemParam),+> SystemParam for ($($p,)+) {
-            const ACCESS: AccessList = {
-                let list = AccessList::EMPTY;
-                $( let list = list.concat($p::ACCESS); )+
-                list
-            };
-            type State = ($($p::State,)+);
-            type Item<'w, 's> = ($($p::Item<'w, 's>,)+);
+macro_rules! tuple_param {
+    ($($p:ident $i:tt),*) => {
+        // SAFETY: every element declares for itself.
+        #[allow(unused_variables, clippy::unused_unit, reason = "the empty tuple")]
+        unsafe impl<$($p: SystemParam),*> SystemParam for ($($p,)*) {
+            type State = ($($p::State,)*);
+            type Item<'w, 's> = ($($p::Item<'w, 's>,)*);
 
-            fn init(world: &mut World) -> Self::State {
-                ($($p::init(world),)+)
+            fn init(world: &mut World, access: &mut SystemAccess) -> Self::State {
+                ($(access.param::<$p>(world),)*)
             }
 
-            #[allow(non_snake_case)]
             unsafe fn fetch<'w, 's>(
                 state: &'s mut Self::State,
-                cells: &WorldCells<'w>,
-                version: u64,
-            ) -> Self::Item<'w, 's> {
-                let ($($s,)+) = state;
-                ($( unsafe { $p::fetch($s, cells, version) },)+)
-            }
-
-            #[allow(non_snake_case)]
-            fn apply(state: &mut Self::State, world: &mut World) {
-                let ($($s,)+) = state;
-                $( $p::apply($s, world); )+
-            }
-
-            #[allow(non_snake_case)]
-            fn refined_access(state: &mut Self::State, cells: &WorldCells<'_>, out: &mut RefinedAccess) {
-                let ($($s,)+) = state;
-                $( $p::refined_access($s, cells, out); )+
+                cx: &SystemCx<'w, 's>,
+            ) -> Result<Self::Item<'w, 's>, ParamError> {
+                // SAFETY: passed on from the caller.
+                Ok(($(unsafe { $p::fetch(&mut state.$i, cx) }?,)*))
             }
         }
     };
 }
+for_each_tuple!(tuple_param, unit);
 
-tuple_system_param!((P1, s1));
-tuple_system_param!((P1, s1), (P2, s2));
-tuple_system_param!((P1, s1), (P2, s2), (P3, s3));
-tuple_system_param!((P1, s1), (P2, s2), (P3, s3), (P4, s4));
-tuple_system_param!((P1, s1), (P2, s2), (P3, s3), (P4, s4), (P5, s5));
-tuple_system_param!((P1, s1), (P2, s2), (P3, s3), (P4, s4), (P5, s5), (P6, s6));
-tuple_system_param!(
-    (P1, s1),
-    (P2, s2),
-    (P3, s3),
-    (P4, s4),
-    (P5, s5),
-    (P6, s6),
-    (P7, s7)
-);
-tuple_system_param!(
-    (P1, s1),
-    (P2, s2),
-    (P3, s3),
-    (P4, s4),
-    (P5, s5),
-    (P6, s6),
-    (P7, s7),
-    (P8, s8)
-);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::component::{Component, ComponentKey};
-    use crate::{IntoSystem, Local, Query, System, World};
-
-    macro_rules! component {
-        ($name:ident) => {
-            impl Component for $name {
-                const KEY: ComponentKey =
-                    ComponentKey::from_path(concat!("system::param::tests::", stringify!($name)));
-            }
-        };
-    }
-
-    #[derive(Copy, Clone, PartialEq, Debug)]
-    struct Time(u64);
-    component!(Time);
-    #[derive(Copy, Clone, PartialEq, Debug)]
-    struct A(u64);
-    component!(A);
-
-    // ------------------------------------------------------------- world API
-
-    #[test]
-    fn insert_singleton_spawns_once_and_replaces_after() {
-        let mut world = World::new();
-        let first = world.insert_singleton(Time(1));
-        assert_eq!(world.singleton::<Time>(), Some(&Time(1)));
-
-        let second = world.insert_singleton(Time(2));
-        assert_eq!(first, second, "one entity carries the singleton");
-        assert_eq!(world.singleton::<Time>(), Some(&Time(2)));
-        assert_eq!(world.len(), 1);
-    }
-
-    #[test]
-    fn singleton_accessors_on_an_absent_component_are_none() {
-        let mut world = World::new();
-        assert_eq!(world.singleton::<Time>(), None);
-        assert_eq!(world.singleton_mut::<Time>(), None);
-    }
-
-    #[test]
-    fn singleton_mut_writes_are_visible() {
-        let mut world = World::new();
-        world.insert_singleton(Time(5));
-        world.singleton_mut::<Time>().unwrap().0 = 6;
-        assert_eq!(world.singleton::<Time>(), Some(&Time(6)));
-    }
-
-    // ---------------------------------------------------------- Single param
-
-    #[test]
-    fn single_reads_the_singleton() {
-        fn scaled(time: Single<&Time>, query: Query<&mut A>) {
-            let dt = time.0;
-            query.for_each(|a| a.0 *= dt);
-        }
-        let mut world = World::new();
-        world.insert_singleton(Time(3));
-        let e = world.spawn((A(7),));
-        let mut system = scaled.into_system();
-        world.run(&mut system);
-        assert_eq!(world.get::<A>(e), Some(&A(21)));
-    }
-
-    #[test]
-    fn single_mut_writes_the_singleton() {
-        fn tick(mut time: Single<&mut Time>) {
-            time.0 += 1;
-        }
-        let mut world = World::new();
-        world.insert_singleton(Time(10));
-        let mut system = tick.into_system();
-        world.run(&mut system);
-        world.run(&mut system);
-        assert_eq!(world.singleton::<Time>(), Some(&Time(12)));
-    }
-
-    #[test]
-    fn single_finds_a_manually_spawned_unique_component() {
-        // Uniqueness is what Single requires, not that insert_singleton was used.
-        fn read(time: Single<&Time>, query: Query<&mut A>) {
-            let t = time.0;
-            query.for_each(|a| a.0 = t);
-        }
-        let mut world = World::new();
-        world.spawn((Time(9), A(0))); // singleton living on a composite entity
-        let probe = world.spawn((A(0),));
-        let mut system = read.into_system();
-        world.run(&mut system);
-        assert_eq!(world.get::<A>(probe), Some(&A(9)));
-    }
-
-    #[test]
-    fn optional_single_is_none_when_absent_and_some_when_present() {
-        fn reads(time: Option<Single<&Time>>, mut out: Single<&mut A>) {
-            out.0 = time.map_or(999, |t| t.0);
-        }
-        let mut world = World::new();
-        world.insert_singleton(A(0));
-        let mut system = reads.into_system();
-        world.run(&mut system);
-        assert_eq!(world.singleton::<A>().unwrap().0, 999, "absent → None");
-
-        world.insert_singleton(Time(7));
-        world.run(&mut system);
-        assert_eq!(world.singleton::<A>().unwrap().0, 7, "present → Some");
-    }
-
-    #[test]
-    #[should_panic(expected = "exactly one")]
-    fn single_panics_when_the_component_is_absent() {
-        fn wants(_time: Single<&Time>) {}
-        let mut world = World::new();
-        wants.into_system().run(&mut world);
-    }
-
-    #[test]
-    #[should_panic(expected = "exactly one")]
-    fn single_panics_when_the_component_is_duplicated() {
-        fn wants(_time: Single<&Time>) {}
-        let mut world = World::new();
-        world.spawn((Time(1),));
-        world.spawn((Time(2),));
-        wants.into_system().run(&mut world);
-    }
-
-    #[test]
-    #[should_panic(expected = "exactly one")]
-    fn single_panics_when_duplicates_span_archetypes() {
-        fn wants(_time: Single<&Time>) {}
-        let mut world = World::new();
-        world.spawn((Time(1),));
-        world.spawn((Time(2), A(0))); // a second Time in a different archetype
-        wants.into_system().run(&mut world);
-    }
-
-    #[test]
-    fn single_declares_access_and_conflicts_are_caught() {
-        // read-only Single alongside a query of the same component is fine
-        fn peaceful(_time: Single<&Time>, _also: Query<&Time>) {}
-        let mut world = World::new();
-        world.insert_singleton(Time(0));
-        peaceful.into_system().run(&mut world);
-        // (&mut Single + Query of same component is a compile error; pinned
-        // in the compile-fail doctests on World::run's docs.)
-    }
-
-    #[test]
-    fn changed_singleton_is_observable() {
-        use crate::Changed;
-        fn bump(mut time: Single<&mut Time>) {
-            time.0 += 1;
-        }
-        fn watch(changed: Query<&Time, Changed<Time>>, out: Query<&mut A>, mut seen: Local<u64>) {
-            let mut n = 0;
-            changed.for_each(|_| n += 1);
-            *seen += n;
-            let seen = *seen;
-            out.for_each(|a| a.0 = seen);
-        }
-        let mut world = World::new();
-        world.insert_singleton(Time(0));
-        let probe = world.spawn((A(0),));
-        let mut b = bump.into_system();
-        let mut w = watch.into_system();
-        world.run(&mut w); // sees the insert
-        world.run(&mut b); // writes through Single<&mut _>
-        world.run(&mut w); // must observe the singleton write
-        assert_eq!(world.get::<A>(probe), Some(&A(2)));
-    }
+/// Parameters that conflict with each other, used one at a time.
+///
+/// ```
+/// use flux_ecs::{Component, ParamSet, Query, World};
+///
+/// #[derive(Component)]
+/// struct Health(i32);
+///
+/// fn share_pain(mut healths: ParamSet<(Query<&Health>, Query<&mut Health>)>) {
+///     let lowest = healths.p0().iter().map(|health| health.0).min().unwrap_or(0);
+///     for health in &mut healths.p1() {
+///         health.0 = lowest;
+///     }
+/// }
+/// # World::new().run_system(share_pain).unwrap();
+/// ```
+pub struct ParamSet<'w, 's, P: SystemParam> {
+    state: &'s mut P::State,
+    cx: SystemCx<'w, 's>,
 }
+
+macro_rules! param_set {
+    ($($p:ident $i:tt $method:ident),*) => {
+        // SAFETY: every element declares for itself. They are not checked
+        // against each other, because only one is fetched at a time.
+        unsafe impl<$($p: SystemParam),*> SystemParam for ParamSet<'_, '_, ($($p,)*)> {
+            type State = ($($p::State,)*);
+            type Item<'w, 's> = ParamSet<'w, 's, ($($p,)*)>;
+
+            fn init(world: &mut World, access: &mut SystemAccess) -> Self::State {
+                let mut all = access.nested();
+                let state = ($({
+                    let mut own = all.nested();
+                    let state = $p::init(world, &mut own);
+                    all.merge(&own);
+                    state
+                },)*);
+                *access = all;
+                state
+            }
+
+            unsafe fn fetch<'w, 's>(
+                state: &'s mut Self::State,
+                cx: &SystemCx<'w, 's>,
+            ) -> Result<Self::Item<'w, 's>, ParamError> {
+                Ok(ParamSet { state, cx: SystemCx { ..*cx } })
+            }
+        }
+
+        impl<'w, $($p: SystemParam),*> ParamSet<'w, '_, ($($p,)*)> {
+            $(
+                /// One of the parameters, in the place of all others.
+                ///
+                /// # Panics
+                ///
+                /// If it is not available, such as a missing resource.
+                pub fn $method(&mut self) -> $p::Item<'_, '_> {
+                    // SAFETY: the item borrows the set mutably, so no other
+                    // element is in use.
+                    let item = unsafe { $p::fetch(&mut self.state.$i, &self.cx) };
+                    item.unwrap_or_else(|error| panic!("{error}"))
+                }
+            )*
+        }
+    };
+}
+param_set!(A 0 p0, B 1 p1);
+param_set!(A 0 p0, B 1 p1, C 2 p2);
+param_set!(A 0 p0, B 1 p1, C 2 p2, D 3 p3);

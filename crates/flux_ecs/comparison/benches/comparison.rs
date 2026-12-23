@@ -9,6 +9,11 @@ use flux_ecs_comparison::engines::{
 use std::hint::black_box;
 use std::time::Duration;
 
+/// glibc adapts to the allocations it has seen, which favours whichever
+/// engine runs last. This allocator treats all alike.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const ENTITIES: usize = 10_000;
 /// Enough bodies to leave every cache level but the last.
 const MANY: usize = 200_000;

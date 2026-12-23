@@ -1,218 +1,264 @@
-use crate::query::data::ChunkView;
-use crate::registry::Registry;
-use crate::{Component, ComponentId};
+use super::term::{Row, TableView, Term, Values};
+use crate::access::QueryAccess;
+use crate::component::{Component, ComponentId, Storage, Writes};
+use crate::storage::Table;
+use crate::structure::Structure;
 use std::marker::PhantomData;
 
-/// A structural condition on which archetypes a query visits.
+/// Which entities a query leaves out.
 ///
-/// Filters narrow matching only: they fetch nothing and declare no access.
-/// The unit filter `()` passes everything; tuples of filters require every
-/// member to pass.
+/// [`With`], [`Without`], [`Added`], [`Changed`], [`MaybeChanged`], a tuple of
+/// filters that must all pass, or [`Or`] of which one must.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a query filter",
-    note = "filters are `With<T>`, `Without<T>`, `Changed<T>`, `Added<T>`, `()`, or a tuple of filters"
+    note = "filters are `With<T>`, `Without<T>`, `Added<T>`, `Changed<T>`, `MaybeChanged<T>`, `Or<(..)>`, or a tuple of these"
 )]
-pub trait QueryFilter {
-    /// Whether an archetype with this signature passes.
-    fn filter_matches(signature: &[ComponentId], reg: &Registry) -> bool;
+pub trait QueryFilter: Term {}
 
-    #[allow(unused_variables)]
-    #[must_use]
-    fn keep_chunk(view: &ChunkView<'_>, last_seen: u64) -> bool {
-        true
-    }
-}
-
-impl QueryFilter for () {
-    fn filter_matches(_signature: &[ComponentId], _reg: &Registry) -> bool {
-        true
-    }
-}
-
-/// Passes archetypes that have a `T` component.
-///
-/// An archetype can only have a component the world has seen, so `With` of a
-/// type never spawned or inserted anywhere passes nothing.
+/// Passes entities that have a `T`.
 pub struct With<T>(PhantomData<fn() -> T>);
 
-impl<T: Component> QueryFilter for With<T> {
-    fn filter_matches(signature: &[ComponentId], reg: &Registry) -> bool {
-        let Some(id) = reg.lookup(T::KEY) else {
-            return false;
-        };
-        signature.binary_search(&id).is_ok()
+// SAFETY: touches only which entities have a `T`, which does not change
+// while systems run.
+unsafe impl<T: Component> Term for With<T> {
+    const SELECTS_ROWS: bool = <&T as Term>::SELECTS_ROWS;
+    type State = ComponentId;
+    type Plan = usize;
+    type Columns<'w> = Values<'w, T>;
+
+    fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
+        let id = structure.register::<T>();
+        if T::STORAGE == Storage::Table {
+            access.require(id);
+        }
+        id
+    }
+
+    fn plan(id: &ComponentId, table: &Table) -> Option<usize> {
+        <&T>::plan(id, table)
+    }
+
+    #[inline]
+    unsafe fn bind<'w>(id: &ComponentId, plan: usize, view: TableView<'w>) -> Values<'w, T> {
+        // SAFETY: passed on from the caller.
+        unsafe { <&T>::bind(id, plan, view) }
+    }
+
+    #[inline]
+    fn selects(values: &Values<'_, T>, row: Row) -> bool {
+        <&T>::selects(values, row)
+    }
+
+    fn sparse(id: &ComponentId, out: &mut Vec<ComponentId>) {
+        <&T>::sparse(id, out);
     }
 }
 
-/// Passes archetypes that do not have a `T` component.
-///
-/// A type the world has never seen is absent everywhere, so `Without` of it
-/// passes everything.
+impl<T: Component> QueryFilter for With<T> {}
+
+/// Passes entities that do not have a `T`.
 pub struct Without<T>(PhantomData<fn() -> T>);
 
-impl<T: Component> QueryFilter for Without<T> {
-    fn filter_matches(signature: &[ComponentId], reg: &Registry) -> bool {
-        let Some(id) = reg.lookup(T::KEY) else {
-            return true;
-        };
-        signature.binary_search(&id).is_err()
+// SAFETY: as for `With`.
+unsafe impl<T: Component> Term for Without<T> {
+    const SELECTS_ROWS: bool = <&T as Term>::SELECTS_ROWS;
+    type State = ComponentId;
+    type Plan = ();
+    /// Set for sparse components.
+    type Columns<'w> = Option<Values<'w, T>>;
+
+    fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
+        let id = structure.register::<T>();
+        if T::STORAGE == Storage::Table {
+            access.exclude(id);
+        }
+        id
+    }
+
+    fn plan(&id: &ComponentId, table: &Table) -> Option<()> {
+        (!table.has(id)).then_some(())
+    }
+
+    #[inline]
+    unsafe fn bind<'w>(&id: &ComponentId, (): (), view: TableView<'w>) -> Self::Columns<'w> {
+        match T::STORAGE {
+            Storage::Table => None,
+            // SAFETY: 0 is the plan of every sparse component.
+            Storage::Sparse => Some(unsafe { Values::bind(id, 0, view) }),
+        }
+    }
+
+    #[inline]
+    fn selects(values: &Option<Values<'_, T>>, row: Row) -> bool {
+        values.is_none_or(|values| values.row(row).is_none())
     }
 }
 
-macro_rules! tuple_query_filter {
-    ($($t:ident),+) => {
-        impl<$($t: QueryFilter),+> QueryFilter for ($($t,)+) {
-            fn filter_matches(signature: &[ComponentId], reg: &Registry) -> bool {
-                $($t::filter_matches(signature, reg))&&+
+impl<T: Component> QueryFilter for Without<T> {}
+
+/// Declares the filters that look at a column's ticks. They read the ticks a
+/// writer stamps, so they count as reading the component.
+macro_rules! tick_filter {
+    (
+        $(#[$doc:meta])*
+        $name:ident where $bound:ident;
+        block: $block:expr;
+        rows: $selects_rows:expr, $row:expr;
+    ) => {
+        $(#[$doc])*
+        pub struct $name<T: Component<Writes: $bound>>(PhantomData<fn() -> T>);
+
+        // SAFETY: declares a read of `T`, and reads its ticks.
+        unsafe impl<T: Component<Writes: $bound>> Term for $name<T> {
+            const SELECTS_ROWS: bool = $selects_rows || <&T as Term>::SELECTS_ROWS;
+            const SELECTS_BLOCKS: bool = matches!(T::STORAGE, Storage::Table);
+            type State = ComponentId;
+            type Plan = usize;
+            type Columns<'w> = Values<'w, T>;
+
+            fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
+                <&T>::init(structure, access)
             }
 
-            fn keep_chunk(view: &ChunkView<'_>, last_seen: u64) -> bool {
-                $($t::keep_chunk(view, last_seen))&&+
+            fn plan(id: &ComponentId, table: &Table) -> Option<usize> {
+                <&T>::plan(id, table)
+            }
+
+            #[inline]
+            unsafe fn bind<'w>(id: &ComponentId, plan: usize, view: TableView<'w>) -> Values<'w, T> {
+                // SAFETY: passed on from the caller.
+                unsafe { <&T>::bind(id, plan, view) }
+            }
+
+            #[inline]
+            fn selects_block(values: &Values<'_, T>, block: usize) -> bool {
+                T::STORAGE == Storage::Sparse
+                    || $block(&values.column.blocks()[block]) > values.run.last
+            }
+
+            #[inline]
+            fn selects(values: &Values<'_, T>, row: Row) -> bool {
+                values.row(row).is_some_and(|row| $row(values, row))
+            }
+
+            fn sparse(id: &ComponentId, out: &mut Vec<ComponentId>) {
+                <&T>::sparse(id, out);
             }
         }
+
+        impl<T: Component<Writes: $bound>> QueryFilter for $name<T> {}
     };
 }
 
-tuple_query_filter!(T1);
-tuple_query_filter!(T1, T2);
-tuple_query_filter!(T1, T2, T3);
-tuple_query_filter!(T1, T2, T3, T4);
-tuple_query_filter!(T1, T2, T3, T4, T5);
-tuple_query_filter!(T1, T2, T3, T4, T5, T6);
-tuple_query_filter!(T1, T2, T3, T4, T5, T6, T7);
-tuple_query_filter!(T1, T2, T3, T4, T5, T6, T7, T8);
+tick_filter! {
+    /// Passes entities that received their `T` since the query's last run.
+    ///
+    /// Only for components that are [`Tracked`](crate::Tracked): declare them
+    /// with `#[component(tracked)]`.
+    Added where TracksRows;
+    block: crate::tick::Ticks::added;
+    rows: true, |values: &Values<'_, T>, row| {
+        values.column.ticks(row).added() > values.run.last
+    };
+}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::World;
-    use crate::component::{Component, ComponentKey, StorageClass};
-    use crate::query::state::QueryState;
+tick_filter! {
+    /// Passes entities whose `T` was added or written since the query's last
+    /// run.
+    ///
+    /// Only for components that are [`Tracked`](crate::Tracked): declare them
+    /// with `#[component(tracked)]`. For others there is [`MaybeChanged`].
+    Changed where TracksRows;
+    block: crate::tick::Ticks::changed;
+    rows: true, |values: &Values<'_, T>, row| {
+        values.column.ticks(row).changed() > values.run.last
+    };
+}
 
-    macro_rules! component {
-        ($name:ident) => {
-            impl Component for $name {
-                const KEY: ComponentKey =
-                    ComponentKey::from_path(concat!("query::filter::tests::", stringify!($name)));
+tick_filter! {
+    /// Passes every entity whose `T` changed since the query's last run, and
+    /// possibly some neighbours whose did not.
+    ///
+    /// Changes are recorded for blocks of consecutive entities, and mutable
+    /// access counts as a change. Good for skipping work, such as uploading
+    /// data that nobody touched, when doing some of it in vain is harmless.
+    MaybeChanged where Writes;
+    block: crate::tick::Ticks::changed;
+    rows: false, |values: &Values<'_, T>, row| {
+        T::STORAGE == Storage::Table || values.column.ticks(row).changed() > values.run.last
+    };
+}
+
+/// A way of writing that records changes per entity.
+#[diagnostic::on_unimplemented(
+    message = "changes to this component are not tracked per entity",
+    note = "declare it with `#[component(tracked)]`, or use the coarser `MaybeChanged`"
+)]
+pub trait TracksRows: Writes {}
+
+impl TracksRows for crate::component::Tracked {}
+impl TracksRows for crate::component::Immutable {}
+
+/// Passes entities that pass at least one filter of a tuple.
+pub struct Or<F>(PhantomData<fn() -> F>);
+
+macro_rules! or_filter {
+    ($($t:ident $i:tt),*) => {
+        // SAFETY: every element declares for itself, but none limits the
+        // query as a whole. An element without a plan is never consulted.
+        unsafe impl<$($t: QueryFilter),*> Term for Or<($($t,)*)> {
+            // A table may match through one element while its entities are
+            // told apart by another.
+            const SELECTS_ROWS: bool = true;
+            const SELECTS_BLOCKS: bool = false $(|| $t::SELECTS_BLOCKS)*;
+            type State = ($($t::State,)*);
+            type Plan = ($(Option<$t::Plan>,)*);
+            type Columns<'w> = ($(Option<$t::Columns<'w>>,)*);
+
+            fn init(structure: &mut Structure, access: &mut QueryAccess) -> Self::State {
+                let mut inner = QueryAccess::default();
+                let state = ($($t::init(structure, &mut inner),)*);
+                access.touch_like(&inner);
+                state
             }
-        };
-    }
 
-    #[derive(Copy, Clone, PartialEq, Debug)]
-    struct A(u64);
-    component!(A);
-    #[derive(Copy, Clone, PartialEq, Debug)]
-    struct B(u16);
-    component!(B);
-    struct Frozen;
-    impl Component for Frozen {
-        const KEY: ComponentKey = ComponentKey::from_path("query::filter::tests::Frozen");
-        const STORAGE: StorageClass = StorageClass::Tag;
-    }
-    #[derive(Copy, Clone)]
-    struct NeverSpawned(#[allow(dead_code)] u8);
-    component!(NeverSpawned);
+            fn plan(state: &Self::State, table: &Table) -> Option<Self::Plan> {
+                let plan = ($($t::plan(&state.$i, table),)*);
+                (false $(|| plan.$i.is_some())*).then_some(plan)
+            }
 
-    fn world() -> World {
-        // {A}, {A, B}, {A, Frozen}: one entity each, A payloads 1, 2, 4.
-        let mut w = World::new();
-        w.spawn((A(1),));
-        w.spawn((A(2), B(0)));
-        w.spawn((A(4), Frozen));
-        w
-    }
+            #[inline]
+            unsafe fn bind<'w>(
+                state: &Self::State,
+                plan: Self::Plan,
+                view: TableView<'w>,
+            ) -> Self::Columns<'w> {
+                // SAFETY: passed on from the caller.
+                ($(plan.$i.map(|plan| unsafe { $t::bind(&state.$i, plan, view) }),)*)
+            }
 
-    fn a_sum<F: QueryFilter>(w: &mut World) -> u64 {
-        let mut state = QueryState::<&A, F>::new();
-        w.query(&mut state)
-            .chunks()
-            .map(|a| a.iter().map(|v| v.0).sum::<u64>())
-            .sum()
-    }
+            #[inline]
+            fn selects_block(columns: &Self::Columns<'_>, block: usize) -> bool {
+                false $(|| columns.$i.is_some_and(|columns| $t::selects_block(&columns, block)))*
+            }
 
-    // -------------------------------------------------------------- predicates
-
-    #[test]
-    fn unit_filter_passes_everything() {
-        assert_eq!(a_sum::<()>(&mut world()), 7);
-    }
-
-    #[test]
-    fn with_requires_the_component() {
-        assert_eq!(a_sum::<With<B>>(&mut world()), 2);
-        assert_eq!(
-            a_sum::<With<Frozen>>(&mut world()),
-            4,
-            "tag components filter too"
-        );
-    }
-
-    #[test]
-    fn without_rejects_the_component() {
-        assert_eq!(a_sum::<Without<B>>(&mut world()), 5);
-        assert_eq!(a_sum::<Without<Frozen>>(&mut world()), 3);
-    }
-
-    #[test]
-    fn without_an_unknown_component_rejects_nothing() {
-        assert_eq!(a_sum::<Without<NeverSpawned>>(&mut world()), 7);
-        let mut w = world();
-        let before = {
-            let mut state = QueryState::<&A, Without<NeverSpawned>>::new();
-            let _ = w.query(&mut state);
-            // filtering must not register the type as a side effect
-            w.query(&mut QueryState::<&A>::new()).chunks().count()
-        };
-        assert!(before > 0);
-    }
-
-    #[test]
-    fn with_an_unknown_component_rejects_everything() {
-        assert_eq!(a_sum::<With<NeverSpawned>>(&mut world()), 0);
-    }
-
-    #[test]
-    fn tuple_filters_require_every_member() {
-        assert_eq!(a_sum::<(Without<B>, Without<Frozen>)>(&mut world()), 1);
-        assert_eq!(a_sum::<(With<B>, Without<Frozen>)>(&mut world()), 2);
-        assert_eq!(
-            a_sum::<(With<B>, With<Frozen>)>(&mut world()),
-            0,
-            "no archetype has both"
-        );
-    }
-
-    // ------------------------------------------------------------- integration
-
-    #[test]
-    fn filters_do_not_change_what_is_fetched() {
-        let mut w = world();
-        let mut state = QueryState::<(&mut A, Option<&B>), Without<Frozen>>::new();
-        for (a, b) in w.query(&mut state).chunks() {
-            for (i, av) in a.iter_mut().enumerate() {
-                av.0 += 10 * b.map_or(0, |b| u64::from(b[i].0) + 1);
+            #[inline]
+            fn selects(columns: &Self::Columns<'_>, row: Row) -> bool {
+                false $(|| columns.$i.is_some_and(|columns| {
+                    $t::selects_block(&columns, row.index / crate::storage::BLOCK_ROWS)
+                        && $t::selects(&columns, row)
+                }))*
             }
         }
-        // {A}: untouched by the write rule (b is None → +0); {A,B}: 2 + 10*(0+1)
-        assert_eq!(a_sum::<()>(&mut w), 1 + 12 + 4);
-    }
 
-    #[test]
-    fn filtered_state_stays_incremental() {
-        let mut w = World::new();
-        w.spawn((A(1),));
-        let mut state = QueryState::<&A, Without<B>>::new();
-        assert_eq!(
-            w.query(&mut state).chunks().map(<[A]>::len).sum::<usize>(),
-            1
-        );
-
-        w.spawn((A(2), B(0))); // new archetype AFTER first use; filtered out
-        w.spawn((A(4),)); // same archetype as the first: no new match entry
-        let rows: usize = w.query(&mut state).chunks().map(<[A]>::len).sum();
-        assert_eq!(
-            rows, 2,
-            "unfiltered rows appear, the filtered archetype never does"
-        );
-    }
+        impl<$($t: QueryFilter),*> QueryFilter for Or<($($t,)*)> {}
+    };
 }
+for_each_tuple!(or_filter);
+
+macro_rules! tuple_filter {
+    ($($t:ident $i:tt),*) => {
+        impl<$($t: QueryFilter),*> QueryFilter for ($($t,)*) {}
+    };
+}
+for_each_tuple!(tuple_filter, unit);

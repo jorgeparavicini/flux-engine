@@ -710,9 +710,9 @@ name = "flux_ecs"
 version = "0.1.0"
 dependencies = [
  "criterion",
- "flux_ecs",
  "flux_ecs_macros",
  "proptest",
+ "rayon-core",
  "trybuild",
 ]
 

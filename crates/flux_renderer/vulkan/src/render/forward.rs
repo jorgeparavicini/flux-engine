@@ -6,7 +6,7 @@
 //! slot's [`ViewData`].
 
 use ash::vk;
-use flux_ecs::{Commands, Single, SystemParam};
+use flux_ecs::{Commands, Res, ResMut, SystemParam};
 use log::{debug, info, warn};
 
 pub use flux_shader_types::{ForwardPush, ViewData};
@@ -46,7 +46,7 @@ pub fn forward_pipeline_desc(
 }
 
 /// The forward pass's pipeline, for the presenter's current formats.
-#[derive(flux_ecs::Component)]
+#[derive(flux_ecs::Resource)]
 pub struct ForwardPass {
     pub pipeline: PipelineId,
 }
@@ -56,7 +56,7 @@ pub struct ForwardPass {
 /// The CPU writes slot N's buffer while the GPU may still read the others.
 /// Keyed on frame slots, never on swapchain images, so a presenter rebuild
 /// leaves it untouched.
-#[derive(flux_ecs::Component)]
+#[derive(flux_ecs::Resource)]
 pub struct FrameData {
     /// One [`ViewData`] buffer per frame slot.
     views: Vec<GpuBuffer>,
@@ -114,44 +114,44 @@ impl FrameData {
 /// Everything the forward pass records with, as one system parameter.
 #[derive(SystemParam)]
 pub struct ForwardResources<'w> {
-    pub pipelines: Single<'w, &'w GraphicsPipelines>,
-    pub pass: Single<'w, &'w ForwardPass>,
-    pub descriptors: Single<'w, &'w mut GlobalDescriptors>,
-    pub frame_data: Single<'w, &'w mut FrameData>,
-    pub depth: Single<'w, &'w DepthBuffer>,
+    pub pipelines: Res<'w, GraphicsPipelines>,
+    pub pass: Res<'w, ForwardPass>,
+    pub descriptors: ResMut<'w, GlobalDescriptors>,
+    pub frame_data: ResMut<'w, FrameData>,
+    pub depth: Res<'w, DepthBuffer>,
 }
 
 /// What a frame recycles once its slot's fence wait proves the GPU is done
 /// with the slot.
 #[derive(SystemParam)]
 pub struct FrameRecycling<'w> {
-    pub memory: Single<'w, &'w mut GpuMemory>,
-    pub staging: Single<'w, &'w mut StagingRing>,
+    pub memory: ResMut<'w, GpuMemory>,
+    pub staging: ResMut<'w, StagingRing>,
 }
 
-/// Creates the [`GlobalDescriptors`] singleton: the bindless table and the
+/// Creates the [`GlobalDescriptors`] resource: the bindless table and the
 /// shared pipeline layout.
 pub fn create_global_descriptors(
-    device: Single<&RenderDevice>,
+    device: Res<RenderDevice>,
     mut commands: Commands,
 ) -> Result<(), RendererError> {
     debug!("Creating the global descriptor table");
-    commands.insert_singleton(GlobalDescriptors::new(&device)?);
+    commands.insert_resource(GlobalDescriptors::new(&device)?);
     Ok(())
 }
 
-/// Removes the [`GlobalDescriptors`] singleton; run after the device idles
+/// Removes the [`GlobalDescriptors`] resource; run after the device idles
 /// and after the pipelines using its layout are gone.
 pub fn destroy_global_descriptors(mut commands: Commands) {
-    commands.remove_singleton::<GlobalDescriptors>();
+    commands.remove_resource::<GlobalDescriptors>();
 }
 
 /// Creates the empty [`GraphicsPipelines`] registry over the shared layout,
 /// on the device's preferred backend, with its cache in the platform cache
 /// directory.
 pub fn create_pipelines(
-    device: Single<&RenderDevice>,
-    descriptors: Single<&GlobalDescriptors>,
+    device: Res<RenderDevice>,
+    descriptors: Res<GlobalDescriptors>,
     mut commands: Commands,
 ) -> Result<(), RendererError> {
     let backend = PipelineBackend::preferred(&device);
@@ -161,7 +161,7 @@ pub fn create_pipelines(
     if cache_path.is_none() {
         warn!("No platform cache directory; pipelines compile from scratch every run");
     }
-    commands.insert_singleton(GraphicsPipelines::new(
+    commands.insert_resource(GraphicsPipelines::new(
         &device,
         &descriptors,
         backend,
@@ -172,8 +172,8 @@ pub fn create_pipelines(
 
 /// Removes the registry and the forward pass; run after the device idles.
 pub fn destroy_pipelines(mut commands: Commands) {
-    commands.remove_singleton::<ForwardPass>();
-    commands.remove_singleton::<GraphicsPipelines>();
+    commands.remove_resource::<ForwardPass>();
+    commands.remove_resource::<GraphicsPipelines>();
 }
 
 /// Inserts the [`ForwardPass`] for the presenter's color format and the
@@ -181,10 +181,10 @@ pub fn destroy_pipelines(mut commands: Commands) {
 /// rebuild; equal formats find the existing pipeline, so a resize builds
 /// nothing.
 pub fn prepare_forward_pass(
-    device: Single<&RenderDevice>,
-    presenter: Single<&Presenter>,
-    depth: Single<&DepthBuffer>,
-    mut pipelines: Single<&mut GraphicsPipelines>,
+    device: Res<RenderDevice>,
+    presenter: Res<Presenter>,
+    depth: Res<DepthBuffer>,
+    mut pipelines: ResMut<GraphicsPipelines>,
     mut commands: Commands,
 ) -> Result<(), RendererError> {
     let desc = forward_pipeline_desc(presenter.format.format, depth.image.format);
@@ -193,18 +193,18 @@ pub fn prepare_forward_pass(
         "Forward pass ready; {} pipeline(s) built so far",
         pipelines.len()
     );
-    commands.insert_singleton(ForwardPass { pipeline });
+    commands.insert_resource(ForwardPass { pipeline });
     Ok(())
 }
 
-/// Creates the [`FrameData`] singleton.
+/// Creates the [`FrameData`] resource.
 pub fn create_frame_data(
-    device: Single<&RenderDevice>,
-    mut memory: Single<&mut GpuMemory>,
+    device: Res<RenderDevice>,
+    mut memory: ResMut<GpuMemory>,
     mut commands: Commands,
 ) -> Result<(), RendererError> {
     debug!("Creating per-frame data");
-    commands.insert_singleton(FrameData::new(&device, &mut memory)?);
+    commands.insert_resource(FrameData::new(&device, &mut memory)?);
     Ok(())
 }
 

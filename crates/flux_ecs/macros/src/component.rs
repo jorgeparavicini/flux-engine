@@ -1,0 +1,138 @@
+use proc_macro2::TokenStream;
+use quote::quote;
+use syn::{DeriveInput, Expr, Ident, Member};
+
+/// The contents of `#[component(..)]`.
+#[derive(Default)]
+struct Options {
+    sparse: bool,
+    tracked: bool,
+    /// What happens to the sources, for relations.
+    relation: Option<TokenStream>,
+    on_add: Option<Expr>,
+    on_replace: Option<Expr>,
+    on_remove: Option<Expr>,
+}
+
+impl Options {
+    fn parse(input: &DeriveInput) -> syn::Result<Self> {
+        let mut options = Self::default();
+        for attribute in &input.attrs {
+            if !attribute.path().is_ident("component") {
+                continue;
+            }
+            attribute.parse_nested_meta(|meta| {
+                let name = meta.path.get_ident().map(Ident::to_string);
+                match name.as_deref() {
+                    Some("sparse") => options.sparse = true,
+                    Some("tracked") => options.tracked = true,
+                    Some("relation") if meta.input.peek(syn::Token![=]) => {
+                        let policy: Ident = meta.value()?.parse()?;
+                        if policy != "despawn" {
+                            return Err(meta.error(
+                                "the only policy to name is `despawn`; plain `relation` unlinks",
+                            ));
+                        }
+                        options.relation = Some(quote!(Despawn));
+                    }
+                    Some("relation") => options.relation = Some(quote!(Unlink)),
+                    Some("on_add") => options.on_add = Some(meta.value()?.parse()?),
+                    Some("on_replace") => options.on_replace = Some(meta.value()?.parse()?),
+                    Some("on_remove") => options.on_remove = Some(meta.value()?.parse()?),
+                    _ => {
+                        return Err(meta.error(
+                            "expected `sparse`, `tracked`, `relation`, `on_add`, `on_replace` or `on_remove`",
+                        ));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        if options.tracked && options.relation.is_some() {
+            return Err(syn::Error::new_spanned(
+                &input.ident,
+                "relations are always tracked; remove `tracked`",
+            ));
+        }
+        Ok(options)
+    }
+}
+
+pub fn derive(mut input: DeriveInput) -> syn::Result<TokenStream> {
+    let options = Options::parse(&input)?;
+    crate::require_thread_safe(&mut input);
+    let name = &input.ident;
+    let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
+
+    let storage = if options.sparse {
+        quote!(Sparse)
+    } else {
+        quote!(Table)
+    };
+    let writes = match (&options.relation, options.tracked) {
+        (Some(_), _) => quote!(Immutable),
+        (None, true) => quote!(Tracked),
+        (None, false) => quote!(Untracked),
+    };
+    let hook = |hook: &Option<Expr>| {
+        hook.as_ref().map_or_else(
+            || quote!(::core::option::Option::None),
+            |hook| quote!(::core::option::Option::Some(#hook)),
+        )
+    };
+    let (on_add, on_replace, on_remove) = (
+        hook(&options.on_add),
+        hook(&options.on_replace),
+        hook(&options.on_remove),
+    );
+
+    let mut relation_kind = quote!(::core::option::Option::None);
+    let mut relation_impl = TokenStream::new();
+    if let Some(policy) = &options.relation {
+        relation_kind = quote! {
+            ::core::option::Option::Some(::flux_ecs::__private::RelationKind::of::<Self>())
+        };
+        let target = target_field(&input)?;
+        relation_impl = quote! {
+            impl #impl_generics ::flux_ecs::Relation for #name #type_generics #where_clause {
+                const ON_TARGET_DESPAWN: ::flux_ecs::OnTargetDespawn =
+                    ::flux_ecs::OnTargetDespawn::#policy;
+
+                fn target(&self) -> ::flux_ecs::Entity {
+                    self.#target
+                }
+            }
+        };
+    }
+
+    Ok(quote! {
+        impl #impl_generics ::flux_ecs::Component for #name #type_generics #where_clause {
+            const STORAGE: ::flux_ecs::Storage = ::flux_ecs::Storage::#storage;
+            const HOOKS: ::flux_ecs::Hooks = ::flux_ecs::Hooks {
+                on_add: #on_add,
+                on_replace: #on_replace,
+                on_remove: #on_remove,
+            };
+            const RELATION: ::core::option::Option<::flux_ecs::__private::RelationKind> =
+                #relation_kind;
+            type Writes = ::flux_ecs::#writes;
+        }
+        #relation_impl
+    })
+}
+
+/// The field that holds a relation's target: the only one, or the one called
+/// `target`.
+fn target_field(input: &DeriveInput) -> syn::Result<Member> {
+    let members = crate::members(crate::struct_fields(input, "Component")?);
+    let named_target = |member: &&Member| matches!(member, Member::Named(name) if name == "target");
+    match &*members {
+        [only] => Ok(only.clone()),
+        several => several.iter().find(named_target).cloned().ok_or_else(|| {
+            syn::Error::new_spanned(
+                &input.ident,
+                "a relation has one field, the target entity, or several of which one is called `target`",
+            )
+        }),
+    }
+}

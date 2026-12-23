@@ -5,7 +5,7 @@ use crate::memory::gpu_memory::GpuMemory;
 use crate::resource::gpu_buffer::GpuBuffer;
 use crate::resource::upload::{StagingRing, Uploader};
 use ash::vk;
-use flux_ecs::{Commands, Entity, Query, Single};
+use flux_ecs::{Commands, Entity, Query, Res, ResMut};
 use flux_renderer_api::mesh::Mesh;
 use log::debug;
 
@@ -31,10 +31,10 @@ pub struct IndexBuffer {
 /// Uploads every mesh in one transfer batch. Startup-shaped: the staging
 /// space comes from frame slot 0, which the first frame recycles.
 pub fn upload_meshes(
-    device: Single<&RenderDevice>,
-    mut memory: Single<&mut GpuMemory>,
-    mut staging: Single<&mut StagingRing>,
-    mut uploader: Single<&mut Uploader>,
+    device: Res<RenderDevice>,
+    mut memory: ResMut<GpuMemory>,
+    mut staging: ResMut<StagingRing>,
+    mut uploader: ResMut<Uploader>,
     meshes: Query<(Entity, &MeshComponent)>,
     mut commands: Commands,
 ) -> Result<(), RendererError> {
@@ -43,21 +43,15 @@ pub fn upload_meshes(
     uploader.begin()?;
 
     let mut gpu_meshes = Vec::new();
-    let mut result = Ok(());
-    meshes.for_each(|(entity, mesh)| {
-        if result.is_ok() {
-            match upload_mesh(&device, &mut memory, &mut staging, &mut uploader, &mesh.0) {
-                Ok(gpu_mesh) => gpu_meshes.push((entity, gpu_mesh)),
-                Err(e) => result = Err(e),
-            }
-        }
-    });
-    result?;
+    for (entity, mesh) in &meshes {
+        let gpu_mesh = upload_mesh(&device, &mut memory, &mut staging, &mut uploader, &mesh.0)?;
+        gpu_meshes.push((entity, gpu_mesh));
+    }
 
     uploader.submit_and_wait()?;
 
     for (entity, gpu_mesh) in gpu_meshes {
-        commands.insert(entity, gpu_mesh);
+        commands.entity(entity).insert(gpu_mesh);
     }
 
     Ok(())

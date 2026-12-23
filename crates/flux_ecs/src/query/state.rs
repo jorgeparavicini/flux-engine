@@ -1,274 +1,174 @@
-use crate::query::data::QueryData;
-use crate::query::filter::QueryFilter;
-use crate::registry::Registry;
-use crate::storage::archetype::{ArchetypeId, Archetypes};
-use std::marker::PhantomData;
+use super::iter::Matched;
+use super::{Query, QueryData, QueryFilter, ReadOnlyQueryData, Term};
+use crate::World;
+use crate::access::QueryAccess;
+use crate::component::ComponentId;
+use crate::tick::{Run, Tick};
+use crate::world::WorldId;
 
-/// Cached archetype matches of one query shape, reusable across calls.
+/// A prepared query: the tables that match, kept up to date, and when it last
+/// ran.
 ///
-/// Refreshing scans only archetypes created since the last refresh, so a
-/// long-lived state stays current at O(new archetypes) per use.
+/// Systems keep one for each of their queries. Use it directly to query a
+/// [`World`]:
+///
+/// ```
+/// use flux_ecs::{Component, World};
+///
+/// #[derive(Component)]
+/// struct Health(u32);
+///
+/// let mut world = World::new();
+/// world.spawn(Health(3));
+/// let mut healths = world.query::<&mut Health>();
+/// for health in &mut healths.on(&mut world) {
+///     health.0 += 1;
+/// }
+/// assert_eq!(healths.on(&mut world).single().unwrap().0, 4);
+/// ```
+///
+/// Fetching a component twice does not compile if one of the two writes,
+/// though `cargo check` misses it:
+///
+/// ```compile_fail,E0080
+/// # use flux_ecs::{Component, World};
+/// # #[derive(Component)]
+/// # struct Health(u32);
+/// # let mut world = World::new();
+/// world.query::<(&Health, &mut Health)>();
+/// ```
 pub struct QueryState<D: QueryData, F: QueryFilter = ()> {
-    matched: Vec<ArchetypeId>,
-    seen: usize,
-    last_seen: u64,
-    _data: PhantomData<fn() -> (D, F)>,
+    prepared: PreparedQuery<D, F>,
+    last: Tick,
 }
 
-impl<D: QueryData, F: QueryFilter> Default for QueryState<D, F> {
-    fn default() -> Self {
-        Self {
-            matched: Vec::new(),
-            seen: 0,
-            last_seen: 0,
-            _data: PhantomData,
-        }
-    }
+/// The [`Prepared`] of a query.
+pub type PreparedQuery<D, F> =
+    Prepared<<D as Term>::State, <F as Term>::State, <D as Term>::Plan, <F as Term>::Plan>;
+
+/// What a query keeps between runs. It names only what the query resolved to,
+/// not the query, so that it lives as long as needed even if the query's type
+/// mentions a borrow.
+pub struct Prepared<DataState, FilterState, DataPlan, FilterPlan> {
+    world: WorldId,
+    data: DataState,
+    filter: FilterState,
+    matched: Vec<Matched<DataPlan, FilterPlan>>,
+    /// See [`Query`].
+    by_table: Vec<u32>,
+    sparse: Vec<ComponentId>,
 }
 
 impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
-    /// Creates a state with no cached matches.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Appends archetypes created since the last refresh that `D` matches.
-    pub(crate) fn refresh(&mut self, archetypes: &Archetypes, reg: &Registry) {
-        for index in self.seen..archetypes.len() {
-            let id = ArchetypeId::from_index(index);
-            let signature = archetypes.get(id).signature();
-            if D::matches(signature, reg) && F::filter_matches(signature, reg) {
-                self.matched.push(id);
-            }
+    /// Prepares a query for `world`.
+    pub fn new(world: &mut World) -> Self {
+        Self {
+            prepared: prepare::<D, F>(world, &mut QueryAccess::default()),
+            last: Tick::ZERO,
         }
-        self.seen = archetypes.len();
     }
 
-    /// The matched archetypes, in creation order.
-    pub(crate) fn matched(&self) -> &[ArchetypeId] {
-        &self.matched
+    /// The query, ready to run on `world`. Filters such as
+    /// [`Changed`](crate::Changed) look back to the previous call.
+    ///
+    /// # Panics
+    ///
+    /// If this state was prepared for another world.
+    pub fn on<'w>(&mut self, world: &'w mut World) -> Query<'w, '_, D, F> {
+        let this = world.advance(1);
+        let run = Run {
+            last: std::mem::replace(&mut self.last, this),
+            this,
+        };
+        // SAFETY: the world is borrowed mutably.
+        unsafe { self.prepared.query(world, run) }
     }
 
-    pub(crate) const fn advance_cursor(&mut self, version: u64) -> u64 {
-        std::mem::replace(&mut self.last_seen, version)
+    /// The query, ready to run on a shared `world`. It keeps no track of
+    /// runs: to filters such as [`Changed`](crate::Changed), everything is
+    /// new.
+    ///
+    /// # Panics
+    ///
+    /// If this state was prepared for another world.
+    pub fn read<'w>(&mut self, world: &'w World) -> Query<'w, '_, D, F>
+    where
+        D: ReadOnlyQueryData,
+    {
+        let run = Run {
+            last: Tick::ZERO,
+            this: Tick::ZERO,
+        };
+        // SAFETY: the query only reads, and writers need the world mutably.
+        unsafe { self.prepared.query(world, run) }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::component::{Component, ComponentKey};
-    use crate::{Entity, World};
-
-    macro_rules! component {
-        ($name:ident) => {
-            impl Component for $name {
-                const KEY: ComponentKey =
-                    ComponentKey::from_path(concat!("query::state::tests::", stringify!($name)));
-            }
-        };
-    }
-
-    #[derive(Copy, Clone, PartialEq, Debug)]
-    struct A(u64);
-    component!(A);
-    #[derive(Copy, Clone, PartialEq, Debug)]
-    struct B(u16);
-    component!(B);
-    #[derive(Copy, Clone, PartialEq, Debug)]
-    struct Big([u64; 64]);
-    component!(Big);
-
-    // ------------------------------------------------------------- match cache
-
-    #[test]
-    fn archetypes_created_after_first_use_are_picked_up() {
-        // Regression guard: a stale match cache silently under-iterates.
-        let mut world = World::new();
-        world.spawn((A(1),));
-        let mut state = QueryState::<&A>::new();
-
-        let first: u64 = world
-            .query(&mut state)
-            .chunks()
-            .map(|a| a.iter().map(|v| v.0).sum::<u64>())
-            .sum();
-        assert_eq!(first, 1);
-
-        world.spawn((A(10), B(0))); // NEW archetype {A, B}, created after the state existed
-        let second: u64 = world
-            .query(&mut state)
-            .chunks()
-            .map(|a| a.iter().map(|v| v.0).sum::<u64>())
-            .sum();
-        assert_eq!(
-            second, 11,
-            "rows in archetypes created since the last use must appear"
+/// Resolves a query for `world` and declares what it touches.
+pub fn prepare<D: QueryData, F: QueryFilter>(
+    world: &mut World,
+    access: &mut QueryAccess,
+) -> PreparedQuery<D, F> {
+    const {
+        assert!(
+            !D::SHAPE.aliases_itself(),
+            "this query fetches a component it also writes"
         );
     }
+    let data = D::init(&mut world.structure, access);
+    let filter = F::init(&mut world.structure, access);
+    let mut sparse = Vec::new();
+    D::sparse(&data, &mut sparse);
+    F::sparse(&filter, &mut sparse);
+    Prepared {
+        world: world.id(),
+        data,
+        filter,
+        matched: Vec::new(),
+        by_table: Vec::new(),
+        sparse,
+    }
+}
 
-    #[test]
-    fn refresh_scans_only_new_archetypes() {
-        let mut world = World::new();
-        world.spawn((A(1),));
-        world.spawn((A(1), B(2)));
-        let mut state = QueryState::<&A>::new();
-        let _ = world.query(&mut state);
-        let matched_after_first = state.matched().len();
-        assert_eq!(matched_after_first, 2);
-
-        // No new archetypes: refresh must be a no-op, not a rescan that
-        // duplicates matches.
-        let _ = world.query(&mut state);
-        assert_eq!(
-            state.matched().len(),
-            2,
-            "re-refresh must not duplicate matches"
+impl<DataState, FilterState, DataPlan, FilterPlan>
+    Prepared<DataState, FilterState, DataPlan, FilterPlan>
+{
+    /// Catches up with tables added since the last call, and hands out the
+    /// query.
+    ///
+    /// # Safety
+    ///
+    /// While the query is in use, nothing conflicts with its declared access.
+    pub unsafe fn query<'w, D, F>(&mut self, world: &'w World, run: Run) -> Query<'w, '_, D, F>
+    where
+        D: QueryData<State = DataState, Plan = DataPlan>,
+        F: QueryFilter<State = FilterState, Plan = FilterPlan>,
+    {
+        assert!(
+            self.world == world.id(),
+            "a query was prepared for one world and used on another"
         );
-    }
-
-    #[test]
-    fn non_matching_archetypes_are_not_cached() {
-        let mut world = World::new();
-        world.spawn((A(1),));
-        world.spawn((B(1),));
-        world.spawn(());
-        let mut state = QueryState::<(&A,)>::new();
-        let _ = world.query(&mut state);
-        assert_eq!(state.matched().len(), 1, "only {{A}} matches (&A,)");
-    }
-
-    // -------------------------------------------------------------- iteration
-
-    #[test]
-    fn query_visits_exactly_the_matching_rows() {
-        let mut world = World::new();
-        world.spawn((A(1),));
-        world.spawn((A(2), B(20)));
-        world.spawn((B(30),));
-
-        let mut a_state = QueryState::<&A>::new();
-        let a_sum: u64 = world
-            .query(&mut a_state)
-            .chunks()
-            .map(|a| a.iter().map(|v| v.0).sum::<u64>())
-            .sum();
-        assert_eq!(a_sum, 3, "&A sees both archetypes containing A");
-
-        let mut pair_state = QueryState::<(&A, &B)>::new();
-        let mut pairs = Vec::new();
-        for (a, b) in world.query(&mut pair_state).chunks() {
-            for (av, bv) in a.iter().zip(b.iter()) {
-                pairs.push((av.0, bv.0));
-            }
+        let tables = &world.structure.tables;
+        for (id, table) in tables.iter_from(self.by_table.len()) {
+            let plans = D::plan(&self.data, table).zip(F::plan(&self.filter, table));
+            let position = plans.map_or(0, |(data, filter)| {
+                self.matched.push(Matched {
+                    table: id,
+                    data,
+                    filter,
+                });
+                u32::try_from(self.matched.len()).expect("no more matches than tables")
+            });
+            self.by_table.push(position);
         }
-        assert_eq!(
-            pairs,
-            vec![(2, 20)],
-            "(&A, &B) sees only the {{A, B}} archetype"
-        );
-    }
-
-    #[test]
-    fn iteration_spans_multiple_chunks() {
-        let mut world = World::new();
-        for i in 0..300u64 {
-            world.spawn((Big([i; 64]), A(i)));
+        Query {
+            world,
+            data: &self.data,
+            filter: &self.filter,
+            matched: &self.matched,
+            by_table: &self.by_table,
+            sparse: &self.sparse,
+            run,
         }
-        let mut state = QueryState::<&A>::new();
-        let mut seen: Vec<u64> = world
-            .query(&mut state)
-            .chunks()
-            .flat_map(|a| a.iter().map(|v| v.0).collect::<Vec<_>>())
-            .collect();
-        seen.sort_unstable();
-        assert_eq!(
-            seen,
-            (0..300).collect::<Vec<_>>(),
-            "every row across every chunk, exactly once"
-        );
-    }
-
-    #[test]
-    fn mutable_query_updates_every_matched_row() {
-        let mut world = World::new();
-        for i in 0..10u64 {
-            world.spawn((A(i), B(u16::try_from(i).expect("fixture rows fit u16"))));
-        }
-        let mut w_state = QueryState::<(&mut A, &B)>::new();
-        for (a, b) in world.query(&mut w_state).chunks() {
-            for (av, bv) in a.iter_mut().zip(b.iter()) {
-                av.0 += 1000 * u64::from(bv.0);
-            }
-        }
-        let mut r_state = QueryState::<&A>::new();
-        let sum: u64 = world
-            .query(&mut r_state)
-            .chunks()
-            .map(|a| a.iter().map(|v| v.0).sum::<u64>())
-            .sum();
-        assert_eq!(sum, (0..10u64).map(|i| i + 1000 * i).sum::<u64>());
-    }
-
-    #[test]
-    fn entity_and_option_members_iterate() {
-        let mut world = World::new();
-        let with_b = world.spawn((A(1), B(7)));
-        let without_b = world.spawn((A(2),));
-
-        let mut state = QueryState::<(Entity, &A, Option<&B>)>::new();
-        let mut rows = Vec::new();
-        for (entities, a, b) in world.query(&mut state).chunks() {
-            for (i, e) in entities.iter().enumerate() {
-                rows.push((*e, a[i].0, b.map(|b| b[i].0)));
-            }
-        }
-        rows.sort_by_key(|r| r.1);
-        assert_eq!(rows, vec![(with_b, 1, Some(7)), (without_b, 2, None)]);
-    }
-
-    #[test]
-    fn no_matches_yields_nothing() {
-        let mut world = World::new();
-        world.spawn((B(1),));
-        let mut state = QueryState::<&A>::new();
-        assert_eq!(world.query(&mut state).chunks().count(), 0);
-
-        let mut empty_world = World::new();
-        let mut state = QueryState::<&A>::new();
-        assert_eq!(empty_world.query(&mut state).chunks().count(), 0);
-    }
-
-    #[test]
-    fn a_fresh_query_can_run_immediately_after_another() {
-        let mut world = World::new();
-        world.spawn((A(5),));
-        let mut state = QueryState::<&mut A>::new();
-        for a in world.query(&mut state).chunks() {
-            a[0].0 += 1;
-        }
-        for a in world.query(&mut state).chunks() {
-            a[0].0 += 1;
-        }
-        let mut read = QueryState::<&A>::new();
-        let v: u64 = world.query(&mut read).chunks().map(|a| a[0].0).sum();
-        assert_eq!(v, 7, "two mutable passes then a read");
-    }
-
-    #[test]
-    fn despawned_rows_disappear_from_iteration() {
-        let mut world = World::new();
-        let keep = world.spawn((A(1),));
-        let kill = world.spawn((A(2),));
-        world.despawn(kill);
-        let mut state = QueryState::<(Entity, &A)>::new();
-        let mut rows = Vec::new();
-        for (entities, a) in world.query(&mut state).chunks() {
-            for (i, e) in entities.iter().enumerate() {
-                rows.push((*e, a[i].0));
-            }
-        }
-        assert_eq!(rows, vec![(keep, 1)]);
     }
 }

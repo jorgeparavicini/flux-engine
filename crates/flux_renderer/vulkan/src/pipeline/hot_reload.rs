@@ -16,7 +16,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use flux_ecs::{Commands, Single};
+use flux_ecs::{Commands, Res, ResMut};
 use log::{info, warn};
 
 use crate::device::logical::RenderDevice;
@@ -48,7 +48,7 @@ struct Watched {
 }
 
 /// Finds shader modules published for hot reload.
-#[derive(Debug, flux_ecs::Component)]
+#[derive(Debug, flux_ecs::Resource)]
 pub struct ShaderReloader {
     catalogs: Vec<Watched>,
     interval: Duration,
@@ -145,7 +145,7 @@ impl ShaderReloader {
     }
 }
 
-/// Creates the [`ShaderReloader`] singleton, watching the engine's catalog.
+/// Creates the [`ShaderReloader`] resource, watching the engine's catalog.
 pub fn create_shader_reloader(mut commands: Commands) {
     let mut reloader = ShaderReloader::default();
     reloader.watch(shaders::RELOAD_DIR, shaders::RELOAD_FILES);
@@ -153,16 +153,16 @@ pub fn create_shader_reloader(mut commands: Commands) {
         Some(dir) => info!("Hot reload: watching {dir} (run `cargo run -p flux_shader_watch`)"),
         None => warn!("Hot reload: the engine's catalog has no reload directory"),
     }
-    commands.insert_singleton(reloader);
+    commands.insert_resource(reloader);
 }
 
 /// Swaps in every published module that changed, once a check is due.
 /// Between frames: the replaced pipelines are retired, not destroyed.
 pub fn reload_shaders(
-    device: Single<&RenderDevice>,
-    mut reloader: Single<&mut ShaderReloader>,
-    mut pipelines: Single<&mut GraphicsPipelines>,
-    memory: Single<&GpuMemory>,
+    device: Res<RenderDevice>,
+    mut reloader: ResMut<ShaderReloader>,
+    mut pipelines: ResMut<GraphicsPipelines>,
+    memory: Res<GpuMemory>,
 ) {
     if !reloader.due(Instant::now()) {
         return;

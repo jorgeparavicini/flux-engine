@@ -19,17 +19,13 @@ impl Engine for Flux {
     }
 
     fn spawn_bulk(world: &mut World, count: usize) {
-        for _ in 0..count {
-            world.spawn(body());
-        }
+        world.spawn_batch((0..count).map(|_| body()));
     }
 
     fn spawn_fragments(world: &mut World, count: usize) {
         macro_rules! spawn {
             ($($fragment:ident),+) => {
-                $(for _ in 0..count {
-                    world.spawn((crate::$fragment(0.0), Data(1.0)));
-                })+
+                $(world.spawn_batch((0..count).map(|_| (crate::$fragment(0.0), Data(1.0))));)+
             };
         }
         for_each_fragment!(spawn);
@@ -41,22 +37,23 @@ impl Engine for Flux {
         }
     }
 
-    fn moving(_world: &mut World) -> Self::Moving {
-        QueryState::new()
+    fn moving(world: &mut World) -> Self::Moving {
+        world.query()
     }
 
     fn integrate(world: &mut World, query: &mut Self::Moving) {
-        world
-            .query(query)
+        query
+            .on(world)
+            .iter_mut()
             .for_each(|(position, velocity)| integrate_row(position, velocity));
     }
 
-    fn fragmented(_world: &mut World) -> Self::Fragmented {
-        QueryState::new()
+    fn fragmented(world: &mut World) -> Self::Fragmented {
+        world.query()
     }
 
     fn double(world: &mut World, query: &mut Self::Fragmented) {
-        world.query(query).for_each(|data| data.0 *= 2.0);
+        query.on(world).iter_mut().for_each(|data| data.0 *= 2.0);
     }
 
     fn add_each(world: &mut World, entities: &[Entity]) {
@@ -72,9 +69,11 @@ impl Engine for Flux {
     }
 
     fn lookup(world: &mut World, entities: &[Entity]) -> f32 {
+        let mut state = world.query::<&Position>();
+        let positions = state.read(world);
         entities
             .iter()
-            .filter_map(|&entity| world.get::<Position>(entity))
+            .filter_map(|&entity| positions.get(entity).ok())
             .map(|position| position.0[0])
             .sum()
     }

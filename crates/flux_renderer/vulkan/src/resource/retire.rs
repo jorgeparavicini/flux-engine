@@ -4,6 +4,7 @@
 use crate::memory::allocator::{Allocation, GpuAllocator};
 use ash::vk;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, PoisonError};
 
 /// Slot-tagged holding bins for retired items. Vulkan-free; the caller
 /// supplies the frame slot whose fence wait just completed.
@@ -88,7 +89,9 @@ pub struct RetireQueue {
     /// Destroys retired shader objects; `None` where the device has none.
     shader_object: Option<ash::ext::shader_object::Device>,
     sender: Sender<Retired>,
-    receiver: Receiver<Retired>,
+    /// In a mutex to make the queue `Sync`; it is only ever reached through
+    /// `&mut self`, so it is never locked.
+    receiver: Mutex<Receiver<Retired>>,
     bins: RetireBins<Retired>,
 }
 
@@ -106,7 +109,7 @@ impl RetireQueue {
             device,
             shader_object,
             sender,
-            receiver,
+            receiver: Mutex::new(receiver),
             bins: RetireBins::new(slots),
         }
     }
@@ -135,7 +138,11 @@ impl RetireQueue {
     }
 
     fn retire_received(&mut self) {
-        while let Ok(item) = self.receiver.try_recv() {
+        let receiver = self
+            .receiver
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        while let Ok(item) = receiver.try_recv() {
             self.bins.retire(item);
         }
     }
