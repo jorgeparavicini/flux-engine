@@ -1,9 +1,11 @@
 use super::config::Label;
-use super::{ImplicitOrder, Node};
+use super::{ImplicitOrder, Node, Schedule};
 use crate::World;
 use crate::access::SystemAccess;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// What to run when: stages one after another, and within a stage each
 /// system as soon as those before it are done.
@@ -12,7 +14,7 @@ pub struct Plan {
     pub implicit: Vec<ImplicitOrder>,
 }
 
-/// Systems that run without changing the structure of the world. Commands
+/// Systems that run without the structure of the world changing. Commands
 /// are applied between stages.
 pub struct Stage {
     /// In schedule order.
@@ -21,6 +23,8 @@ pub struct Stage {
     pub lanes: usize,
     /// Whether this is just one system with the world to itself.
     pub is_exclusive: bool,
+    /// Whether every step has to wait for the previous one.
+    pub is_serial: bool,
 }
 
 pub struct Step {
@@ -30,6 +34,11 @@ pub struct Step {
     pub followers: Vec<usize>,
     /// How many steps of this stage this one waits for.
     pub waits_for: usize,
+    /// The nodes this one was told to go after. If one of them failed, this
+    /// one does not run.
+    pub needs: Vec<usize>,
+    /// Run conditions, answered by nodes among `needs`.
+    pub gates: Vec<Arc<AtomicBool>>,
     /// The first of the lanes that belong to this system.
     pub first_lane: usize,
     /// Position in the stage, which is also how many ticks after its start
@@ -43,133 +52,186 @@ impl Plan {
     /// # Panics
     ///
     /// If the constraints form a cycle or name a system that is not there.
-    pub fn new(
-        nodes: &[Node],
-        chained: &[(usize, usize)],
-        set_order: &[(Label, Label)],
-        world: &World,
-    ) -> Self {
-        let explicit = explicit_order(nodes, chained, set_order);
+    pub fn new(schedule: &Schedule, world: &World) -> Self {
+        let nodes = &schedule.nodes;
+        let explicit = explicit_order(schedule);
         let order = sort(nodes, &explicit);
-        let accesses: Vec<SystemAccess> = nodes.iter().map(access_of).collect();
         let mut position = vec![0; nodes.len()];
         for (at, &node) in order.iter().enumerate() {
             position[node] = at;
         }
 
         // From here on, systems go by their position in the order.
-        let count = order.len();
-        let access = |at: usize| &accesses[order[at]];
-        let mut before = vec![Vec::new(); count];
+        let access = |at: usize| nodes[order[at]].system.runner().access();
+        let mut needs = vec![Vec::new(); order.len()];
         for (first, followers) in explicit.iter().enumerate() {
             for &second in followers {
-                before[position[second]].push(position[first]);
+                needs[position[second]].push(position[first]);
             }
         }
-        let mut implicit = Vec::new();
-        // Whether `a` goes before `b` through a chain of explicit constraints.
-        let mut ordered = vec![vec![false; count]; count];
-        for later in 0..count {
-            for earlier in before[later].clone() {
-                ordered[earlier][later] = true;
-                for row in ordered.iter_mut().take(earlier) {
-                    row[later] |= row[earlier];
+        let conflicts = conflicts(order.len(), access);
+        let implicit = implicit_order(&needs, &conflicts)
+            .map(|(earlier, later)| {
+                let contested = access(earlier).conflict(access(later));
+                let contested = contested.expect("they conflict");
+                ImplicitOrder {
+                    first: access(earlier).system(),
+                    second: access(later).system(),
+                    contested: contested.name(&world.structure.components, &world.resources),
                 }
-            }
-            for earlier in 0..later {
-                let Some(contested) = access(earlier).conflict(access(later)) else {
-                    continue;
-                };
-                before[later].push(earlier);
-                if !ordered[earlier][later] {
-                    implicit.push(ImplicitOrder {
-                        first: nodes[order[earlier]].system.runner().name(),
-                        second: nodes[order[later]].system.runner().name(),
-                        contested: contested.name(&world.structure.components, &world.resources),
-                    });
-                }
-            }
-        }
+            })
+            .collect();
 
-        // A system must see the commands of all it goes after, so it starts
-        // a stage later than those that have any.
-        let mut stage_of = vec![0_usize; count];
-        for at in 0..count {
-            let alone = access(at).is_exclusive();
-            stage_of[at] = before[at]
-                .iter()
-                .map(|&earlier| {
-                    let flush =
-                        alone || access(earlier).is_exclusive() || access(earlier).commands() > 0;
-                    stage_of[earlier] + usize::from(flush)
-                })
-                .max()
-                .unwrap_or(0);
-        }
+        let before: Vec<Vec<usize>> = needs
+            .iter()
+            .zip(&conflicts)
+            .map(|(needs, conflicts)| {
+                let mut before = [&**needs, conflicts].concat();
+                before.sort_unstable();
+                before.dedup();
+                before
+            })
+            .collect();
+        let stage_of = assign_stages(&before, access);
 
-        let stages = stage_of.iter().max().map_or(0, |&last| last + 1);
-        let stages = (0..stages).map(|stage| {
-            let members: Vec<usize> = (0..count).filter(|&at| stage_of[at] == stage).collect();
-            let mut lanes = 0;
-            let steps = members.iter().zip(0..).map(|(&at, offset)| {
-                let first_lane = lanes;
-                lanes += access(at).commands();
-                let follows = |later: &usize| before[members[*later]].contains(&at);
-                let mut waits_for: Vec<usize> = before[at].clone();
-                waits_for.retain(|earlier| stage_of[*earlier] == stage);
-                waits_for.sort_unstable();
-                waits_for.dedup();
-                Step {
-                    node: order[at],
-                    followers: (0..members.len()).filter(follows).collect(),
-                    waits_for: waits_for.len(),
-                    first_lane,
-                    offset,
-                    is_pinned: access(at).uses_non_send(),
-                }
+        let mut stages: Vec<Stage> = Vec::new();
+        // Where each system is within its stage.
+        let mut offset_of = Vec::with_capacity(order.len());
+        for (at, &node) in order.iter().enumerate() {
+            let stage_index = stage_of[at];
+            if stages.len() <= stage_index {
+                stages.resize_with(stage_index + 1, Stage::empty);
+            }
+            let stage = &mut stages[stage_index];
+            let offset = stage.steps.len();
+            offset_of.push(offset);
+            let mut waits_for = 0;
+            for &earlier in before[at].iter().filter(|&&b| stage_of[b] == stage_index) {
+                stage.steps[offset_of[earlier]].followers.push(offset);
+                waits_for += 1;
+            }
+            let follows_previous = offset
+                .checked_sub(1)
+                .is_none_or(|previous| stage.steps[previous].followers.last() == Some(&offset));
+            stage.is_serial &= follows_previous;
+            stage.is_exclusive |= access(at).is_exclusive();
+            let labels = &nodes[node].labels;
+            let set_gates = schedule.set_gates.iter();
+            let set_gates = set_gates.filter(|(set, _)| labels.contains(set));
+            stage.steps.push(Step {
+                node,
+                followers: Vec::new(),
+                waits_for,
+                needs: needs[at].iter().map(|&earlier| order[earlier]).collect(),
+                gates: nodes[node]
+                    .gates
+                    .iter()
+                    .chain(set_gates.map(|(_, gate)| gate))
+                    .cloned()
+                    .collect(),
+                first_lane: stage.lanes,
+                offset: offset as u64,
+                is_pinned: access(at).uses_non_send(),
             });
-            let steps = steps.collect();
-            Stage {
-                steps,
-                lanes,
-                is_exclusive: members.iter().any(|&at| access(at).is_exclusive()),
-            }
-        });
+            stage.lanes += access(at).commands();
+        }
+        Self { stages, implicit }
+    }
+}
+
+impl Stage {
+    const fn empty() -> Self {
         Self {
-            stages: stages.collect(),
-            implicit,
+            steps: Vec::new(),
+            lanes: 0,
+            is_exclusive: false,
+            is_serial: true,
         }
     }
 }
 
-/// What a system and its conditions touch together.
-fn access_of(node: &Node) -> SystemAccess {
-    let mut access = node.system.runner().access().clone();
-    for condition in &node.conditions {
-        access.merge(condition.runner().access());
+/// For every system, the earlier ones it conflicts with.
+fn conflicts<'a>(count: usize, access: impl Fn(usize) -> &'a SystemAccess) -> Vec<Vec<usize>> {
+    (0..count)
+        .map(|later| {
+            let earlier = 0..later;
+            earlier
+                .filter(|&earlier| access(earlier).conflict(access(later)).is_some())
+                .collect()
+        })
+        .collect()
+}
+
+/// The conflicts between systems that no chain of explicit constraints
+/// orders, as pairs of an earlier and a later one.
+fn implicit_order(
+    needs: &[Vec<usize>],
+    conflicts: &[Vec<usize>],
+) -> impl Iterator<Item = (usize, usize)> {
+    // By system: whether each other one must have gone before.
+    let mut settled: Vec<Vec<bool>> = Vec::with_capacity(needs.len());
+    for needs in needs {
+        let mut before = vec![false; settled.len()];
+        for &earlier in needs {
+            before[earlier] = true;
+            for (at, &settled) in settled[earlier].iter().enumerate() {
+                before[at] |= settled;
+            }
+        }
+        settled.push(before);
     }
-    access
+    conflicts.iter().enumerate().flat_map(move |(later, all)| {
+        let open: Vec<_> = all
+            .iter()
+            .filter(|&&earlier| !settled[later][earlier])
+            .map(|&earlier| (earlier, later))
+            .collect();
+        open
+    })
+}
+
+/// The stage of every system, given which ones it goes after.
+fn assign_stages<'a>(
+    before: &[Vec<usize>],
+    access: impl Fn(usize) -> &'a SystemAccess,
+) -> Vec<usize> {
+    let mut stage_of: Vec<usize> = Vec::with_capacity(before.len());
+    let mut latest = 0;
+    for (at, before) in before.iter().enumerate() {
+        // A system sees the commands of all it goes after, so it starts a
+        // stage later than those that have any.
+        let changes_structure = |at: usize| access(at).is_exclusive() || access(at).commands() > 0;
+        let after = before.iter().map(|&earlier| {
+            let apart = changes_structure(earlier) || access(at).is_exclusive();
+            stage_of[earlier] + usize::from(apart)
+        });
+        let mut stage = after.max().unwrap_or(0);
+        // Nor must an earlier system see commands of this one.
+        if changes_structure(at) {
+            stage = stage.max(latest);
+        }
+        latest = latest.max(stage);
+        stage_of.push(stage);
+    }
+    stage_of
 }
 
 /// For every node, the nodes that a constraint puts after it.
-fn explicit_order(
-    nodes: &[Node],
-    chained: &[(usize, usize)],
-    set_order: &[(Label, Label)],
-) -> Vec<Vec<usize>> {
+fn explicit_order(schedule: &Schedule) -> Vec<Vec<usize>> {
+    let nodes = &schedule.nodes;
     let members = |label: &Label| {
         let members: Vec<usize> = (0..nodes.len())
             .filter(|&node| nodes[node].labels.contains(label))
             .collect();
+        // A set may be empty; a function that is not there is a mistake.
         assert!(
-            label.is_set || !members.is_empty(),
-            "a system is ordered against `{}`, which is not in the schedule",
-            label.name
+            matches!(label, Label::Set(_)) || !members.is_empty(),
+            "a system is ordered against `{label}`, which is not in the schedule"
         );
         members
     };
     let mut after = vec![Vec::new(); nodes.len()];
-    for &(first, second) in chained {
+    for &(first, second) in &schedule.chained {
         after[first].push(second);
     }
     for (node, constraints) in nodes.iter().enumerate() {
@@ -182,7 +244,7 @@ fn explicit_order(
             }
         }
     }
-    for (first, second) in set_order {
+    for (first, second) in &schedule.set_order {
         for first in members(first) {
             after[first].extend(members(second));
         }
@@ -196,18 +258,17 @@ fn sort(nodes: &[Node], after: &[Vec<usize>]) -> Vec<usize> {
     for &second in after.iter().flatten() {
         waits_for[second] += 1;
     }
-    let ready = |waits_for: &[usize], node: usize| waits_for[node] == 0;
-    let mut heap: BinaryHeap<Reverse<usize>> = (0..nodes.len())
-        .filter(|&node| ready(&waits_for, node))
+    let mut ready: BinaryHeap<Reverse<usize>> = (0..nodes.len())
+        .filter(|&node| waits_for[node] == 0)
         .map(Reverse)
         .collect();
     let mut order = Vec::with_capacity(nodes.len());
-    while let Some(Reverse(node)) = heap.pop() {
+    while let Some(Reverse(node)) = ready.pop() {
         order.push(node);
         for &second in &after[node] {
             waits_for[second] -= 1;
-            if ready(&waits_for, second) {
-                heap.push(Reverse(second));
+            if waits_for[second] == 0 {
+                ready.push(Reverse(second));
             }
         }
     }

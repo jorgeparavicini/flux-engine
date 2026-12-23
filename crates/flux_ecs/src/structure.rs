@@ -10,6 +10,7 @@ use crate::bundle::{Bundle, BundleId, Bundles, Visitor};
 use crate::component::{Component, ComponentId, Components, Storage};
 use crate::entity::{Entities, Location};
 use crate::hash::FastMap;
+use crate::reaction::Lifecycle;
 use crate::relation::{Links, RelationKind};
 use crate::storage::{SparseSet, Table, TableId, Tables};
 use crate::tick::Tick;
@@ -84,6 +85,7 @@ struct InsertPlan {
     kept: Box<[(usize, usize)]>,
     /// One per bundle component, in visiting order.
     fields: Box<[Field]>,
+    has_sparse: bool,
 }
 
 /// Where a bundle component goes.
@@ -167,25 +169,37 @@ impl Structure {
 
     /// The sparse components that `entity` has.
     pub fn sparse_of(&self, entity: Entity) -> impl Iterator<Item = ComponentId> {
-        self.sparse_ids
+        let has_any = self.entities.is_alive(entity) && self.entities.ties(entity).sparse;
+        let candidates = if has_any { &*self.sparse_ids } else { &[] };
+        candidates
             .iter()
             .copied()
             .filter(move |&id| self.sparse(id).is_some_and(|set| set.row(entity).is_some()))
     }
 
-    /// The components of `entity` whose hooks want to know when they leave.
+    /// The components of `entity` that something reacts to when they leave.
     #[inline]
     pub fn reacting_to_despawn(&self, entity: Entity) -> Vec<ComponentId> {
         let Some(at) = self.entities.location(entity) else {
             return Vec::new();
         };
-        let in_table = self.tables.get(at.table).on_remove();
-        if in_table.is_empty() && self.sparse_ids.is_empty() {
-            return Vec::new();
-        }
-        let reacts = |id: &ComponentId| self.components.info(*id).hooks.on_remove.is_some();
-        let sparse = self.sparse_of(entity).filter(reacts);
-        in_table.iter().copied().chain(sparse).collect()
+        let reacts = |id: &ComponentId| self.components.info(*id).reactions.on_leaving();
+        let in_table = self
+            .tables
+            .get(at.table)
+            .reacting_to_leaving()
+            .iter()
+            .copied();
+        in_table
+            .chain(self.sparse_of(entity).filter(reacts))
+            .collect()
+    }
+
+    /// Records that `lifecycle` of component `id` is observed from now on.
+    pub fn observe(&mut self, id: ComponentId, lifecycle: Lifecycle) {
+        self.components.info_mut(id).reactions.add(lifecycle);
+        self.bundles.update_reactions(&self.components);
+        self.tables.update_reactions(&self.components);
     }
 
     pub fn relations(&self) -> &[RelationIndex] {
@@ -243,6 +257,7 @@ impl Structure {
             to,
             kept: shared_columns(before, after),
             fields: fields.collect(),
+            has_sparse: ids.iter().any(|&id| is_sparse(id)),
         };
         self.inserts.add(from, bundle, plan)
     }
@@ -341,6 +356,10 @@ impl Structure {
         // been moved out of.
         unsafe { B::visit(&raw mut *bundle, &mut writer) };
         let replaced = writer.replaced;
+        if plan.has_sparse {
+            self.entities.tie(entity, |ties| ties.sparse = true);
+        }
+        self.link(entity, id);
 
         if replaced.0 != 0 {
             let mut dropper = ReplacedDropper {
@@ -353,20 +372,29 @@ impl Structure {
         replaced
     }
 
-    /// Updates the links of relation `id` after `entity` received a value.
-    /// Returns the target.
-    pub fn link(&mut self, entity: Entity, id: ComponentId) -> Entity {
-        let kind = self.components.info(id).relation.expect("a relation");
-        let (table, column, row) = self.find(entity, id).expect("just inserted");
+    /// The entity that `entity`'s relation `id` points at.
+    pub fn target_of(&self, entity: Entity, id: ComponentId) -> Option<Entity> {
+        let kind = self.components.info(id).relation?;
+        let (table, column, row) = self.find(entity, id)?;
         // SAFETY: the row exists and the column holds the relation `kind`
         // describes.
-        let target = unsafe { kind.target(table.column(column).ptr(row)) };
-        let index = self.relations.iter_mut().find(|index| index.id == id);
-        index
-            .expect("registered as a relation")
-            .links
-            .link(entity, target);
-        target
+        Some(unsafe { kind.target(table.column(column).ptr(row)) })
+    }
+
+    /// Brings the links of `entity` up to date with the relations in bundle
+    /// `id`, which it just received.
+    pub fn link(&mut self, entity: Entity, id: BundleId) {
+        for position in 0..self.bundles.info(id).relations.len() {
+            let relation = self.bundles.info(id).relations[position];
+            let target = self.target_of(entity, relation).expect("just received");
+            let index = self.relations.iter_mut().find(|index| index.id == relation);
+            let links = &mut index.expect("registered as a relation").links;
+            links.link(entity, target);
+            self.entities.tie(entity, |ties| ties.source = true);
+            if self.entities.is_alive(target) {
+                self.entities.tie(target, |ties| ties.target = true);
+            }
+        }
     }
 
     /// Removes the components of bundle `id` that `entity` has, and drops
@@ -458,12 +486,16 @@ impl Structure {
     /// Ends `entity`'s life and drops its values last. Its links are gone
     /// afterwards; links *to* it are the caller's business.
     pub fn despawn(&mut self, entity: Entity) {
-        let location = self.entities.location(entity);
-        if !self.entities.free(entity) {
+        if !self.entities.is_alive(entity) {
             return;
         }
-        for index in &mut self.relations {
-            index.links.unlink(entity);
+        let location = self.entities.location(entity);
+        let ties = self.entities.ties(entity);
+        self.entities.free(entity);
+        if ties.source {
+            for index in &mut self.relations {
+                index.links.unlink(entity);
+            }
         }
         let Some(location) = location else {
             return;
@@ -475,7 +507,7 @@ impl Structure {
             self.entities.place(moved, location);
         }
         let mut left_sparse = Vec::new();
-        for id in &self.sparse_ids {
+        for id in self.sparse_ids.iter().filter(|_| ties.sparse) {
             let set = self.sparse[id.index()]
                 .as_mut()
                 .expect("a sparse component");
@@ -512,10 +544,12 @@ impl Spawner<'_> {
         self.table.reserve(count);
     }
 
-    /// Creates an entity from the bundle this spawner was made for.
+    /// Creates an entity from the bundle this spawner was made for. Its
+    /// relations are not [linked](Structure::link) yet.
     #[inline]
     pub fn spawn<B: Bundle>(&mut self, bundle: B) -> Entity {
         let mut bundle = ManuallyDrop::new(bundle);
+        self.table.reserve(1);
         let row = self.table.len();
         let entity = self.entities.alloc_at(location_of(self.plan.to, row));
         let mut writer = Writer {
@@ -534,6 +568,9 @@ impl Spawner<'_> {
         unsafe {
             writer.table.push(entity);
             B::visit(&raw mut *bundle, &mut writer);
+        }
+        if self.plan.has_sparse {
+            self.entities.tie(entity, |ties| ties.sparse = true);
         }
         entity
     }

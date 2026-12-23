@@ -78,9 +78,30 @@ pub struct BundleId(u32);
 pub struct BundleInfo {
     /// In visiting order.
     pub components: Box<[ComponentId]>,
-    /// Whether any component has hooks or is a relation, so that arrivals
-    /// and departures need a closer look.
-    pub reactive: bool,
+    /// Those of the components that are relations.
+    pub relations: Box<[ComponentId]>,
+    /// Whether anything besides storage has to happen when the bundle arrives
+    /// or leaves.
+    pub is_reactive: bool,
+}
+
+impl BundleInfo {
+    fn new(ids: Box<[ComponentId]>, components: &Components) -> Self {
+        let is_relation = |id: &ComponentId| components.info(*id).relation.is_some();
+        let mut info = Self {
+            relations: ids.iter().copied().filter(is_relation).collect(),
+            components: ids,
+            is_reactive: false,
+        };
+        info.update_reactions(components);
+        info
+    }
+
+    fn update_reactions(&mut self, components: &Components) {
+        let mut ids = self.components.iter();
+        self.is_reactive =
+            !self.relations.is_empty() || ids.any(|&id| components.info(id).reactions.any());
+    }
 }
 
 /// The most components one bundle may have, so that a `u128` can hold a flag
@@ -127,10 +148,7 @@ impl Bundles {
             );
         }
         let id = BundleId(u32::try_from(self.infos.len()).expect("out of bundle ids"));
-        self.infos.push(BundleInfo {
-            reactive: ids.iter().any(|&id| components.info(id).is_reactive()),
-            components: ids.into(),
-        });
+        self.infos.push(BundleInfo::new(ids.into(), components));
         self.by_type.insert(TypeId::of::<B>(), id);
         id
     }
@@ -139,12 +157,16 @@ impl Bundles {
     pub fn register_single(&mut self, id: ComponentId, components: &Components) -> BundleId {
         *self.singles.entry(id).or_insert_with(|| {
             let bundle = BundleId(u32::try_from(self.infos.len()).expect("out of bundle ids"));
-            self.infos.push(BundleInfo {
-                reactive: components.info(id).is_reactive(),
-                components: [id].into(),
-            });
+            self.infos.push(BundleInfo::new([id].into(), components));
             bundle
         })
+    }
+
+    /// Catches up with reactions added since the bundles were registered.
+    pub fn update_reactions(&mut self, components: &Components) {
+        for info in &mut self.infos {
+            info.update_reactions(components);
+        }
     }
 
     #[inline]

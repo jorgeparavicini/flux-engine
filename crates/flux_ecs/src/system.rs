@@ -8,14 +8,15 @@ pub use param::{
     Local, NonSend, NonSendMut, ParamError, ParamSet, Single, Sources, SystemCx, SystemParam,
 };
 
-use crate::World;
 use crate::access::SystemAccess;
-use crate::command::Deferred;
+use crate::command::{CommandQueue, Deferred};
 use crate::component::Components;
 use crate::entity::Lane;
 use crate::resource::NonSendResources;
 use crate::tick::{Run, Tick};
+use crate::{Entity, World};
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 /// Any error a system may return.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -27,6 +28,15 @@ pub struct SystemError {
     pub system: &'static str,
     /// What the system returned, or why it could not run.
     pub source: BoxError,
+}
+
+impl SystemError {
+    /// Whether the system was just not needed, for lack of the one entity it
+    /// deals with.
+    pub(crate) fn is_benign(&self) -> bool {
+        let error = self.source.downcast_ref::<ParamError>();
+        error.is_some_and(|error| error.is_benign)
+    }
 }
 
 impl fmt::Display for SystemError {
@@ -43,9 +53,14 @@ impl std::error::Error for SystemError {
 
 /// The world as handed to a system.
 pub enum Host<'w> {
-    /// Shared with systems that do not conflict. Non-send values are only
-    /// present on the thread they belong to.
-    Shared(&'w World, Option<&'w NonSendResources>),
+    /// Shared with systems that do not conflict.
+    Shared {
+        world: &'w World,
+        /// Only present on the thread they belong to.
+        non_send: Option<&'w NonSendResources>,
+        /// For observers: the entities concerned.
+        triggered_by: &'w [Entity],
+    },
     Exclusive(&'w mut World),
 }
 
@@ -71,6 +86,17 @@ impl<Out: 'static> SystemRunner<Out> {
             access,
             last: Tick::ZERO,
         }
+    }
+
+    /// # Panics
+    ///
+    /// If the system has a parameter that only an observer can have.
+    pub fn assert_not_observer(&self) {
+        assert!(
+            self.access.triggers().is_empty(),
+            "system `{}` has an `On` parameter, which only observers can have; add it with `World::observe`",
+            self.name()
+        );
     }
 
     /// The system without what it kept, to prepare it for another world.
@@ -157,6 +183,7 @@ impl World {
             "system `{}` uses non-send values, which only a schedule can provide",
             runner.name()
         );
+        runner.assert_not_observer();
         let tick = self.advance(1);
         let lane = Lane {
             index: 0,
@@ -165,54 +192,85 @@ impl World {
         let host = if runner.access.is_exclusive() {
             Host::Exclusive(self)
         } else {
-            Host::Shared(self, None)
+            Host::Shared {
+                world: self,
+                non_send: None,
+                triggered_by: &[],
+            }
         };
         // SAFETY: the world is borrowed mutably, and the host fits.
-        let result = unsafe { runner.run(host, tick, lane) };
-        self.settle(&mut [(runner.deferred_mut(), result.is_ok())]);
-        result
+        let run = || unsafe { runner.run(host, tick, lane) };
+        let result = catch_unwind(AssertUnwindSafe(run));
+        let succeeded = matches!(result, Ok(Ok(_)));
+        self.settle(&mut [(runner.deferred_mut(), succeeded)]);
+        result.unwrap_or_else(|panic| resume_unwind(panic))
     }
 
-    /// Brings the entities reserved by systems to life, then applies their
-    /// commands, in the given order. For those that failed, both are thrown
-    /// away.
+    /// Applies the commands of systems that ran, in the given order, after
+    /// bringing the entities they reserved to life. The commands of those
+    /// that failed are thrown away.
     pub(crate) fn settle(&mut self, systems: &mut [(&mut [Deferred], bool)]) {
-        let entities = &mut self.structure.entities;
-        let taken: Vec<usize> = systems
-            .iter()
-            .flat_map(|(deferred, _)| deferred.iter())
-            .map(|deferred| deferred.reserved)
-            .collect();
-        let mut first = 0;
-        let mut orphans = Vec::new();
-        for (deferred, succeeded) in &mut *systems {
-            for (offset, deferred) in deferred.iter_mut().enumerate() {
-                let reserved = std::mem::take(&mut deferred.reserved);
-                if !*succeeded {
-                    let lane = Lane {
-                        index: first + offset,
-                        count: taken.len(),
-                    };
-                    orphans.extend((0..reserved).map(|n| entities.reserve(lane, n)));
+        /// Should a command panic, those after it are dropped with this, and
+        /// the entities they were to fill go with them.
+        struct Settling<'w> {
+            world: &'w mut World,
+            queues: std::vec::IntoIter<CommandQueue>,
+            reserved: Vec<Entity>,
+        }
+        impl Drop for Settling<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let entities = &mut self.world.structure.entities;
+                    for &entity in &self.reserved {
+                        if entities.location(entity).is_none() {
+                            entities.free(entity);
+                        }
+                    }
                 }
             }
-            first += deferred.len();
         }
-        entities.commit(&taken);
-        // The failed system may have stored an id somewhere, so it must never
-        // name another entity.
-        for entity in orphans {
+
+        let (queues, reserved) = self.adopt(systems);
+        let mut settling = Settling {
+            world: self,
+            queues: queues.into_iter(),
+            reserved,
+        };
+        for mut queue in settling.queues.by_ref() {
+            while queue.apply_next(settling.world) {}
+        }
+    }
+
+    /// Takes over what systems recorded: brings the entities they reserved to
+    /// life, and returns their commands and those entities. Of systems that
+    /// failed, nothing remains.
+    pub(crate) fn adopt(
+        &mut self,
+        systems: &mut [(&mut [Deferred], bool)],
+    ) -> (Vec<CommandQueue>, Vec<Entity>) {
+        let lanes = systems
+            .iter_mut()
+            .flat_map(|(deferred, succeeded)| deferred.iter_mut().map(|lane| (lane, *succeeded)));
+        let (mut taken, mut queues, mut discarded) = (Vec::new(), Vec::new(), Vec::new());
+        for (lane, succeeded) in lanes {
+            let first = taken.iter().sum::<usize>();
+            taken.push(std::mem::take(&mut lane.reserved));
+            let mut queue = std::mem::take(&mut lane.queue);
+            if succeeded {
+                queues.push(queue);
+            } else {
+                discarded.push(first..first + taken.last().copied().unwrap_or(0));
+                queue.clear();
+            }
+        }
+        let entities = &mut self.structure.entities;
+        let reserved = entities.commit(&taken);
+        // A failed system may have stored an id somewhere, so none of its ids
+        // may ever name another entity.
+        for &entity in discarded.into_iter().flat_map(|lane| &reserved[lane]) {
             entities.free(entity);
         }
-        for (deferred, succeeded) in systems {
-            for deferred in deferred.iter_mut() {
-                if *succeeded {
-                    deferred.queue.apply(self);
-                } else {
-                    deferred.queue.clear();
-                }
-            }
-        }
+        (queues, reserved)
     }
 }
 
@@ -227,7 +285,8 @@ fn reject_conflicts(
     if let Some(contested) = access.conflict(added) {
         panic!(
             "two parameters of system `{system}` use `{}`, and one of them writes it; \
-             tell them apart with `With` and `Without`, or put them in a `ParamSet`",
+             tell them apart with `With` and `Without` of a component that is not `sparse`, \
+             or put them in a `ParamSet`",
             contested.name(components, resources)
         );
     }

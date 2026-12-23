@@ -1,7 +1,7 @@
 //! Values that follow from an entity's parent.
 
 use crate::Entity;
-use crate::component::{Component, WritesInPlace};
+use crate::component::{Component, Tracked};
 use crate::query::{Query, With, Without};
 use crate::relation::ChildOf;
 use crate::system::{IntoSystem, Sources};
@@ -21,7 +21,8 @@ const SPLIT: usize = 32;
 /// classic use is world transforms.
 ///
 /// Entities without a parent use `root`. Those below an entity that lacks
-/// either component are left alone.
+/// either component are left alone. Values are only written if they differ, so
+/// `Changed<Global>` finds just what moved.
 ///
 /// ```
 /// use flux_ecs::{ChildOf, Component, Schedule, World, propagate};
@@ -29,6 +30,7 @@ const SPLIT: usize = 32;
 /// #[derive(Component)]
 /// struct Offset(f32);
 /// #[derive(Component, Clone, Debug, PartialEq)]
+/// #[component(tracked)]
 /// struct Position(f32);
 ///
 /// let mut world = World::new();
@@ -49,17 +51,22 @@ pub fn propagate<Local, Global>(
 ) -> impl IntoSystem<Signature<Local, Global>, ()>
 where
     Local: Component,
-    Global: Component<Writes: WritesInPlace> + Clone,
+    Global: Component<Writes = Tracked> + Clone + PartialEq,
 {
     move |mut roots: Roots<'_, '_, Local, Global>,
           nodes: Nodes<'_, '_, Local, Global>,
           children: Sources<'_, ChildOf>| {
-        roots.par_for_each(|(entity, local, mut global)| {
+        roots.par_for_each_batched(SPLIT, |(entity, local, mut global)| {
             let value = root(local);
-            *global = value.clone();
+            let below = children.of(entity);
+            if below.is_empty() {
+                global.set_if_neq(value);
+                return;
+            }
+            global.set_if_neq(value.clone());
             // SAFETY: an entity has one parent, so starting from entities
             // without any, each entity below is reached exactly once.
-            unsafe { descend(vec![(children.of(entity), value)], &nodes, children, &child) };
+            unsafe { descend(vec![(below, value)], &nodes, children, &child) };
         });
     }
 }
@@ -77,7 +84,7 @@ unsafe fn descend<'w, Local, Global>(
     child: &(impl Fn(&Global, &Local) -> Global + Send + Sync),
 ) where
     Local: Component,
-    Global: Component<Writes: WritesInPlace> + Clone,
+    Global: Component<Writes = Tracked> + Clone + PartialEq,
 {
     while let Some((siblings, parent)) = stack.pop() {
         if siblings.len() > SPLIT {
@@ -93,9 +100,11 @@ unsafe fn descend<'w, Local, Global>(
                 continue;
             };
             let value = child(&parent, local);
-            *global = value.clone();
             let below = children.of(entity);
-            if !below.is_empty() {
+            if below.is_empty() {
+                global.set_if_neq(value);
+            } else {
+                global.set_if_neq(value.clone());
                 stack.push((below, value));
             }
         }
@@ -121,7 +130,7 @@ unsafe fn fork<'w, Local, Global>(
     child: &(impl Fn(&Global, &Local) -> Global + Send + Sync),
 ) where
     Local: Component,
-    Global: Component<Writes: WritesInPlace> + Clone,
+    Global: Component<Writes = Tracked> + Clone + PartialEq,
 {
     rayon_core::join(
         // SAFETY: passed on from the caller.

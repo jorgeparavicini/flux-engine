@@ -39,27 +39,33 @@ impl Column {
         }
     }
 
-    /// Makes room for `new` rows, of which `old` fit so far.
+    /// The memory that `rows` values take, or `None` if that is too much.
+    pub fn layout_for(&self, rows: usize) -> Option<Layout> {
+        self.item.repeat(rows).ok().map(|(layout, _)| layout)
+    }
+
+    /// Moves the values to a larger allocation.
     ///
     /// # Safety
     ///
-    /// `old` is the capacity of the last call, or 0 before the first; `new`
-    /// is larger.
-    pub unsafe fn grow(&mut self, old: usize, new: usize) {
-        if self.item.size() == 0 {
+    /// `layout` is [`layout_for`](Self::layout_for) more than `old` rows, and
+    /// `old` is the number of rows there was room for so far.
+    pub unsafe fn grow(&mut self, old: usize, layout: Layout) {
+        if layout.size() == 0 {
             return;
         }
-        let (layout, _) = self.item.repeat(new).expect("table exceeds memory");
+        // Not `realloc`: remapping the pages of a large column measured
+        // slower than copying it.
         // SAFETY: the size is not zero.
         let data = unsafe { std::alloc::alloc(layout) };
-        if old != 0 && !data.is_null() {
-            // SAFETY: both blocks hold `old` values.
-            unsafe {
-                std::ptr::copy_nonoverlapping(self.data.as_ptr(), data, old * self.item.size());
-                self.release(old);
-            }
+        let data = NonNull::new(data).unwrap_or_else(|| handle_alloc_error(layout));
+        // SAFETY: both allocations hold `old` values, and the old one was made
+        // here for that many.
+        unsafe {
+            data.copy_from_nonoverlapping(self.data, old * self.item.size());
+            self.release(old);
         }
-        self.data = NonNull::new(data).unwrap_or_else(|| handle_alloc_error(layout));
+        self.data = data;
     }
 
     /// Releases the memory without dropping any value.
@@ -70,7 +76,7 @@ impl Column {
     /// column is not used again.
     pub unsafe fn release(&mut self, capacity: usize) {
         if self.item.size() != 0 && capacity != 0 {
-            let (layout, _) = self.item.repeat(capacity).expect("was allocated");
+            let layout = self.layout_for(capacity).expect("was allocated");
             // SAFETY: the block was allocated by `grow` with this layout.
             unsafe { std::alloc::dealloc(self.data.as_ptr(), layout) };
         }

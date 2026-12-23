@@ -73,6 +73,8 @@ pub enum QueryError {
     NoSuchEntity(Entity),
     /// The entity lacks a component, or a filter rejects it.
     NoMatch(Entity),
+    /// The entity was asked for twice at once.
+    Duplicate(Entity),
 }
 
 impl fmt::Display for QueryError {
@@ -80,6 +82,7 @@ impl fmt::Display for QueryError {
         match self {
             Self::NoSuchEntity(entity) => write!(f, "entity {entity:?} does not exist"),
             Self::NoMatch(entity) => write!(f, "entity {entity:?} does not match the query"),
+            Self::Duplicate(entity) => write!(f, "entity {entity:?} was asked for twice"),
         }
     }
 }
@@ -183,7 +186,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ) -> Result<[D::Item<'_>; N], QueryError> {
         for (position, entity) in entities.iter().enumerate() {
             if entities[..position].contains(entity) {
-                return Err(QueryError::NoMatch(*entity));
+                return Err(QueryError::Duplicate(*entity));
             }
         }
         // SAFETY: the entities differ, and `self` stays mutably borrowed.
@@ -220,11 +223,13 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         // caller excludes aliasing.
         unsafe {
             let columns = self.bind(plans, self.world.structure.tables.get(at.table));
-            if columns.next_blocks(row.index, row.index + 1).is_empty() || !columns.selects(row) {
+            if columns.next_blocks(row.index, row.index + 1).is_empty() {
                 return Err(QueryError::NoMatch(entity));
             }
-            columns.touch(row.index..row.index + 1);
-            Ok(D::item(&columns.data, row))
+            if !Columns::<D, F>::SELECTS_ROWS {
+                columns.touch(row.index..row.index + 1);
+            }
+            columns.visit(row).ok_or(QueryError::NoMatch(entity))
         }
     }
 

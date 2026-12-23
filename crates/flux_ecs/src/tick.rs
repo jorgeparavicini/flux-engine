@@ -28,9 +28,9 @@ pub struct Run {
 
 /// When something was added, and when it was last written.
 ///
-/// Atomic because the systems of one stage may stamp neighbouring rows; each
-/// cell is only ever compared by readers ordered after its writers, so no
-/// ordering is needed beyond the one that starts and ends a stage.
+/// Atomic because a system may stamp a block from several threads at once.
+/// They all write the same tick, and whoever compares it is ordered after
+/// them, so relaxed operations are enough.
 #[derive(Debug, Default)]
 pub struct Ticks {
     added: AtomicU64,
@@ -88,7 +88,15 @@ pub struct Stamp<'w> {
     pub run: Run,
 }
 
-impl Stamp<'_> {
+impl<'w> Stamp<'w> {
+    pub const fn of_resource(ticks: &'w Ticks, run: Run) -> Self {
+        Self {
+            own: ticks,
+            block: None,
+            run,
+        }
+    }
+
     #[inline]
     fn set(&self) {
         self.own.set_changed(self.run.this);

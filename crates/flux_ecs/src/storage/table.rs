@@ -3,6 +3,7 @@
 use super::column::Column;
 use crate::component::{ComponentId, Components};
 use crate::entity::Entity;
+use std::alloc::Layout;
 
 /// Marks a component that a table does not have.
 const NO_COLUMN: u16 = u16::MAX;
@@ -18,8 +19,8 @@ pub struct Table {
     lookup: Box<[u16]>,
     /// The columns whose values need dropping.
     drops: Box<[usize]>,
-    /// The components that react to leaving.
-    on_remove: Box<[ComponentId]>,
+    /// The components that something reacts to when they leave.
+    reacting_to_leaving: Box<[ComponentId]>,
     entities: Vec<Entity>,
     /// Rows every column has room for.
     capacity: usize,
@@ -28,23 +29,27 @@ pub struct Table {
 impl Table {
     /// # Panics
     ///
-    /// If `components` is not sorted and free of duplicates.
+    /// If `components` is not sorted and free of duplicates, or has 65,536
+    /// elements.
     pub fn new(components: Box<[ComponentId]>, infos: &Components) -> Self {
         assert!(
             components.is_sorted_by(|a, b| a < b),
             "a table's components are sorted and unique"
         );
+        assert!(
+            components.len() <= usize::from(NO_COLUMN),
+            "an entity has too many components"
+        );
         let mut lookup = vec![NO_COLUMN; components.last().map_or(0, |id| id.index() + 1)];
         for (column, id) in components.iter().enumerate() {
-            lookup[id.index()] = u16::try_from(column).expect("fewer than 65535 components");
+            lookup[id.index()] = u16::try_from(column).expect("checked above");
         }
         let columns: Box<[Column]> = components
             .iter()
             .map(|&id| Column::new(infos.info(id)))
             .collect();
-        let reacts = |&id: &ComponentId| infos.info(id).hooks.on_remove.is_some();
-        Self {
-            on_remove: components.iter().copied().filter(reacts).collect(),
+        let mut table = Self {
+            reacting_to_leaving: [].into(),
             drops: (0..columns.len())
                 .filter(|&column| columns[column].needs_drop())
                 .collect(),
@@ -53,7 +58,15 @@ impl Table {
             lookup: lookup.into(),
             entities: Vec::new(),
             capacity: 0,
-        }
+        };
+        table.update_reactions(infos);
+        table
+    }
+
+    /// Catches up with reactions added since the table was made.
+    pub fn update_reactions(&mut self, infos: &Components) {
+        let reacts = |id: &ComponentId| infos.info(*id).reactions.on_leaving();
+        self.reacting_to_leaving = self.components.iter().copied().filter(reacts).collect();
     }
 
     pub const fn len(&self) -> usize {
@@ -93,25 +106,40 @@ impl Table {
         &self.drops
     }
 
-    pub const fn on_remove(&self) -> &[ComponentId] {
-        &self.on_remove
+    pub const fn reacting_to_leaving(&self) -> &[ComponentId] {
+        &self.reacting_to_leaving
     }
 
     /// Makes room for `additional` more rows.
+    ///
+    /// # Panics
+    ///
+    /// If they cannot fit into memory. The table is unchanged then.
     #[inline]
     pub fn reserve(&mut self, additional: usize) {
-        let needed = self.len() + additional;
-        if needed > self.capacity {
-            self.grow(needed);
+        if additional > self.capacity - self.len() {
+            self.grow(additional);
         }
     }
 
     #[cold]
-    fn grow(&mut self, needed: usize) {
-        let capacity = needed.max(self.capacity * 2).max(4);
-        for column in &mut self.columns {
-            // SAFETY: every column was last grown to `self.capacity`.
-            unsafe { column.grow(self.capacity, capacity) };
+    fn grow(&mut self, additional: usize) {
+        const TOO_LARGE: &str = "table exceeds memory";
+        let needed = self.len().checked_add(additional).expect(TOO_LARGE);
+        let capacity = needed.max(self.capacity.saturating_mul(2)).max(4);
+        // Everything that can fail comes first, so that the columns always
+        // agree on their capacity.
+        let layouts = self
+            .columns
+            .iter()
+            .map(|column| column.layout_for(capacity));
+        let layouts: Option<Vec<Layout>> = layouts.collect();
+        let layouts = layouts.expect(TOO_LARGE);
+        self.entities.reserve(capacity - self.len());
+        for (column, layout) in self.columns.iter_mut().zip(layouts) {
+            // SAFETY: the layout is this column's for more rows than the
+            // `self.capacity` it was last grown to.
+            unsafe { column.grow(self.capacity, layout) };
         }
         self.capacity = capacity;
     }

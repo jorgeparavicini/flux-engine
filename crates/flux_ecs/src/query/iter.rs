@@ -144,11 +144,7 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
     ///
     /// The row is part of a span of these columns, and is visited once.
     #[inline]
-    unsafe fn visit(&self, row: usize) -> Option<D::Item<'w>> {
-        let row = Row {
-            entity: self.entities[row],
-            index: row,
-        };
+    pub unsafe fn visit(&self, row: Row) -> Option<D::Item<'w>> {
         if Self::SELECTS_ROWS {
             if !self.selects(row) {
                 return None;
@@ -158,6 +154,20 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
         // SAFETY: the row exists and is selected; the caller excludes
         // aliasing.
         Some(unsafe { D::item(&self.data, row) })
+    }
+
+    /// [`visit`](Self::visit), by row number.
+    ///
+    /// # Safety
+    ///
+    /// As for [`visit`](Self::visit).
+    #[inline]
+    unsafe fn visit_at(&self, index: usize) -> Option<D::Item<'w>> {
+        // SAFETY: the row exists. Unchecked, so that nothing remains of this
+        // where the entity is not used.
+        let entity = unsafe { *self.entities.get_unchecked(index) };
+        // SAFETY: passed on from the caller.
+        unsafe { self.visit(Row { entity, index }) }
     }
 }
 
@@ -190,7 +200,7 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
             if let Some(columns) = &self.columns {
                 for row in self.rows.by_ref() {
                     // SAFETY: the range yields every row of the span once.
-                    if let Some(item) = unsafe { columns.visit(row) } {
+                    if let Some(item) = unsafe { columns.visit_at(row) } {
                         return Some(item);
                     }
                 }
@@ -209,7 +219,7 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
         while let Some((columns, rows)) = current {
             for row in rows {
                 // SAFETY: as in `next`.
-                if let Some(item) = unsafe { columns.visit(row) } {
+                if let Some(item) = unsafe { columns.visit_at(row) } {
                     state = visit(state, item);
                 }
             }
@@ -265,7 +275,7 @@ fn split<D: QueryData, F: QueryFilter>(
     for (columns, rows) in batches {
         for row in rows.clone() {
             // SAFETY: batches are disjoint ranges of selected spans.
-            if let Some(item) = unsafe { columns.visit(row) } {
+            if let Some(item) = unsafe { columns.visit_at(row) } {
                 visit(item);
             }
         }

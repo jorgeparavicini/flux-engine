@@ -9,11 +9,18 @@ use crate::tick::Tick;
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// How a step ended; the outer error is a panic.
-pub type Outcome = Result<Result<(), SystemError>, Box<dyn Any + Send>>;
+/// How a step ended.
+pub enum Outcome {
+    Done,
+    /// It did not run, or had nothing to run on, and that is fine.
+    Skipped,
+    Failed(SystemError),
+    Panicked(Box<dyn Any + Send>),
+}
 
-/// Runs the plan's stages until one has a failure.
+/// Runs the plan's stages. Reports every failure at the end.
 pub fn run(
     nodes: &mut [Node],
     plan: &Plan,
@@ -22,56 +29,45 @@ pub fn run(
     single_threaded: bool,
 ) -> Result<(), ScheduleError> {
     let id = world.id();
+    let cancelled: Vec<AtomicBool> = nodes.iter().map(|_| AtomicBool::new(false)).collect();
+    // SAFETY: `UnsafeCell<T>` has the layout of `T`, and the nodes stay
+    // mutably borrowed.
+    let nodes = unsafe { &*(&raw mut *nodes as *const [UnsafeCell<Node>]) };
+    let mut failures = Vec::new();
     for stage in &plan.stages {
-        let running = Running::new(stage, nodes, world);
+        let running = Running {
+            stage,
+            nodes,
+            cancelled: &cancelled,
+            first_tick: world.advance(stage.steps.len()),
+        };
         let outcomes = if stage.is_exclusive {
             running.run_alone(world)
-        } else if single_threaded || stage.steps.len() == 1 || on_pool_already() {
+        } else if single_threaded || stage.is_serial || on_pool_already() {
             running.run_in_order(world, non_send)
         } else {
             pool::run(&running, world, non_send)
         };
-
         if stage.lanes > 0 {
-            settle(stage, nodes, &outcomes, world);
+            running.settle(&outcomes, world);
         }
-
-        let mut failures = Vec::new();
         for outcome in outcomes {
             match outcome {
-                Ok(Ok(())) => {}
-                Ok(Err(failure)) => failures.push(failure),
-                Err(panic) => resume_unwind(panic),
+                Outcome::Done | Outcome::Skipped => {}
+                Outcome::Failed(failure) => failures.push(failure),
+                Outcome::Panicked(panic) => resume_unwind(panic),
             }
-        }
-        if !failures.is_empty() {
-            return Err(ScheduleError { failures });
         }
         assert!(
             world.id() == id,
             "a system or command replaced the world under a running schedule"
         );
     }
-    Ok(())
-}
-
-/// Applies the commands of the stage's systems.
-fn settle(stage: &Stage, nodes: &mut [Node], outcomes: &[Outcome], world: &mut World) {
-    // A panic is about to unwind through the schedule, and nobody can say
-    // which systems should still take effect: none does.
-    let panicked = outcomes.iter().any(Result::is_err);
-    let mut nodes: Vec<Option<&mut Node>> = nodes.iter_mut().map(Some).collect();
-    let mut systems: Vec<(&mut [Deferred], bool)> = stage
-        .steps
-        .iter()
-        .zip(outcomes)
-        .map(|(step, outcome)| {
-            let node = nodes[step.node].take().expect("in a stage only once");
-            let succeeded = !panicked && matches!(outcome, Ok(Ok(())));
-            (node.system.runner_mut().deferred_mut(), succeeded)
-        })
-        .collect();
-    world.settle(&mut systems);
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(ScheduleError { failures })
+    }
 }
 
 /// Waiting for the pool on one of its own threads could starve it.
@@ -83,38 +79,22 @@ fn on_pool_already() -> bool {
 pub struct Running<'a> {
     pub stage: &'a Stage,
     nodes: &'a [UnsafeCell<Node>],
+    /// By node: whether it failed, or depends on one that did.
+    cancelled: &'a [AtomicBool],
     /// Steps take consecutive ticks, so ticks follow the schedule order no
     /// matter who runs first.
     first_tick: Tick,
 }
 
-// SAFETY: a node is only touched by the thread that runs its step, and every
-// step is run once.
+// SAFETY: a node is only touched by the thread that runs its step, every step
+// is run once, and `settle` comes after all of them.
 unsafe impl Sync for Running<'_> {}
 
-impl<'a> Running<'a> {
-    const fn new(stage: &'a Stage, nodes: &'a mut [Node], world: &mut World) -> Self {
-        Self {
-            stage,
-            // SAFETY: `UnsafeCell<T>` has the layout of `T`, and the nodes
-            // stay mutably borrowed.
-            nodes: unsafe { &*(&raw mut *nodes as *const [UnsafeCell<Node>]) },
-            first_tick: world.advance(stage.steps.len()),
-        }
-    }
-
+impl Running<'_> {
     /// Runs the only step of an exclusive stage.
     fn run_alone(&self, world: &mut World) -> Vec<Outcome> {
-        let step = &self.stage.steps[0];
         // SAFETY: run once, and nothing else runs.
-        let outcome = catch(|| unsafe {
-            if self.conditions_hold(step, world)? {
-                self.run_system(step, Host::Exclusive(world))
-            } else {
-                Ok(())
-            }
-        });
-        vec![outcome]
+        vec![unsafe { self.run_with_host(&self.stage.steps[0], Host::Exclusive(world)) }]
     }
 
     fn run_in_order(&self, world: &World, non_send: &NonSendResources) -> Vec<Outcome> {
@@ -125,8 +105,6 @@ impl<'a> Running<'a> {
             .collect()
     }
 
-    /// Runs a step's system if its conditions hold.
-    ///
     /// # Safety
     ///
     /// The step runs only once, while nothing that conflicts with it does,
@@ -137,44 +115,33 @@ impl<'a> Running<'a> {
         world: &World,
         non_send: Option<&NonSendResources>,
     ) -> Outcome {
-        let step = &self.stage.steps[at];
-        // SAFETY: passed on from the caller.
-        catch(|| unsafe {
-            if self.conditions_hold(step, world)? {
-                self.run_system(step, Host::Shared(world, non_send))
-            } else {
-                Ok(())
-            }
-        })
+        let host = Host::Shared {
+            world,
+            non_send,
+            triggered_by: &[],
+        };
+        // SAFETY: passed on from the caller; exclusive steps have stages of
+        // their own.
+        unsafe { self.run_with_host(&self.stage.steps[at], host) }
     }
 
-    /// # Safety
+    /// Runs a step unless it is cancelled or a condition says no.
     ///
-    /// As for [`run_step`](Self::run_step).
-    unsafe fn conditions_hold(&self, step: &Step, world: &World) -> Result<bool, SystemError> {
-        // SAFETY: only this step uses the node.
-        let node = unsafe { &mut *self.nodes[step.node].get() };
-        for condition in &mut node.conditions {
-            // SAFETY: passed on from the caller; conditions only read, and
-            // reserve nothing.
-            let holds = unsafe {
-                condition.runner_mut().run(
-                    Host::Shared(world, None),
-                    self.first_tick.after(step.offset),
-                    Lane::ONLY,
-                )
-            }?;
-            if !holds {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
+    /// Relaxed operations are enough for both: a step runs after those it
+    /// needs, and whatever makes sure of that also orders these.
+    ///
     /// # Safety
     ///
     /// As for [`run_step`](Self::run_step), and the host fits the system.
-    unsafe fn run_system(&self, step: &Step, host: Host<'_>) -> Result<(), SystemError> {
+    unsafe fn run_with_host(&self, step: &Step, host: Host<'_>) -> Outcome {
+        let mut needs = step.needs.iter();
+        if needs.any(|&node| self.cancelled[node].load(Ordering::Relaxed)) {
+            self.cancel(step);
+            return Outcome::Skipped;
+        }
+        if !step.gates.iter().all(|gate| gate.load(Ordering::Relaxed)) {
+            return Outcome::Skipped;
+        }
         // SAFETY: only this step uses the node.
         let node = unsafe { &mut *self.nodes[step.node].get() };
         let lane = Lane {
@@ -182,13 +149,45 @@ impl<'a> Running<'a> {
             count: self.stage.lanes,
         };
         let tick = self.first_tick.after(step.offset);
+        // Caught, because other steps may still be using the world.
         // SAFETY: passed on from the caller.
-        unsafe { node.system.runner_mut().run(host, tick, lane) }
+        let run = || unsafe { node.system.runner_mut().run(host, tick, lane) };
+        match catch_unwind(AssertUnwindSafe(run)) {
+            Ok(Ok(())) => Outcome::Done,
+            Ok(Err(error)) if error.is_benign() => Outcome::Skipped,
+            Ok(Err(error)) => {
+                self.cancel(step);
+                Outcome::Failed(error)
+            }
+            Err(panic) => {
+                self.cancel(step);
+                Outcome::Panicked(panic)
+            }
+        }
     }
-}
 
-/// Runs a step without letting a panic through: other steps may still be
-/// using the world.
-fn catch(step: impl FnOnce() -> Result<(), SystemError>) -> Outcome {
-    catch_unwind(AssertUnwindSafe(step))
+    fn cancel(&self, step: &Step) {
+        self.cancelled[step.node].store(true, Ordering::Relaxed);
+    }
+
+    /// Applies the commands of the stage's systems, all of which have ended.
+    fn settle(&self, outcomes: &[Outcome], world: &mut World) {
+        // A panic is about to unwind through the schedule, and nobody can say
+        // which systems should still take effect: none does.
+        let mut panics = outcomes.iter();
+        let panicked = panics.any(|outcome| matches!(outcome, Outcome::Panicked(_)));
+        let mut systems: Vec<(&mut [Deferred], bool)> = self
+            .stage
+            .steps
+            .iter()
+            .zip(outcomes)
+            .map(|(step, outcome)| {
+                // SAFETY: the step is over, and each has a node of its own.
+                let node = unsafe { &mut *self.nodes[step.node].get() };
+                let succeeded = !panicked && matches!(outcome, Outcome::Done);
+                (node.system.runner_mut().deferred_mut(), succeeded)
+            })
+            .collect();
+        world.settle(&mut systems);
+    }
 }

@@ -1,8 +1,10 @@
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::DeriveInput;
+use syn::parse::Parse;
+use syn::{DeriveInput, Token};
 
 pub fn derive(mut input: DeriveInput) -> syn::Result<TokenStream> {
+    reject_packed(&input)?;
     crate::require_thread_safe(&mut input);
     let fields = crate::struct_fields(&input, "Bundle")?;
     let members = crate::members(fields);
@@ -27,4 +29,26 @@ pub fn derive(mut input: DeriveInput) -> syn::Result<TokenStream> {
             }
         }
     })
+}
+
+/// Bundles hand out pointers to their fields, which have to be aligned.
+fn reject_packed(input: &DeriveInput) -> syn::Result<()> {
+    for attribute in &input.attrs {
+        if !attribute.path().is_ident("repr") {
+            continue;
+        }
+        attribute.parse_nested_meta(|meta| {
+            if meta.path.is_ident("packed") {
+                return Err(meta.error("a bundle cannot be packed: its fields must be aligned"));
+            }
+            // Skip the argument of the likes of `align(8)`.
+            if meta.input.peek(syn::token::Paren) {
+                let argument;
+                syn::parenthesized!(argument in meta.input);
+                argument.parse_terminated(syn::Lit::parse, Token![,])?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }

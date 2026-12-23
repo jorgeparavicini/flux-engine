@@ -76,6 +76,13 @@ impl Tables {
             .into()
     }
 
+    /// Catches up with reactions added since the tables were made.
+    pub fn update_reactions(&mut self, infos: &Components) {
+        for table in &mut self.list {
+            table.update_reactions(infos);
+        }
+    }
+
     /// Tables are only ever added, so a reader that remembers this number
     /// knows which ones it has not seen.
     pub const fn len(&self) -> usize {

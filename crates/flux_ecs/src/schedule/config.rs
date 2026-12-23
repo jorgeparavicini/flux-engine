@@ -1,60 +1,92 @@
-use super::{Node, Prepared};
+use super::{Bound, Node};
 use crate::World;
 use crate::access::SystemAccess;
 use crate::command::Deferred;
 use crate::entity::Lane;
 use crate::system::{BoxError, Host, IntoSystem, System, SystemOutput};
 use crate::tick::Run;
-use std::any::{TypeId, type_name};
+use std::any::{Any, TypeId, type_name};
+use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// A name for a group of systems, to order against as a whole.
+/// A name for a group of systems, to order and switch as a whole.
 ///
-/// Any type can be one:
+/// Any type that can be compared can be one, by itself or with one set per
+/// value:
 ///
 /// ```
 /// use flux_ecs::{IntoSystems, Schedule, SystemSet};
 ///
-/// struct Physics;
-/// impl SystemSet for Physics {}
-/// struct Rendering;
-/// impl SystemSet for Rendering {}
+/// #[derive(Debug, PartialEq)]
+/// enum Phase {
+///     Physics,
+///     Rendering,
+/// }
+/// impl SystemSet for Phase {}
 ///
 /// # fn collide() {}
 /// # fn draw() {}
 /// let mut schedule = Schedule::new();
-/// schedule.add(draw.in_set(Rendering));
-/// schedule.add(collide.in_set(Physics));
-/// schedule.order_sets(Physics, Rendering);
+/// schedule.add(draw.in_set(Phase::Rendering));
+/// schedule.add(collide.in_set(Phase::Physics));
+/// schedule.order_sets(Phase::Physics, Phase::Rendering);
 /// ```
-pub trait SystemSet: 'static {}
+pub trait SystemSet: fmt::Debug + PartialEq + Send + Sync + 'static {}
 
-/// What ordering constraints refer to: a function or a set.
-#[derive(Copy, Clone, Debug)]
-pub struct Label {
-    id: TypeId,
-    pub name: &'static str,
-    /// A set may be empty; a function that is not there is a mistake.
-    pub is_set: bool,
+/// A [`SystemSet`] of any type.
+pub trait AnySet: Any + Send + Sync {
+    fn is(&self, other: &dyn AnySet) -> bool;
+    fn name(&self) -> String;
+}
+
+impl<S: SystemSet> AnySet for S {
+    fn is(&self, other: &dyn AnySet) -> bool {
+        (other as &dyn Any).downcast_ref::<S>() == Some(self)
+    }
+
+    fn name(&self) -> String {
+        format!("{self:?}")
+    }
+}
+
+/// What ordering constraints refer to.
+#[derive(Clone)]
+pub enum Label {
+    Function { id: TypeId, name: &'static str },
+    Set(Arc<dyn AnySet>),
 }
 
 impl PartialEq for Label {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
+        match (self, other) {
+            (Self::Function { id, .. }, Self::Function { id: other, .. }) => id == other,
+            (Self::Set(set), Self::Set(other)) => set.is(&**other),
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for Label {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Function { name, .. } => f.write_str(name),
+            Self::Set(set) => f.write_str(&set.name()),
+        }
     }
 }
 
 impl Label {
-    fn of<T: 'static>(is_set: bool) -> Self {
-        Self {
-            id: TypeId::of::<T>(),
-            name: type_name::<T>(),
-            is_set,
+    fn of_function<F: 'static>() -> Self {
+        Self::Function {
+            id: TypeId::of::<F>(),
+            name: type_name::<F>(),
         }
     }
 
-    pub fn of_set<S: SystemSet>(_set: &S) -> Self {
-        Self::of::<S>(true)
+    pub fn of_set(set: impl SystemSet) -> Self {
+        Self::Set(Arc::new(set))
     }
 }
 
@@ -66,7 +98,7 @@ impl Label {
 )]
 pub trait IntoLabel<Marker> {
     #[doc(hidden)]
-    fn label(&self) -> LabelToken;
+    fn into_label(self) -> LabelToken;
 }
 
 /// Keeps [`Label`] out of the public interface.
@@ -77,14 +109,14 @@ pub struct LabelToken(Label);
 pub struct SetMarker;
 
 impl<S: SystemSet> IntoLabel<SetMarker> for S {
-    fn label(&self) -> LabelToken {
+    fn into_label(self) -> LabelToken {
         LabelToken(Label::of_set(self))
     }
 }
 
 impl<M, Out, F: IntoSystem<M, Out>> IntoLabel<(M, Out)> for F {
-    fn label(&self) -> LabelToken {
-        LabelToken(Label::of::<F>(false))
+    fn into_label(self) -> LabelToken {
+        LabelToken(Label::of_function::<F>())
     }
 }
 
@@ -107,21 +139,24 @@ pub trait IntoSystems<Marker>: Sized {
 
     /// Goes before the given system or set, which sees everything this does.
     fn before<M>(self, other: impl IntoLabel<M>) -> Systems {
-        let LabelToken(label) = other.label();
-        self.into_systems().each(|node| node.before.push(label))
+        let LabelToken(label) = other.into_label();
+        self.into_systems()
+            .each(|node| node.before.push(label.clone()))
     }
 
     /// Goes after the given system or set, and sees everything it did.
     fn after<M>(self, other: impl IntoLabel<M>) -> Systems {
-        let LabelToken(label) = other.label();
-        self.into_systems().each(|node| node.after.push(label))
+        let LabelToken(label) = other.into_label();
+        self.into_systems()
+            .each(|node| node.after.push(label.clone()))
     }
 
     /// Makes the systems members of `set`, so that others can be ordered
     /// against them as a whole.
     fn in_set(self, set: impl SystemSet) -> Systems {
-        let label = Label::of_set(&set);
-        self.into_systems().each(|node| node.labels.push(label))
+        let label = Label::of_set(set);
+        self.into_systems()
+            .each(|node| node.labels.push(label.clone()))
     }
 
     /// Goes through the elements of the tuple one after another.
@@ -137,12 +172,20 @@ pub trait IntoSystems<Marker>: Sized {
     }
 
     /// Runs only if `condition` returns true. The condition is a system that
-    /// changes nothing; it is asked right before each system it applies to.
-    fn run_if<M>(self, condition: impl IntoSystem<M, bool> + Clone) -> Systems {
-        self.into_systems().each(|node| {
-            let condition = Box::new(condition.clone().into_system());
-            node.conditions.push(Prepared::Unbound(condition));
-        })
+    /// changes nothing. It is asked once, before the first of these systems.
+    fn run_if<M>(self, condition: impl IntoSystem<M, bool>) -> Systems {
+        let mut systems = self.into_systems();
+        let (gate, is_open) = Node::gate(condition);
+        let members = 0..systems.nodes.len();
+        for node in &mut systems.nodes {
+            node.gates.push(Arc::clone(&is_open));
+        }
+        let gate_position = members.end;
+        systems
+            .chained
+            .extend(members.map(|member| (gate_position, member)));
+        systems.nodes.push(gate);
+        systems
     }
 }
 
@@ -180,11 +223,8 @@ where
     fn into_systems(self) -> Systems {
         Systems {
             nodes: vec![Node {
-                labels: vec![Label::of::<F>(false)],
-                before: Vec::new(),
-                after: Vec::new(),
-                system: Prepared::Unbound(Box::new(Fallible(self.into_system()))),
-                conditions: Vec::new(),
+                labels: vec![Label::of_function::<F>()],
+                ..Node::new(Fallible(self.into_system()))
             }],
             chained: Vec::new(),
             parts: vec![Range { start: 0, end: 1 }],
@@ -216,6 +256,66 @@ unsafe impl<S: System<Out: SystemOutput>> System for Fallible<S> {
     ) -> Result<(), BoxError> {
         // SAFETY: passed on from the caller.
         unsafe { self.0.run(host, run, first_lane, deferred) }?.into_result()
+    }
+}
+
+/// A run condition: a system that notes its answer for others to see.
+struct Gate<S> {
+    condition: S,
+    is_open: Arc<AtomicBool>,
+}
+
+// SAFETY: everything but the result is the inner system's.
+unsafe impl<S: System<Out = bool>> System for Gate<S> {
+    type Out = ();
+
+    fn name(&self) -> &'static str {
+        self.condition.name()
+    }
+
+    fn init(&mut self, world: &mut World, access: &mut SystemAccess) {
+        self.condition.init(world, access);
+    }
+
+    unsafe fn run(
+        &mut self,
+        host: Host<'_>,
+        run: Run,
+        first_lane: Lane,
+        deferred: &mut [Deferred],
+    ) -> Result<(), BoxError> {
+        // SAFETY: passed on from the caller.
+        let answer = unsafe { self.condition.run(host, run, first_lane, deferred) }?;
+        // Relaxed: whoever looks is ordered after this system.
+        self.is_open.store(answer, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl Node {
+    fn new(system: impl System<Out = ()>) -> Self {
+        Self {
+            labels: Vec::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+            system: Bound::No(Box::new(system)),
+            is_condition: false,
+            gates: Vec::new(),
+        }
+    }
+
+    /// A node that asks `condition`, and where to find its latest answer.
+    pub fn gate<M>(condition: impl IntoSystem<M, bool>) -> (Self, Arc<AtomicBool>) {
+        let is_open = Arc::new(AtomicBool::new(false));
+        let gate = Gate {
+            condition: condition.into_system(),
+            is_open: Arc::clone(&is_open),
+        };
+        let node = Self {
+            is_condition: true,
+            ..Self::new(gate)
+        };
+        (node, is_open)
     }
 }
 

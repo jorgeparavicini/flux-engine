@@ -84,6 +84,7 @@ mod event;
 mod hash;
 mod hierarchy;
 mod query;
+mod reaction;
 mod relation;
 mod resource;
 mod schedule;
@@ -95,15 +96,16 @@ mod world;
 
 pub use bundle::Bundle;
 pub use command::{Commands, EntityCommands};
-pub use component::{Component, Hook, Hooks, Immutable, Storage, Tracked, Untracked};
+pub use component::{Component, Immutable, Storage, Tracked, Untracked};
 pub use entity::Entity;
 pub use event::{EventReader, EventWriter};
 pub use flux_ecs_macros::{Bundle, Component, Resource, SystemParam};
 pub use hierarchy::propagate;
 pub use query::{
-    Added, Changed, Has, MaybeChanged, Or, Query, QueryData, QueryError, QueryFilter, QueryIter,
-    QueryState, ReadOnlyQueryData, SingleError, With, Without,
+    Added, Changed, Contiguous, Has, MaybeChanged, Or, Query, QueryData, QueryError, QueryFilter,
+    QueryIter, QueryState, ReadOnlyQueryData, SingleError, With, Without,
 };
+pub use reaction::{Add, Discard, Hook, Hooks, Insert, Lifecycle, On, Remove};
 pub use relation::{ChildOf, OnTargetDespawn, Relation};
 pub use resource::{NonSendResources, Res, ResMut, Resource};
 pub use schedule::{ImplicitOrder, IntoSystems, Schedule, ScheduleError, SystemSet, Systems};

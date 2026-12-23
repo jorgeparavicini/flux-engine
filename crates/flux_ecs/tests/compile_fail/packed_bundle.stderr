@@ -1,0 +1,5 @@
+error: a bundle cannot be packed: its fields must be aligned
+ --> tests/compile_fail/packed_bundle.rs:9:11
+  |
+9 | #[repr(C, packed)]
+  |           ^^^^^^

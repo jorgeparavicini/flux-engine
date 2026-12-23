@@ -9,11 +9,13 @@ pub use config::{IntoSystems, SystemSet, Systems};
 
 use crate::World;
 use crate::resource::NonSendResources;
-use crate::system::{System, SystemError, SystemRunner};
+use crate::system::{IntoSystem, System, SystemError, SystemRunner};
 use crate::world::WorldId;
 use config::Label;
 use plan::Plan;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// An ordered collection of systems.
 ///
@@ -62,6 +64,8 @@ pub struct Schedule {
     chained: Vec<(usize, usize)>,
     /// Pairs of sets, the first before the second.
     set_order: Vec<(Label, Label)>,
+    /// Conditions that apply to whole sets.
+    set_gates: Vec<(Label, Arc<AtomicBool>)>,
     plan: Option<Plan>,
     /// The world the systems and the plan were made for.
     world: Option<WorldId>,
@@ -74,40 +78,43 @@ struct Node {
     labels: Vec<Label>,
     before: Vec<Label>,
     after: Vec<Label>,
-    system: Prepared<()>,
-    /// It runs only if all of these say so.
-    conditions: Vec<Prepared<bool>>,
+    system: Bound,
+    /// Whether it is a run condition.
+    is_condition: bool,
+    /// It runs only if all of these are true. The conditions that set them
+    /// are nodes of their own, ordered before this one.
+    gates: Vec<Arc<AtomicBool>>,
 }
 
-/// A system, bound to the schedule's world or not yet.
-enum Prepared<Out> {
-    Unbound(Box<dyn System<Out = Out>>),
-    Bound(SystemRunner<Out>),
+/// A system that is bound to the schedule's world, or not yet.
+enum Bound {
+    No(Box<dyn System<Out = ()>>),
+    Yes(SystemRunner<()>),
     /// Only while changing from one to the other.
-    Taken,
+    Changing,
 }
 
-impl<Out: 'static> Prepared<Out> {
+impl Bound {
     /// Binds the system to `world`; `again` starts over if it is bound.
     fn bind(&mut self, world: &mut World, again: bool) {
-        *self = match std::mem::replace(self, Self::Taken) {
-            Self::Bound(runner) if !again => Self::Bound(runner),
-            Self::Bound(runner) => Self::Bound(SystemRunner::new(runner.into_system(), world)),
-            Self::Unbound(system) => Self::Bound(SystemRunner::new(system, world)),
-            Self::Taken => unreachable!("a panic while binding poisons the schedule"),
+        *self = match std::mem::replace(self, Self::Changing) {
+            Self::Yes(runner) if !again => Self::Yes(runner),
+            Self::Yes(runner) => Self::Yes(SystemRunner::new(runner.into_system(), world)),
+            Self::No(system) => Self::Yes(SystemRunner::new(system, world)),
+            Self::Changing => panic!("an earlier attempt to prepare this schedule panicked"),
         };
     }
 
-    fn runner(&self) -> &SystemRunner<Out> {
+    fn runner(&self) -> &SystemRunner<()> {
         match self {
-            Self::Bound(runner) => runner,
+            Self::Yes(runner) => runner,
             _ => unreachable!("bound before it is used"),
         }
     }
 
-    fn runner_mut(&mut self) -> &mut SystemRunner<Out> {
+    fn runner_mut(&mut self) -> &mut SystemRunner<()> {
         match self {
-            Self::Bound(runner) => runner,
+            Self::Yes(runner) => runner,
             _ => unreachable!("bound before it is used"),
         }
     }
@@ -172,7 +179,23 @@ impl Schedule {
     /// `second`, now and in the future.
     pub fn order_sets<A: SystemSet, B: SystemSet>(&mut self, first: A, second: B) -> &mut Self {
         self.set_order
-            .push((Label::of_set(&first), Label::of_set(&second)));
+            .push((Label::of_set(first), Label::of_set(second)));
+        self.plan = None;
+        self
+    }
+
+    /// Runs the systems of `set`, now and in the future, only if `condition`
+    /// returns true. It is asked once per run, before the first of them.
+    pub fn run_set_if<M>(
+        &mut self,
+        set: impl SystemSet,
+        condition: impl IntoSystem<M, bool>,
+    ) -> &mut Self {
+        let set = Label::of_set(set);
+        let (mut gate, is_open) = Node::gate(condition);
+        gate.before.push(set.clone());
+        self.nodes.push(gate);
+        self.set_gates.push((set, is_open));
         self.plan = None;
         self
     }
@@ -192,9 +215,9 @@ impl Schedule {
     /// # Errors
     ///
     /// If systems fail. What a failed system wrote stays, but its commands
-    /// are discarded. Systems that did not have to wait for a failed one
-    /// still take effect, up to the next point where commands are applied;
-    /// nothing after that point runs.
+    /// are discarded, and systems that were told to go after it do not run.
+    /// All others do. A failed or skipped system looks back further the next
+    /// time, so it misses no change or event.
     ///
     /// # Panics
     ///
@@ -242,26 +265,14 @@ impl Schedule {
         }
         for node in &mut self.nodes {
             node.system.bind(world, moved);
-            for condition in &mut node.conditions {
-                condition.bind(world, moved);
-                let runner = condition.runner();
-                assert!(
-                    runner.access().is_read_only(),
-                    "run condition `{}` changes the world; conditions may only read",
-                    runner.name()
-                );
-                assert!(
-                    !runner.access().uses_non_send(),
-                    "run condition `{}` uses non-send values, which is not supported",
-                    runner.name()
-                );
-            }
+            let runner = node.system.runner();
+            runner.assert_not_observer();
+            assert!(
+                !node.is_condition || runner.access().is_read_only(),
+                "run condition `{}` changes the world; conditions may only read",
+                runner.name()
+            );
         }
-        self.plan = Some(Plan::new(
-            &self.nodes,
-            &self.chained,
-            &self.set_order,
-            world,
-        ));
+        self.plan = Some(Plan::new(self, world));
     }
 }

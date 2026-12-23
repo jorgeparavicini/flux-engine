@@ -2,12 +2,14 @@
 //! them with exclusive access.
 
 mod deferred;
+mod reactions;
 
 pub use deferred::DeferredWorld;
 
+use reactions::Observers;
+
 use crate::bundle::{Bundle, BundleId};
-use crate::command::CommandQueue;
-use crate::component::{Component, ComponentId, Hook, Hooks, WritesInPlace};
+use crate::component::{Component, ComponentId, WritesInPlace};
 use crate::entity::Entity;
 use crate::event::Events;
 use crate::hash::FastSet;
@@ -15,7 +17,7 @@ use crate::query::{QueryData, QueryFilter, QueryState};
 use crate::relation::{OnTargetDespawn, Relation};
 use crate::resource::{Resource, Resources};
 use crate::structure::{Replaced, Structure};
-use crate::tick::{Mut, Run, Tick};
+use crate::tick::{Mut, Run, Stamp, Tick};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Tells worlds apart, so that nothing prepared for one is used on another.
@@ -28,10 +30,6 @@ impl WorldId {
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
 }
-
-/// How deep reactions may trigger further reactions before it is taken for a
-/// loop.
-const MAX_REACTION_DEPTH: u32 = 64;
 
 /// Entities with their components, and resources.
 ///
@@ -55,9 +53,7 @@ const MAX_REACTION_DEPTH: u32 = 64;
 /// ```
 pub struct World {
     id: WorldId,
-    /// What hooks recorded while an operation was under way.
-    queue: CommandQueue,
-    reaction_depth: u32,
+    observers: Observers,
     /// Stamped on writes. Moves on whenever a reader runs, so that whatever
     /// is written afterwards is new to it.
     tick: Tick,
@@ -82,8 +78,7 @@ impl World {
     pub fn new() -> Self {
         Self {
             id: WorldId::next(),
-            queue: CommandQueue::default(),
-            reaction_depth: 0,
+            observers: Observers::default(),
             tick: Tick::ZERO.after(1),
             structure: Structure::default(),
             resources: Resources::default(),
@@ -99,20 +94,39 @@ impl World {
     pub fn spawn<B: Bundle>(&mut self, bundle: B) -> Entity {
         let id = self.structure.register_bundle::<B>();
         let entity = self.structure.spawner(id, self.tick).spawn(bundle);
+        self.structure.link(entity, id);
         self.arrived(id, &[entity], Replaced::default());
         entity
     }
 
     /// Creates an entity per bundle, faster than one [`spawn`](Self::spawn)
-    /// at a time. Hooks see all of them at once.
+    /// at a time. Hooks and observers are told of all of them at once.
     pub fn spawn_batch<B: Bundle>(&mut self, bundles: impl IntoIterator<Item = B>) -> Vec<Entity> {
         let id = self.structure.register_bundle::<B>();
-        let bundles = bundles.into_iter();
+        if self.structure.bundles.info(id).is_reactive {
+            // Collected first: an iterator that panics halfway would leave
+            // entities that nothing reacted to.
+            #[expect(clippy::needless_collect, reason = "it changes when the iterator runs")]
+            let bundles: Vec<B> = bundles.into_iter().collect();
+            let entities = self.spawn_all(id, bundles.into_iter());
+            for &entity in &entities {
+                self.structure.link(entity, id);
+            }
+            self.arrived(id, &entities, Replaced::default());
+            entities
+        } else {
+            self.spawn_all(id, bundles.into_iter())
+        }
+    }
+
+    fn spawn_all<B: Bundle>(
+        &mut self,
+        id: BundleId,
+        bundles: impl Iterator<Item = B>,
+    ) -> Vec<Entity> {
         let mut spawner = self.structure.spawner(id, self.tick);
         spawner.reserve(bundles.size_hint().0);
-        let entities: Vec<Entity> = bundles.map(|bundle| spawner.spawn(bundle)).collect();
-        self.arrived(id, &entities, Replaced::default());
-        entities
+        bundles.map(|bundle| spawner.spawn(bundle)).collect()
     }
 
     /// Makes room for `count` more entities with exactly the components of
@@ -130,14 +144,10 @@ impl World {
         if !self.is_alive(entity) {
             return false;
         }
-        let relations = self.structure.relations();
-        if relations
-            .iter()
-            .all(|relation| relation.links.sources(entity).is_empty())
-        {
-            self.despawn_one(entity);
-        } else {
+        if self.structure.entities.ties(entity).target {
             self.despawn_with_sources(entity);
+        } else {
+            self.despawn_one(entity);
         }
         self.react();
         true
@@ -175,7 +185,7 @@ impl World {
 
     fn despawn_one(&mut self, entity: Entity) {
         for id in self.structure.reacting_to_despawn(entity) {
-            self.call_hook(id, &[entity], |hooks| hooks.on_remove);
+            self.notify_leaving(id, entity, true);
         }
         self.structure.despawn(entity);
     }
@@ -215,6 +225,7 @@ impl World {
             return false;
         }
         let id = self.structure.register_bundle::<B>();
+        self.leaving(entity, id, false);
         let replaced = self.structure.insert(entity, id, bundle, self.tick);
         self.arrived(id, &[entity], replaced);
         true
@@ -228,7 +239,7 @@ impl World {
             return false;
         }
         let id = self.structure.register_bundle::<B>();
-        self.departing(entity, id);
+        self.leaving(entity, id, true);
         self.structure.remove(entity, id);
         self.react();
         true
@@ -239,7 +250,7 @@ impl World {
         let id = self.structure.register::<T>();
         self.structure.find(entity, id)?;
         let bundle = self.structure.register_bundle::<T>();
-        self.departing(entity, bundle);
+        self.leaving(entity, bundle, true);
         let value = self.structure.take(entity, id, bundle);
         self.react();
         value
@@ -248,7 +259,7 @@ impl World {
     fn remove_component(&mut self, entity: Entity, id: ComponentId) {
         let structure = &mut self.structure;
         let bundle = structure.bundles.register_single(id, &structure.components);
-        self.departing(entity, bundle);
+        self.leaving(entity, bundle, true);
         self.structure.remove(entity, bundle);
     }
 
@@ -331,14 +342,7 @@ impl World {
         };
         // SAFETY: the world is borrowed mutably.
         let (value, ticks) = unsafe { self.resources.get_mut(id) }?;
-        Some(Mut::new(
-            value,
-            crate::tick::Stamp {
-                own: ticks,
-                block: None,
-                run,
-            },
-        ))
+        Some(Mut::new(value, Stamp::of_resource(ticks, run)))
     }
 
     /// Sends an event to every [`EventReader`](crate::EventReader).
@@ -383,103 +387,5 @@ impl World {
         let first = self.tick;
         self.tick = first.after(count as u64);
         first
-    }
-}
-
-/// # Reactions
-impl World {
-    /// Links relations and calls hooks after `entities` received bundle `id`,
-    /// then applies what the hooks recorded.
-    fn arrived(&mut self, id: BundleId, entities: &[Entity], replaced: Replaced) {
-        if !self.structure.bundles.info(id).reactive {
-            return;
-        }
-        let components = self.structure.bundles.info(id).components.clone();
-        for &component in &components {
-            if let Some(kind) = self.structure.components.info(component).relation {
-                for &entity in entities {
-                    let target = self.structure.link(entity, component);
-                    if !self.is_alive(target) || target == entity {
-                        self.target_is_gone(entity, component, target, kind.on_target_despawn);
-                    }
-                }
-            }
-        }
-        for (position, &component) in components.iter().enumerate() {
-            self.call_hook(component, entities, |hooks| {
-                if replaced.contains(position) {
-                    hooks.on_replace
-                } else {
-                    hooks.on_add
-                }
-            });
-        }
-        self.react();
-    }
-
-    /// Queues what would have happened had the target died just now. An
-    /// entity that points at itself merely loses the relation.
-    fn target_is_gone(
-        &mut self,
-        source: Entity,
-        relation: ComponentId,
-        target: Entity,
-        policy: OnTargetDespawn,
-    ) {
-        self.queue.push(move |world| {
-            if policy == OnTargetDespawn::Despawn && source != target {
-                world.despawn(source);
-            } else if world.is_alive(source) {
-                world.remove_component(source, relation);
-                world.react();
-            }
-        });
-    }
-
-    /// Calls the remove hooks of those components of bundle `id` that
-    /// `entity` has.
-    fn departing(&mut self, entity: Entity, id: BundleId) {
-        if !self.structure.bundles.info(id).reactive {
-            return;
-        }
-        for component in self.structure.bundles.info(id).components.clone() {
-            if self.structure.find(entity, component).is_some() {
-                self.call_hook(component, &[entity], |hooks| hooks.on_remove);
-            }
-        }
-    }
-
-    fn call_hook(
-        &mut self,
-        id: ComponentId,
-        entities: &[Entity],
-        select: impl FnOnce(&Hooks) -> Option<Hook>,
-    ) {
-        if let Some(hook) = select(&self.structure.components.info(id).hooks) {
-            hook(&mut DeferredWorld::new(self), entities);
-        }
-    }
-
-    /// Applies what hooks recorded during the operation that just completed.
-    fn react(&mut self) {
-        /// Restores the depth even if a reaction panics.
-        struct Nested<'w>(&'w mut World);
-        impl Drop for Nested<'_> {
-            fn drop(&mut self) {
-                self.0.reaction_depth -= 1;
-            }
-        }
-
-        if self.queue.is_empty() {
-            return;
-        }
-        assert!(
-            self.reaction_depth < MAX_REACTION_DEPTH,
-            "component hooks keep triggering each other"
-        );
-        self.reaction_depth += 1;
-        let nested = Nested(self);
-        let mut queue = std::mem::take(&mut nested.0.queue);
-        queue.apply(nested.0);
     }
 }

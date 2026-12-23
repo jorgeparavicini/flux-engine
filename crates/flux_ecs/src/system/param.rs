@@ -4,10 +4,10 @@ use crate::access::{QueryAccess, SystemAccess};
 use crate::command::{Commands, Deferred};
 use crate::component::ComponentId;
 use crate::entity::{Entity, Lane};
-use crate::query::{PreparedQuery, Query, QueryData, QueryFilter, prepare};
+use crate::query::{PreparedQuery, Query, QueryData, QueryFilter, SingleError, prepare};
 use crate::relation::{Links, Relation};
 use crate::resource::{NonSendResources, Res, ResMut, Resource, ResourceId};
-use crate::tick::Run;
+use crate::tick::{Mut, Run, Stamp};
 use std::any::type_name;
 use std::cell::UnsafeCell;
 use std::fmt;
@@ -54,6 +54,7 @@ pub unsafe trait SystemParam: Sized {
 pub struct SystemCx<'w, 's> {
     pub(crate) world: &'w World,
     pub(super) non_send: Option<&'w NonSendResources>,
+    pub(crate) triggered_by: &'w [Entity],
     pub(crate) run: Run,
     pub(super) first_lane: Lane,
     /// One per `Commands`; each is only borrowed by its own.
@@ -62,20 +63,34 @@ pub struct SystemCx<'w, 's> {
 
 /// Why a parameter is not available.
 #[derive(Debug)]
-pub struct ParamError(String);
+pub struct ParamError {
+    message: String,
+    /// Whether the system is just not needed now, rather than broken.
+    pub(crate) is_benign: bool,
+}
 
 impl ParamError {
     pub(crate) fn missing<T>() -> Self {
-        Self(format!(
-            "`{}` does not exist; was it inserted, and by a system this one is ordered after?",
-            type_name::<T>()
-        ))
+        Self {
+            message: format!(
+                "`{}` does not exist; was it inserted, and by a system this one is ordered after?",
+                type_name::<T>()
+            ),
+            is_benign: false,
+        }
+    }
+
+    fn unmatched<P>(error: SingleError) -> Self {
+        Self {
+            message: format!("`{}`: {error}", type_name::<P>()),
+            is_benign: true,
+        }
     }
 }
 
 impl fmt::Display for ParamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -115,8 +130,8 @@ unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Query<'_, '_, D, F> {
 
 /// The one entity that matches a query, as a system parameter.
 ///
-/// The system fails if there is none, or more than one; ask for
-/// `Option<Single<..>>` if there may be none.
+/// A schedule skips the system while there is none, or more than one; ask for
+/// `Option<Single<..>>` to run without.
 pub struct Single<'w, D: QueryData, F: QueryFilter = ()> {
     item: D::Item<'w>,
     _filter: PhantomData<fn() -> F>,
@@ -158,7 +173,7 @@ unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Single<'_, D, F> {
     ) -> Result<Single<'w, D, F>, ParamError> {
         // SAFETY: passed on from the caller.
         let single: Option<Self::Item<'w, 's>> = unsafe { Option::<Self>::fetch(state, cx) }?;
-        single.ok_or_else(|| ParamError(format!("no entity matches `{}`", type_name::<Self>())))
+        single.ok_or_else(|| ParamError::unmatched::<Self>(SingleError::NoMatch))
     }
 }
 
@@ -177,16 +192,15 @@ unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Option<Single<'_, D, F
     ) -> Result<Option<Single<'w, D, F>>, ParamError> {
         // SAFETY: the access was declared.
         let query: Query<'w, 's, D, F> = unsafe { state.query(cx.world, cx.run) };
-        let mut matches = query.into_iter_mut();
-        let Some(item) = matches.next() else {
-            return Ok(None);
-        };
-        if matches.next().is_some() {
-            return Err(ParamError(format!(
-                "more than one entity matches `{}`",
-                type_name::<Self>()
-            )));
+        // Looked at first, so that a failure marks nothing as changed.
+        match query.single() {
+            Ok(_) => {}
+            Err(SingleError::NoMatch) => return Ok(None),
+            Err(error @ SingleError::SeveralMatches) => {
+                return Err(ParamError::unmatched::<Self>(error));
+            }
         }
+        let item = query.into_iter_mut().next().expect("just matched");
         Ok(Some(Single {
             item,
             _filter: PhantomData,
@@ -255,7 +269,7 @@ resource_param!(Res, Resource, false, |id, cx| {
 resource_param!(ResMut, Resource, true, |id, cx| {
     // SAFETY: the declared write excludes every other use.
     let found = unsafe { cx.world.resources.get_mut::<T>(id) };
-    found.map(|(value, ticks)| ResMut::new(value, ticks, cx.run))
+    found.map(|(value, ticks)| Mut::new(value, Stamp::of_resource(ticks, cx.run)))
 });
 
 /// Shared access to a value in [`NonSendResources`], as a system parameter.
@@ -504,7 +518,7 @@ macro_rules! param_set {
                     all.merge(&own);
                     state
                 },)*);
-                *access = all;
+                access.merge(&all);
                 state
             }
 

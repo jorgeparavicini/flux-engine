@@ -67,6 +67,18 @@ impl CommandQueue {
         }
     }
 
+    /// Moves everything recorded in `other` to the end of this queue.
+    pub fn append(&mut self, other: &mut Self) {
+        self.bytes.extend_from_slice(&other.bytes[other.next..]);
+        other.bytes.clear();
+        other.next = 0;
+    }
+
+    /// Runs the next closure. Returns false if there is none.
+    pub fn apply_next(&mut self, world: &mut World) -> bool {
+        self.consume_next(Some(world))
+    }
+
     /// Consumes the next closure. Returns false if there is none.
     fn consume_next(&mut self, world: Option<&mut World>) -> bool {
         if self.is_empty() {
@@ -82,12 +94,6 @@ impl CommandQueue {
             consume(at.add(size_of::<Header>()), world);
         }
         true
-    }
-
-    /// Runs everything recorded, in order, and leaves the queue empty.
-    pub fn apply(&mut self, world: &mut World) {
-        while self.consume_next(Some(world)) {}
-        self.clear();
     }
 
     /// Drops everything recorded.

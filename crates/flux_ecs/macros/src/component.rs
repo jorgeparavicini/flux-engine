@@ -10,7 +10,8 @@ struct Options {
     /// What happens to the sources, for relations.
     relation: Option<TokenStream>,
     on_add: Option<Expr>,
-    on_replace: Option<Expr>,
+    on_insert: Option<Expr>,
+    on_discard: Option<Expr>,
     on_remove: Option<Expr>,
 }
 
@@ -37,11 +38,12 @@ impl Options {
                     }
                     Some("relation") => options.relation = Some(quote!(Unlink)),
                     Some("on_add") => options.on_add = Some(meta.value()?.parse()?),
-                    Some("on_replace") => options.on_replace = Some(meta.value()?.parse()?),
+                    Some("on_insert") => options.on_insert = Some(meta.value()?.parse()?),
+                    Some("on_discard") => options.on_discard = Some(meta.value()?.parse()?),
                     Some("on_remove") => options.on_remove = Some(meta.value()?.parse()?),
                     _ => {
                         return Err(meta.error(
-                            "expected `sparse`, `tracked`, `relation`, `on_add`, `on_replace` or `on_remove`",
+                            "expected `sparse`, `tracked`, `relation`, `on_add`, `on_insert`, `on_discard` or `on_remove`",
                         ));
                     }
                 }
@@ -80,9 +82,10 @@ pub fn derive(mut input: DeriveInput) -> syn::Result<TokenStream> {
             |hook| quote!(::core::option::Option::Some(#hook)),
         )
     };
-    let (on_add, on_replace, on_remove) = (
+    let (on_add, on_insert, on_discard, on_remove) = (
         hook(&options.on_add),
-        hook(&options.on_replace),
+        hook(&options.on_insert),
+        hook(&options.on_discard),
         hook(&options.on_remove),
     );
 
@@ -112,7 +115,8 @@ pub fn derive(mut input: DeriveInput) -> syn::Result<TokenStream> {
             const STORAGE: ::flux_ecs::Storage = ::flux_ecs::Storage::#storage;
             const HOOKS: ::flux_ecs::Hooks = ::flux_ecs::Hooks {
                 on_add: #on_add,
-                on_replace: #on_replace,
+                on_insert: #on_insert,
+                on_discard: #on_discard,
                 on_remove: #on_remove,
             };
             const RELATION: ::core::option::Option<::flux_ecs::__private::RelationKind> =

@@ -60,6 +60,7 @@ pub unsafe trait ReadOnlyQueryData: QueryData<ReadOnly = Self> {}
     note = "only `&T`, `Entity`, and `&mut T` of components that are not `tracked` are"
 )]
 pub unsafe trait Contiguous: QueryData {
+    /// What each run of rows yields.
     type Slice<'w>;
 
     /// # Safety

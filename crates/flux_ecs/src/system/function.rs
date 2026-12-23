@@ -116,12 +116,18 @@ where
         first_lane: Lane,
         deferred: &mut [Deferred],
     ) -> Result<Out, BoxError> {
-        let Host::Shared(world, non_send) = host else {
+        let Host::Shared {
+            world,
+            non_send,
+            triggered_by,
+        } = host
+        else {
             unreachable!("only exclusive systems get an exclusive world");
         };
         let cx = SystemCx {
             world,
             non_send,
+            triggered_by,
             run,
             first_lane,
             // SAFETY: `UnsafeCell<T>` has the layout of `T`, and the slice

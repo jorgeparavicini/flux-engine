@@ -4,6 +4,7 @@ use crate::World;
 use crate::access::SystemAccess;
 use crate::resource::{Resource, ResourceId};
 use crate::system::{ParamError, SystemCx, SystemParam};
+use crate::tick::Tick;
 use std::collections::VecDeque;
 
 /// The events of type `E` sent lately, oldest first.
@@ -43,9 +44,10 @@ impl<E> Events<E> {
     /// Drops the events of the previous frame.
     pub(crate) fn end_frame(&mut self) {
         let old = usize::try_from(self.frame - self.first).expect("part of the buffer");
+        let end = self.end();
+        // The numbers first: dropping an event may panic.
+        self.first = std::mem::replace(&mut self.frame, end);
         self.buffer.drain(..old);
-        self.first = self.frame;
-        self.frame = self.end();
     }
 }
 
@@ -73,23 +75,24 @@ impl<E> EventWriter<'_, E> {
 pub struct EventReader<'w, 's, E> {
     events: &'w Events<E>,
     next: &'s mut u64,
+    missed: u64,
 }
 
 impl<E> EventReader<'_, '_, E> {
     /// The events not read yet, oldest first. Those left over when the
     /// iterator is dropped are read next time.
     pub fn read(&mut self) -> impl Iterator<Item = &E> {
-        *self.next = (*self.next).max(self.events.first);
         let read = usize::try_from(*self.next - self.events.first).unwrap_or(usize::MAX);
         let next = &mut *self.next;
         let unread = self.events.buffer.iter().skip(read);
         unread.inspect(move |_| *next += 1)
     }
 
-    /// How many events were dropped before this reader got to them.
+    /// How many events were dropped before this reader got to them, since its
+    /// previous run.
     #[must_use]
     pub const fn missed(&self) -> u64 {
-        self.events.first.saturating_sub(*self.next)
+        self.missed
     }
 }
 
@@ -130,6 +133,9 @@ unsafe impl<E: Send + Sync + 'static> SystemParam for EventWriter<'_, E> {
 pub struct ReaderState {
     events: ResourceId,
     next: u64,
+    /// Where the latest run started, and when it was. If that run failed, the
+    /// next one starts there again.
+    started: (u64, Tick),
 }
 
 // SAFETY: declares a read of the buffer.
@@ -143,6 +149,7 @@ unsafe impl<E: Send + Sync + 'static> SystemParam for EventReader<'_, '_, E> {
         ReaderState {
             events: init::<E>(world, access, false),
             next,
+            started: (next, Tick::ZERO),
         }
     }
 
@@ -152,9 +159,18 @@ unsafe impl<E: Send + Sync + 'static> SystemParam for EventReader<'_, '_, E> {
     ) -> Result<EventReader<'w, 's, E>, ParamError> {
         // SAFETY: the declared read excludes writers.
         let events = unsafe { cx.world.resources.get::<Events<E>>(state.events) };
+        let (events, _) = events.ok_or_else(ParamError::missing::<Events<E>>)?;
+        let (start, tick) = state.started;
+        if tick > cx.run.last {
+            state.next = start;
+        }
+        let missed = events.first.saturating_sub(state.next);
+        state.next += missed;
+        state.started = (state.next, cx.run.this);
         Ok(EventReader {
-            events: events.ok_or_else(ParamError::missing::<Events<E>>)?.0,
+            events,
             next: &mut state.next,
+            missed,
         })
     }
 }

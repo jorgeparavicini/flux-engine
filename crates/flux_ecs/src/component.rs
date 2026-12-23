@@ -1,10 +1,9 @@
 //! Component types and what a world knows about each.
 
-use crate::Entity;
 use crate::hash::FastMap;
+use crate::reaction::{Hooks, Reactions};
 use crate::relation::RelationKind;
 use crate::tick::{Mut, Stamp};
-use crate::world::DeferredWorld;
 use std::alloc::Layout;
 use std::any::{TypeId, type_name};
 use std::ops::DerefMut;
@@ -15,8 +14,8 @@ use std::ops::DerefMut;
 ///
 /// - `#[component(sparse)]`: see [`Storage::Sparse`];
 /// - `#[component(tracked)]`: see [`Tracked`];
-/// - `#[component(on_add = path, on_replace = path, on_remove = path)]`: see
-///   [`Hook`];
+/// - `#[component(on_add = f, on_insert = f, on_discard = f, on_remove = f)]`:
+///   see [`Hooks`];
 /// - `#[component(relation)]`: see [`Relation`](crate::Relation).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a component",
@@ -25,7 +24,7 @@ use std::ops::DerefMut;
 pub trait Component: Send + Sync + Sized + 'static {
     /// Where values are kept.
     const STORAGE: Storage = Storage::Table;
-    /// Called when a value arrives, changes hands or leaves.
+    /// Called when a value arrives or leaves.
     const HOOKS: Hooks = Hooks::NONE;
     /// Set for components that point at another entity.
     const RELATION: Option<RelationKind> = None;
@@ -107,34 +106,6 @@ impl Writes for Immutable {
     const TRACKS_ROWS: bool = true;
 }
 
-/// A reaction to a component arriving or leaving.
-///
-/// It runs once per operation with every entity affected, after an arrival
-/// and before a departure, so the value is readable either way. It may read
-/// and write values and queue commands; those apply when the operation that
-/// caused it is complete.
-pub type Hook = fn(&mut DeferredWorld<'_>, &[Entity]);
-
-/// The [`Hook`]s of one component type.
-#[derive(Copy, Clone, Debug)]
-pub struct Hooks {
-    /// After entities that did not have the component received it.
-    pub on_add: Option<Hook>,
-    /// After an existing value was replaced by inserting another.
-    pub on_replace: Option<Hook>,
-    /// Before the component leaves, by removal or despawn.
-    pub on_remove: Option<Hook>,
-}
-
-impl Hooks {
-    /// No hooks.
-    pub const NONE: Self = Self {
-        on_add: None,
-        on_replace: None,
-        on_remove: None,
-    };
-}
-
 /// Dense index of a component type in one world.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ComponentId(u32);
@@ -154,6 +125,8 @@ pub struct ComponentInfo {
     pub storage: Storage,
     pub track_rows: bool,
     pub hooks: Hooks,
+    /// When something reacts: a hook, or an observer.
+    pub reactions: Reactions,
     pub relation: Option<RelationKind>,
 }
 
@@ -186,8 +159,12 @@ impl Components {
             layout: Layout::new::<T>(),
             drop: std::mem::needs_drop::<T>().then_some(drop_values::<T> as _),
             storage: T::STORAGE,
-            track_rows: <T::Writes as Writes>::TRACKS_ROWS,
+            // Entities of different tables sit side by side in a sparse set, so
+            // systems that filter by table may write neighbours at the same
+            // time. Shared ticks would let them overwrite each other's.
+            track_rows: <T::Writes as Writes>::TRACKS_ROWS || T::STORAGE == Storage::Sparse,
             hooks: T::HOOKS,
+            reactions: Reactions::of(&T::HOOKS),
             relation,
         });
         self.by_type.insert(TypeId::of::<T>(), id);
@@ -203,6 +180,10 @@ impl Components {
     #[inline]
     pub(crate) fn info(&self, id: ComponentId) -> &ComponentInfo {
         &self.infos[id.index()]
+    }
+
+    pub(crate) fn info_mut(&mut self, id: ComponentId) -> &mut ComponentInfo {
+        &mut self.infos[id.index()]
     }
 
     pub(crate) const fn len(&self) -> usize {
@@ -222,16 +203,5 @@ unsafe fn drop_values<T>(values: *mut u8, count: usize) {
     // SAFETY: guaranteed by the caller.
     unsafe {
         std::ptr::slice_from_raw_parts_mut(values.cast::<T>(), count).drop_in_place();
-    }
-}
-
-impl ComponentInfo {
-    /// Whether anything besides storage has to happen when a value arrives
-    /// or leaves.
-    pub const fn is_reactive(&self) -> bool {
-        self.relation.is_some()
-            || self.hooks.on_add.is_some()
-            || self.hooks.on_replace.is_some()
-            || self.hooks.on_remove.is_some()
     }
 }

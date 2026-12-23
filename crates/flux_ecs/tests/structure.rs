@@ -1,6 +1,9 @@
 //! What happens around structural changes: destructors, hooks, relations.
 
-use flux_ecs::{Bundle, ChildOf, Component, DeferredWorld, Entity, Resource, World};
+use flux_ecs::{
+    Add, Bundle, ChildOf, Commands, Component, DeferredWorld, Entity, On, Query, Remove, ResMut,
+    Resource, World,
+};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -141,6 +144,68 @@ fn an_iterator_that_panics_mid_batch_keeps_what_it_yielded() {
     assert_eq!(query.on(&mut world).iter().map(|a| *a.0).sum::<u8>(), 3);
 }
 
+/// Relations stay in step with their index even if user code panics while a
+/// change is under way.
+#[test]
+fn panics_leave_no_relation_behind() {
+    #[derive(Component)]
+    struct Bomb(bool);
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            assert!(!std::mem::take(&mut self.0), "boom");
+        }
+    }
+
+    let mut world = World::new();
+    let [old, new] = [world.spawn(()), world.spawn(())];
+    let bundles = (0..5).map(|n| {
+        assert!(n < 3, "out of children");
+        ChildOf(old)
+    });
+    assert!(catch_unwind(AssertUnwindSafe(|| world.spawn_batch(bundles))).is_err());
+    let mut children = world.query::<&ChildOf>();
+    let count = children.on(&mut world).count();
+    assert_eq!(world.sources::<ChildOf>(old).len(), count);
+
+    let child = world.spawn((ChildOf(old), Bomb(true)));
+    let replace = || world.insert(child, (ChildOf(new), Bomb(false)));
+    assert!(catch_unwind(AssertUnwindSafe(replace)).is_err());
+    assert_eq!(world.sources::<ChildOf>(new), [child]);
+    world.despawn(old);
+    assert!(world.is_alive(child));
+}
+
+#[test]
+fn a_table_that_cannot_grow_stays_as_it_was() {
+    #[derive(Component)]
+    struct Small(u8);
+    #[derive(Component)]
+    struct Big(#[expect(dead_code, reason = "only takes up space")] [u8; 1 << 10]);
+
+    let mut world = World::new();
+    let entity = world.spawn((Small(1), Big([0; 1 << 10])));
+    for count in [usize::MAX, usize::MAX / 2, usize::MAX >> 4] {
+        let reserve = || world.reserve::<(Small, Big)>(count);
+        assert!(catch_unwind(AssertUnwindSafe(reserve)).is_err());
+    }
+    world.spawn_batch((0..20).map(|n| (Small(n), Big([0; 1 << 10]))));
+    assert_eq!(world.get::<Small>(entity).unwrap().0, 1);
+}
+
+#[test]
+fn a_stale_handle_has_no_components() {
+    #[derive(Component)]
+    #[component(sparse)]
+    struct Marker;
+
+    let mut world = World::new();
+    let old = world.spawn(());
+    world.despawn(old);
+    let new = world.spawn(Marker);
+    assert_eq!(world.component_names(new).count(), 1);
+    assert_eq!(world.component_names(old).count(), 0);
+}
+
 #[test]
 fn types_of_the_same_name_are_different_components() {
     fn write(world: &mut World) -> Entity {
@@ -190,8 +255,14 @@ fn generic_components_and_derived_bundles_work() {
 #[derive(Resource, Clone, Default)]
 struct Seen(Arc<Mutex<Vec<String>>>);
 
+impl Seen {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
+}
+
 #[derive(Component)]
-#[component(on_add = added, on_replace = replaced, on_remove = removed)]
+#[component(on_add = added, on_insert = inserted, on_discard = discarded, on_remove = removed)]
 struct Watched(u32);
 
 /// Inserted by a hook.
@@ -214,8 +285,12 @@ fn added(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
     }
 }
 
-fn replaced(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
-    note(world, "replace", entities);
+fn inserted(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
+    note(world, "insert", entities);
+}
+
+fn discarded(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
+    note(world, "discard", entities);
 }
 
 fn removed(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
@@ -230,25 +305,96 @@ fn hooks_see_the_value_and_run_once_per_operation() {
 
     let one = world.spawn(Watched(1));
     assert_eq!(world.get(one), Some(&Companion(7)), "applied on return");
+    assert_eq!(seen.take(), ["add [1]", "insert [1]"]);
     world.spawn_batch([Watched(2), Watched(3)]);
+    assert_eq!(seen.take(), ["add [2, 3]", "insert [2, 3]"]);
     world.insert(one, Watched(4));
+    assert_eq!(seen.take(), ["discard [1]", "insert [4]"]);
     world.insert(one, Companion(8));
+    assert_eq!(seen.take(), [""; 0]);
     assert_eq!(world.take::<Watched>(one).unwrap().0, 4);
+    assert_eq!(seen.take(), ["discard [4]", "remove [4]"]);
     world.remove::<Watched>(one);
+    assert_eq!(seen.take(), [""; 0]);
     world.insert(one, Watched(5));
     assert_eq!(world.get(one), Some(&Companion(7)));
+    assert_eq!(seen.take(), ["add [5]", "insert [5]"]);
     world.despawn(one);
-    assert_eq!(
-        *seen.0.lock().unwrap(),
-        [
-            "add [1]",
-            "add [2, 3]",
-            "replace [4]",
-            "remove [4]",
-            "add [5]",
-            "remove [5]"
-        ]
+    assert_eq!(seen.take(), ["discard [5]", "remove [5]"]);
+}
+
+#[test]
+fn observers_react_to_components_that_know_nothing_of_them() {
+    #[derive(Component)]
+    struct Door;
+    #[derive(Component)]
+    #[component(sparse)]
+    struct Open;
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Opened(u32);
+
+    let mut world = World::new();
+    world.insert_resource(Opened::default());
+    // Tables and bundles exist before the observers do.
+    let door = world.spawn((Door, Open));
+    let mut draught = world.query::<&Companion>();
+
+    world.observe(|on: On<Add, Open>, mut opened: ResMut<Opened>| {
+        opened.0 += u32::try_from(on.entities().len()).unwrap();
+    });
+    world.observe(
+        |on: On<Remove, Open>, doors: Query<&Door>, mut commands: Commands| {
+            assert!(doors.contains(on.entities()[0]), "it is still there");
+            commands.spawn(Companion(1));
+        },
     );
+    world.insert(door, Open);
+    assert_eq!(world.resource(), Some(&Opened(0)), "it was open already");
+    world.remove::<Open>(door);
+    world.insert(door, Open);
+    world.spawn_batch((0..3).map(|_| (Door, Open)));
+    assert_eq!(world.resource(), Some(&Opened(4)));
+    assert_eq!(draught.on(&mut world).count(), 1);
+    world.despawn(door);
+    assert_eq!(draught.on(&mut world).count(), 2);
+}
+
+#[test]
+fn long_chains_of_reactions_are_fine() {
+    /// Despawning a segment despawns the next.
+    #[derive(Component)]
+    #[component(on_remove = follow)]
+    struct Segment(Option<Entity>);
+    fn follow(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
+        if let Some(next) = world.get::<Segment>(entities[0]).unwrap().0 {
+            world.commands().entity(next).despawn();
+        }
+    }
+
+    let mut world = World::new();
+    let mut head = None;
+    for _ in 0..if cfg!(miri) { 200 } else { 100_000 } {
+        head = Some(world.spawn(Segment(head)));
+    }
+    world.despawn(head.unwrap());
+    assert!(world.is_empty());
+}
+
+#[test]
+fn what_follows_from_a_command_comes_before_the_next_command() {
+    #[derive(Component)]
+    #[component(on_add = default_health)]
+    struct Unit;
+    #[derive(Component, PartialEq, Debug)]
+    struct Health(u32);
+    fn default_health(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
+        world.commands().entity(entities[0]).insert(Health(100));
+    }
+
+    let mut world = World::new();
+    let spawn = |mut commands: Commands| commands.spawn(Unit).insert(Health(50)).id();
+    let unit = world.run_system(spawn).unwrap();
+    assert_eq!(world.get(unit), Some(&Health(50)));
 }
 
 #[test]
@@ -276,6 +422,7 @@ fn a_hook_may_spawn_and_despawn_while_a_batch_is_spawned() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "runs a million reactions")]
 fn hooks_that_trigger_themselves_forever_are_stopped() {
     #[derive(Component)]
     #[component(on_add = again)]

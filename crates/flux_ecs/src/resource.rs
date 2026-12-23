@@ -1,10 +1,10 @@
 //! Values a world has one of.
 
 use crate::hash::FastMap;
-use crate::tick::{Mut, Run, Stamp, Tick, Ticks};
+use crate::tick::{Mut, Run, Tick, Ticks};
 use std::any::{Any, TypeId, type_name};
 use std::cell::UnsafeCell;
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 
 /// A value a world has at most one of, such as the time or a device handle.
 ///
@@ -175,38 +175,9 @@ impl<T> Deref for Res<'_, T> {
     }
 }
 
-/// Mutable access to a [`Resource`], as a system parameter. Like [`Mut`], it
-/// records a change only when it is used to write.
-pub struct ResMut<'w, T>(Mut<'w, T>);
-
-impl<'w, T> ResMut<'w, T> {
-    pub(crate) const fn new(value: &'w mut T, ticks: &'w Ticks, run: Run) -> Self {
-        Self(Mut::new(
-            value,
-            Stamp {
-                own: ticks,
-                block: None,
-                run,
-            },
-        ))
-    }
-}
-
-impl<'w, T> Deref for ResMut<'w, T> {
-    type Target = Mut<'w, T>;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl<T> DerefMut for ResMut<'_, T> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
+/// Mutable access to a [`Resource`], as a system parameter. It records a
+/// change only when it is used to write.
+pub type ResMut<'w, T> = Mut<'w, T>;
 
 /// Values that must stay on one thread, such as a window.
 ///

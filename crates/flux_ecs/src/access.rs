@@ -1,6 +1,7 @@
 //! What a system may touch, and when two of them may not run together.
 
 use crate::component::{ComponentId, Components};
+use crate::reaction::Trigger;
 use crate::resource::{ResourceId, Resources};
 
 /// A set of small integers.
@@ -155,6 +156,7 @@ pub struct SystemAccess {
     whole: Whole,
     non_send: bool,
     commands: usize,
+    triggers: Vec<Trigger>,
 }
 
 impl SystemAccess {
@@ -168,6 +170,7 @@ impl SystemAccess {
             whole: Whole::None,
             non_send: false,
             commands: 0,
+            triggers: Vec::new(),
         }
     }
 
@@ -213,6 +216,15 @@ impl SystemAccess {
     pub(crate) const fn add_commands(&mut self) -> usize {
         self.commands += 1;
         self.commands - 1
+    }
+
+    /// Makes the system an observer.
+    pub(crate) fn react_to(&mut self, trigger: Trigger) {
+        self.triggers.push(trigger);
+    }
+
+    pub(crate) fn triggers(&self) -> &[Trigger] {
+        &self.triggers
     }
 
     pub(crate) const fn uses_non_send(&self) -> bool {
@@ -268,6 +280,7 @@ impl SystemAccess {
         }
         self.whole = self.whole.max(other.whole);
         self.non_send |= other.non_send;
+        self.triggers.extend(&other.triggers);
         // A nested access counts on from this one.
         self.commands = self.commands.max(other.commands);
     }

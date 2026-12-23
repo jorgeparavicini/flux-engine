@@ -199,6 +199,21 @@ pub trait TracksRows: Writes {}
 impl TracksRows for crate::component::Tracked {}
 impl TracksRows for crate::component::Immutable {}
 
+/// A filter that judges each entity by itself, unlike [`MaybeChanged`].
+///
+/// Only these can be part of an [`Or`]: a query that writes what it filters
+/// by would otherwise make neighbours pass while it runs.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be part of an `Or`",
+    note = "`MaybeChanged` judges whole blocks of entities; use `Changed` on a tracked component"
+)]
+pub trait EntityFilter: QueryFilter {}
+
+impl<T: Component> EntityFilter for With<T> {}
+impl<T: Component> EntityFilter for Without<T> {}
+impl<T: Component<Writes: TracksRows>> EntityFilter for Added<T> {}
+impl<T: Component<Writes: TracksRows>> EntityFilter for Changed<T> {}
+
 /// Passes entities that pass at least one filter of a tuple.
 pub struct Or<F>(PhantomData<fn() -> F>);
 
@@ -206,7 +221,7 @@ macro_rules! or_filter {
     ($($t:ident $i:tt),*) => {
         // SAFETY: every element declares for itself, but none limits the
         // query as a whole. An element without a plan is never consulted.
-        unsafe impl<$($t: QueryFilter),*> Term for Or<($($t,)*)> {
+        unsafe impl<$($t: EntityFilter),*> Term for Or<($($t,)*)> {
             // A table may match through one element while its entities are
             // told apart by another.
             const SELECTS_ROWS: bool = true;
@@ -251,7 +266,8 @@ macro_rules! or_filter {
             }
         }
 
-        impl<$($t: QueryFilter),*> QueryFilter for Or<($($t,)*)> {}
+        impl<$($t: EntityFilter),*> QueryFilter for Or<($($t,)*)> {}
+        impl<$($t: EntityFilter),*> EntityFilter for Or<($($t,)*)> {}
     };
 }
 for_each_tuple!(or_filter);
@@ -259,6 +275,7 @@ for_each_tuple!(or_filter);
 macro_rules! tuple_filter {
     ($($t:ident $i:tt),*) => {
         impl<$($t: QueryFilter),*> QueryFilter for ($($t,)*) {}
+        impl<$($t: EntityFilter),*> EntityFilter for ($($t,)*) {}
     };
 }
 for_each_tuple!(tuple_filter, unit);

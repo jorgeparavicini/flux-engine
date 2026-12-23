@@ -69,10 +69,23 @@ enum State {
     Placed(Location),
 }
 
+/// What has to be looked at when an entity dies, besides its table. Once set
+/// it stays set for life, even if the reason is gone.
+#[derive(Copy, Clone, PartialEq, Eq, Default, Debug)]
+pub struct Ties {
+    /// It was in a sparse set.
+    pub sparse: bool,
+    /// It had a relation to another entity.
+    pub source: bool,
+    /// Another entity had a relation to it.
+    pub target: bool,
+}
+
 #[derive(Copy, Clone)]
 struct Slot {
     /// The generation of the current entity, or of the next one when free.
     generation: NonZeroU32,
+    ties: Ties,
     state: State,
 }
 
@@ -80,6 +93,7 @@ impl Default for Slot {
     fn default() -> Self {
         Self {
             generation: NonZeroU32::MIN,
+            ties: Ties::default(),
             state: State::Free,
         }
     }
@@ -166,6 +180,20 @@ impl Entities {
         self.slots.get_mut(entity.index()).state = State::Placed(location);
     }
 
+    /// The ties of a live entity.
+    #[inline]
+    pub fn ties(&self, entity: Entity) -> Ties {
+        debug_assert!(self.is_alive(entity), "asked about a dead entity");
+        self.slots.get(entity.index()).ties
+    }
+
+    /// Records a tie of a live entity.
+    #[inline]
+    pub fn tie(&mut self, entity: Entity, record: impl FnOnce(&mut Ties)) {
+        debug_assert!(self.is_alive(entity), "tied a dead entity");
+        record(&mut self.slots.get_mut(entity.index()).ties);
+    }
+
     /// Ends `entity`'s life. Returns false if it was not alive.
     pub fn free(&mut self, entity: Entity) -> bool {
         if !self.is_alive(entity) {
@@ -173,6 +201,7 @@ impl Entities {
         }
         let slot = self.slots.get_mut(entity.index());
         slot.state = State::Free;
+        slot.ties = Ties::default();
         self.alive -= 1;
         // A slot whose generations are used up is retired rather than
         // wrapped, so an old handle can never come back to life.
@@ -224,10 +253,11 @@ impl Entities {
         self.next_at(index_in(page, beyond % PAGE))
     }
 
-    /// Brings every reserved entity to life, given how many each lane took.
-    pub fn commit(&mut self, taken: &[usize]) {
+    /// Brings every reserved entity to life, given how many each lane took,
+    /// and returns them lane by lane.
+    pub fn commit(&mut self, taken: &[usize]) -> Vec<Entity> {
         if taken.iter().all(|&taken| taken == 0) {
-            return;
+            return Vec::new();
         }
         let lanes = |index| Lane {
             index,
@@ -290,6 +320,7 @@ impl Entities {
                 self.free_pages.push(page);
             }
         }
+        reserved
     }
 }
 
@@ -329,7 +360,7 @@ mod tests {
     #[test]
     fn handles_are_eight_bytes_with_a_niche_and_slots_are_compact() {
         assert_eq!(size_of::<Option<Entity>>(), 8);
-        assert_eq!(size_of::<Slot>(), 16);
+        assert_eq!(size_of::<Slot>(), 20);
     }
 
     #[test]
