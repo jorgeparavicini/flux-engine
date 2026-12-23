@@ -1,5 +1,5 @@
 use super::plan::{Plan, Stage, Step};
-use super::{Node, ScheduleError};
+use super::{Node, ScheduleError, pool};
 use crate::World;
 use crate::command::Deferred;
 use crate::entity::Lane;
@@ -8,12 +8,10 @@ use crate::system::{Host, SystemError};
 use crate::tick::Tick;
 use std::any::Any;
 use std::cell::UnsafeCell;
-use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::mpsc;
 
 /// How a step ended; the outer error is a panic.
-type Outcome = Result<Result<(), SystemError>, Box<dyn Any + Send>>;
+pub type Outcome = Result<Result<(), SystemError>, Box<dyn Any + Send>>;
 
 /// Runs the plan's stages until one has a failure.
 pub fn run(
@@ -31,22 +29,12 @@ pub fn run(
         } else if single_threaded || stage.steps.len() == 1 || on_pool_already() {
             running.run_in_order(world, non_send)
         } else {
-            running.run_on_pool(world, non_send)
+            pool::run(&running, world, non_send)
         };
 
-        // A panic is about to unwind out of here, and nobody can say which
-        // systems should still take effect: none does.
-        let panicked = outcomes.iter().any(Result::is_err);
-        let succeeded = outcomes
-            .iter()
-            .map(|outcome| !panicked && matches!(outcome, Ok(Ok(()))));
-        let mut nodes: Vec<Option<&mut Node>> = nodes.iter_mut().map(Some).collect();
-        let deferred = stage.steps.iter().map(|step| {
-            let node = nodes[step.node].take().expect("in one stage only once");
-            node.system.runner_mut().deferred_mut()
-        });
-        let mut settling: Vec<(&mut [Deferred], bool)> = deferred.zip(succeeded).collect();
-        world.settle(&mut settling);
+        if stage.lanes > 0 {
+            settle(stage, nodes, &outcomes, world);
+        }
 
         let mut failures = Vec::new();
         for outcome in outcomes {
@@ -67,14 +55,33 @@ pub fn run(
     Ok(())
 }
 
+/// Applies the commands of the stage's systems.
+fn settle(stage: &Stage, nodes: &mut [Node], outcomes: &[Outcome], world: &mut World) {
+    // A panic is about to unwind through the schedule, and nobody can say
+    // which systems should still take effect: none does.
+    let panicked = outcomes.iter().any(Result::is_err);
+    let mut nodes: Vec<Option<&mut Node>> = nodes.iter_mut().map(Some).collect();
+    let mut systems: Vec<(&mut [Deferred], bool)> = stage
+        .steps
+        .iter()
+        .zip(outcomes)
+        .map(|(step, outcome)| {
+            let node = nodes[step.node].take().expect("in a stage only once");
+            let succeeded = !panicked && matches!(outcome, Ok(Ok(())));
+            (node.system.runner_mut().deferred_mut(), succeeded)
+        })
+        .collect();
+    world.settle(&mut systems);
+}
+
 /// Waiting for the pool on one of its own threads could starve it.
 fn on_pool_already() -> bool {
     rayon_core::current_thread_index().is_some() || rayon_core::current_num_threads() == 1
 }
 
 /// A stage being run.
-struct Running<'a> {
-    stage: &'a Stage,
+pub struct Running<'a> {
+    pub stage: &'a Stage,
     nodes: &'a [UnsafeCell<Node>],
     /// Steps take consecutive ticks, so ticks follow the schedule order no
     /// matter who runs first.
@@ -118,65 +125,13 @@ impl<'a> Running<'a> {
             .collect()
     }
 
-    /// Runs steps on the pool as soon as they have nothing to wait for, and
-    /// those that use non-send values on this thread.
-    fn run_on_pool(&self, world: &World, non_send: &NonSendResources) -> Vec<Outcome> {
-        let steps = &self.stage.steps;
-        let mut outcomes: Vec<Option<Outcome>> = steps.iter().map(|_| None).collect();
-        let mut waits_for: Vec<usize> = steps.iter().map(|step| step.waits_for).collect();
-        let (sender, finished) = mpsc::channel();
-
-        rayon_core::in_place_scope(|scope| {
-            let mut ours = VecDeque::new();
-            let start = |at: usize, ours: &mut VecDeque<usize>| {
-                if steps[at].is_pinned {
-                    ours.push_back(at);
-                    return;
-                }
-                let sender = sender.clone();
-                scope.spawn(move |_| {
-                    // SAFETY: a step starts once, when everything it
-                    // conflicts with and that goes before it is done, and it
-                    // does not use non-send values.
-                    let outcome = unsafe { self.run_step(at, world, None) };
-                    sender.send((at, outcome)).expect("this scope is waiting");
-                });
-            };
-            for (at, step) in steps.iter().enumerate() {
-                if step.waits_for == 0 {
-                    start(at, &mut ours);
-                }
-            }
-            for _ in 0..steps.len() {
-                let (at, outcome) = finished.try_recv().unwrap_or_else(|_| {
-                    ours.pop_front().map_or_else(
-                        || finished.recv().expect("steps are still running"),
-                        // SAFETY: as above, on the thread that owns the
-                        // non-send values.
-                        |at| (at, unsafe { self.run_step(at, world, Some(non_send)) }),
-                    )
-                });
-                outcomes[at] = Some(outcome);
-                for &follower in &steps[at].followers {
-                    waits_for[follower] -= 1;
-                    if waits_for[follower] == 0 {
-                        start(follower, &mut ours);
-                    }
-                }
-            }
-        });
-        let all = outcomes.into_iter();
-        all.map(|outcome| outcome.expect("every step ran"))
-            .collect()
-    }
-
     /// Runs a step's system if its conditions hold.
     ///
     /// # Safety
     ///
     /// The step runs only once, while nothing that conflicts with it does,
     /// and with non-send values if it uses them.
-    unsafe fn run_step(
+    pub unsafe fn run_step(
         &self,
         at: usize,
         world: &World,

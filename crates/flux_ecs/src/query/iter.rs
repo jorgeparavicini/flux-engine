@@ -1,15 +1,11 @@
-use super::{Columns, Query, QueryData, QueryFilter, ReadOnlyQueryData, Row};
+use super::{Columns, Query, QueryData, QueryFilter, ReadOnlyQueryData, Row, Term};
 use crate::Entity;
-use crate::storage::{BLOCK_ROWS, TableId};
+use crate::storage::BLOCK_ROWS;
 use std::iter::FusedIterator;
 use std::ops::Range;
 
-/// A table that a query matches, and how to serve it.
-pub struct Matched<D, F> {
-    pub table: TableId,
-    pub data: D,
-    pub filter: F,
-}
+/// How a query's data and filter are served by a table that it matches.
+pub type Plans<D, F> = (<D as Term>::Plan, <F as Term>::Plan);
 
 /// Following a sparse set costs a lookup per entity, scanning tables a test
 /// per row; this is roughly how many tests one lookup is worth.
@@ -56,8 +52,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
             .filter(|entities| {
                 let mut tables = query.matched.iter();
                 let mut rows = 0;
-                tables.any(|matched| {
-                    rows += structure.tables.get(matched.table).len();
+                tables.any(|&(table, _)| {
+                    rows += structure.tables.get(table).len();
                     rows > entities.len() * LOOKUP_COST
                 })
             });
@@ -82,23 +78,19 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                 next_table,
                 next_row,
             } => loop {
-                let matched = self.query.matched.get(*next_table)?;
-                let table = structure.tables.get(matched.table);
-                let len = table.len();
-                if *next_row >= len {
-                    *next_table += 1;
-                    *next_row = 0;
-                    continue;
-                }
+                let &(table, plans) = self.query.matched.get(*next_table)?;
+                let table = structure.tables.get(table);
                 // SAFETY: the items of different spans never alias, and the
                 // query's user vouches for everything else.
-                let columns = unsafe { self.query.bind(matched, table) };
-                match columns.next_blocks(*next_row, len) {
-                    Some(rows) => {
-                        *next_row = rows.end;
-                        break (columns, rows);
-                    }
-                    None => *next_row = len,
+                let columns = unsafe { self.query.bind(plans, table) };
+                let rows = columns.next_blocks(*next_row, table.len());
+                *next_row = rows.end;
+                if rows.end == table.len() {
+                    *next_table += 1;
+                    *next_row = 0;
+                }
+                if !rows.is_empty() {
+                    break (columns, rows);
                 }
             },
             Source::Set(entities) => loop {
@@ -107,15 +99,14 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                     .entities
                     .location(entity)
                     .expect("has a component");
-                let position = self.query.by_table[at.table.index()];
-                if position != 0 {
-                    let matched = &self.query.matched[position as usize - 1];
-                    let table = structure.tables.get(matched.table);
+                if let Some(plans) = self.query.by_table[at.table.index()] {
+                    let table = structure.tables.get(at.table);
                     // SAFETY: as above; every entity is in a set only once.
-                    let columns = unsafe { self.query.bind(matched, table) };
+                    let columns = unsafe { self.query.bind(plans, table) };
                     let row = at.row as usize;
-                    if columns.next_blocks(row, row + 1).is_some() {
-                        break (columns, row..row + 1);
+                    let rows = columns.next_blocks(row, row + 1);
+                    if !rows.is_empty() {
+                        break (columns, rows);
                     }
                 }
             },
@@ -128,19 +119,23 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
 }
 
 impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
-    /// The first run of rows within `start..end` whose blocks are selected.
+    /// The first run of rows within `start..end` whose blocks are selected;
+    /// `end..end` if there is none.
     #[inline]
-    pub fn next_blocks(&self, start: usize, end: usize) -> Option<Range<usize>> {
+    pub fn next_blocks(&self, start: usize, end: usize) -> Range<usize> {
         if !D::SELECTS_BLOCKS && !F::SELECTS_BLOCKS {
-            return Some(start..end);
+            return start..end;
         }
         let selected = |block: &usize| {
             D::selects_block(&self.data, *block) && F::selects_block(&self.filter, *block)
         };
         let blocks = start / BLOCK_ROWS..end.div_ceil(BLOCK_ROWS);
-        let first = blocks.clone().find(selected)?;
-        let last = (first..blocks.end).take_while(selected).last()?;
-        Some(start.max(first * BLOCK_ROWS)..end.min((last + 1) * BLOCK_ROWS))
+        let Some(first) = blocks.clone().find(selected) else {
+            return end..end;
+        };
+        let last = (first..blocks.end).take_while(selected).last();
+        let last = last.expect("at least the first is selected");
+        start.max(first * BLOCK_ROWS)..end.min((last + 1) * BLOCK_ROWS)
     }
 
     /// The item at `row` of a span, unless the row is rejected.

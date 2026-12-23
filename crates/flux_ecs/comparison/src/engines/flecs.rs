@@ -1,6 +1,9 @@
 use crate::{Data, Engine, Position, Stunned, Velocity, body, integrate_row};
 use flecs_ecs::prelude::*;
 
+#[derive(Component)]
+struct Selected;
+
 /// The C library through its official Rust bindings.
 pub struct Flecs;
 
@@ -12,7 +15,11 @@ impl Engine for Flecs {
     type Fragmented = Query<&'static mut Data>;
 
     fn world() -> World {
-        World::new()
+        let world = World::new();
+        world
+            .component::<Selected>()
+            .add_trait::<flecs::DontFragment>();
+        world
     }
 
     fn spawn_each(world: &mut World, count: usize) -> Vec<Entity> {
@@ -76,6 +83,15 @@ impl Engine for Flecs {
     fn remove_each(world: &mut World, entities: &[Entity]) {
         for &entity in entities {
             world.entity_from_id(entity).remove(Stunned::id());
+        }
+    }
+
+    fn toggle_each(world: &mut World, entities: &[Entity]) {
+        for &entity in entities {
+            world.entity_from_id(entity).add(Selected::id());
+        }
+        for &entity in entities {
+            world.entity_from_id(entity).remove(Selected::id());
         }
     }
 

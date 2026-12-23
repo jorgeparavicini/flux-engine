@@ -1,5 +1,15 @@
-use crate::{Data, Engine, Position, Stunned, Velocity, body, integrate_row};
-use bevy_ecs::prelude::{Entity, QueryState, World};
+use crate::{
+    Data, Engine, Position, Rotation, Scheduled, Stunned, Transform, Velocity, body, integrate_row,
+};
+use bevy_ecs::prelude::{
+    Component, Entity, IntoScheduleConfigs, Query, QueryState, Schedule, World,
+};
+use bevy_ecs::schedule::SingleThreadedExecutor;
+use bevy_tasks::{ComputeTaskPool, TaskPool};
+
+#[derive(Component)]
+#[component(storage = "SparseSet")]
+struct Selected;
 
 pub struct Bevy;
 
@@ -67,11 +77,60 @@ impl Engine for Bevy {
         }
     }
 
+    fn toggle_each(world: &mut World, entities: &[Entity]) {
+        for &entity in entities {
+            world.entity_mut(entity).insert(Selected);
+        }
+        for &entity in entities {
+            world.entity_mut(entity).remove::<Selected>();
+        }
+    }
+
     fn lookup(world: &mut World, entities: &[Entity]) -> f32 {
         entities
             .iter()
             .filter_map(|&entity| world.get::<Position>(entity))
             .map(|position| position.0[0])
             .sum()
+    }
+}
+
+macro_rules! systems {
+    ($($name:ident: $write:ty, $read:ty;)+) => {
+        $(fn $name(mut query: Query<(&mut $write, &$read)>) {
+            for (write, read) in &mut query {
+                std::hint::black_box((&write.0[0], &read.0[0]));
+            }
+        })+
+    };
+}
+systems! {
+    a: Transform, Velocity;
+    b: Position, Rotation;
+    c: Transform, Velocity;
+    d: Position, Rotation;
+    e: Transform, Velocity;
+    f: Position, Rotation;
+    g: Transform, Velocity;
+    h: Position, Rotation;
+}
+
+impl Scheduled for Bevy {
+    type Schedule = Schedule;
+
+    fn schedule(world: &mut World, single_threaded: bool) -> Schedule {
+        ComputeTaskPool::get_or_init(TaskPool::default);
+        world.spawn(body());
+        let mut schedule = Schedule::default();
+        // The order flux gives conflicting systems without being told.
+        schedule.add_systems(((a, c, e, g).chain(), (b, d, f, h).chain()));
+        if single_threaded {
+            schedule.set_executor(SingleThreadedExecutor::new());
+        }
+        schedule
+    }
+
+    fn run(world: &mut World, schedule: &mut Schedule) {
+        schedule.run(world);
     }
 }

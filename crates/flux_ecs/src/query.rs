@@ -16,9 +16,9 @@ pub use term::{Row, TableView, Term};
 use crate::Entity;
 use crate::World;
 use crate::component::ComponentId;
-use crate::storage::Table;
+use crate::storage::{Table, TableId};
 use crate::tick::Run;
-use iter::{Matched, Spans};
+use iter::{Plans, Spans};
 use std::fmt;
 use std::ops::Range;
 
@@ -58,10 +58,9 @@ pub struct Query<'w, 's, D: QueryData, F: QueryFilter = ()> {
     world: &'w World,
     data: &'s D::State,
     filter: &'s F::State,
-    matched: &'s [Matched<D::Plan, F::Plan>],
-    /// Position in `matched` plus one, by table; 0 for tables that do not
-    /// match.
-    by_table: &'s [u32],
+    matched: &'s [(TableId, Plans<D, F>)],
+    /// The same plans again, by table; `None` for tables that do not match.
+    by_table: &'s [Option<Plans<D, F>>],
     /// Sparse components every matched entity has.
     sparse: &'s [ComponentId],
     run: Run,
@@ -210,9 +209,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         let Some(at) = self.world.structure.entities.location(entity) else {
             return Err(QueryError::NoSuchEntity(entity));
         };
-        let matched = match self.by_table.get(at.table.index()) {
-            Some(&position) if position != 0 => &self.matched[position as usize - 1],
-            _ => return Err(QueryError::NoMatch(entity)),
+        let Some(&Some(plans)) = self.by_table.get(at.table.index()) else {
+            return Err(QueryError::NoMatch(entity));
         };
         let row = Row {
             entity,
@@ -221,8 +219,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         // SAFETY: the plans belong to this table, which holds the row; the
         // caller excludes aliasing.
         unsafe {
-            let columns = self.bind(matched, self.world.structure.tables.get(matched.table));
-            if columns.next_blocks(row.index, row.index + 1).is_none() || !columns.selects(row) {
+            let columns = self.bind(plans, self.world.structure.tables.get(at.table));
+            if columns.next_blocks(row.index, row.index + 1).is_empty() || !columns.selects(row) {
                 return Err(QueryError::NoMatch(entity));
             }
             columns.touch(row.index..row.index + 1);
@@ -321,18 +319,14 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         })
     }
 
-    /// Resolves the columns of `table`, the one that `matched` is about, to
+    /// Resolves the columns of `table`, which `plans` were made for, to
     /// pointers.
     ///
     /// # Safety
     ///
     /// The items made from the result do not alias others.
     #[inline]
-    unsafe fn bind<'a>(
-        &self,
-        matched: &Matched<D::Plan, F::Plan>,
-        table: &'a Table,
-    ) -> Columns<'a, D, F>
+    unsafe fn bind<'a>(&self, (data, filter): Plans<D, F>, table: &'a Table) -> Columns<'a, D, F>
     where
         'w: 'a,
     {
@@ -345,8 +339,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         unsafe {
             Columns {
                 entities: view.table.entities(),
-                data: D::bind(self.data, matched.data, view),
-                filter: F::bind(self.filter, matched.filter, view),
+                data: D::bind(self.data, data, view),
+                filter: F::bind(self.filter, filter, view),
             }
         }
     }

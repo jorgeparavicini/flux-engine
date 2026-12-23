@@ -1,5 +1,11 @@
-use crate::{Data, Engine, Position, Stunned, Velocity, body, integrate_row};
-use flux_ecs::{Entity, QueryState, World};
+use crate::{
+    Data, Engine, Position, Rotation, Scheduled, Stunned, Transform, Velocity, body, integrate_row,
+};
+use flux_ecs::{Component, Entity, Query, QueryState, Schedule, World};
+
+#[derive(Component)]
+#[component(sparse)]
+struct Selected;
 
 pub struct Flux;
 
@@ -68,6 +74,15 @@ impl Engine for Flux {
         }
     }
 
+    fn toggle_each(world: &mut World, entities: &[Entity]) {
+        for &entity in entities {
+            world.insert(entity, Selected);
+        }
+        for &entity in entities {
+            world.remove::<Selected>(entity);
+        }
+    }
+
     fn lookup(world: &mut World, entities: &[Entity]) -> f32 {
         let mut state = world.query::<&Position>();
         let positions = state.read(world);
@@ -76,5 +91,41 @@ impl Engine for Flux {
             .filter_map(|&entity| positions.get(entity).ok())
             .map(|position| position.0[0])
             .sum()
+    }
+}
+
+macro_rules! systems {
+    ($($name:ident: $write:ty, $read:ty;)+) => {
+        $(fn $name(mut query: Query<(&mut $write, &$read)>) {
+            for (write, read) in &mut query {
+                std::hint::black_box((&write.0[0], &read.0[0]));
+            }
+        })+
+    };
+}
+systems! {
+    a: Transform, Velocity;
+    b: Position, Rotation;
+    c: Transform, Velocity;
+    d: Position, Rotation;
+    e: Transform, Velocity;
+    f: Position, Rotation;
+    g: Transform, Velocity;
+    h: Position, Rotation;
+}
+
+impl Scheduled for Flux {
+    type Schedule = Schedule;
+
+    fn schedule(world: &mut World, single_threaded: bool) -> Schedule {
+        world.spawn(body());
+        let mut schedule = Schedule::new();
+        schedule.add((a, b, c, d, e, f, g, h));
+        schedule.single_threaded(single_threaded);
+        schedule
+    }
+
+    fn run(world: &mut World, schedule: &mut Schedule) {
+        schedule.run(world).expect("no system fails");
     }
 }

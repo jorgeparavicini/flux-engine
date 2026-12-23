@@ -3,6 +3,7 @@
 mod config;
 mod execute;
 mod plan;
+mod pool;
 
 pub use config::{IntoSystems, SystemSet, Systems};
 

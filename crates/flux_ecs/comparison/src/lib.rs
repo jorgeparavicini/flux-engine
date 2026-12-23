@@ -136,8 +136,20 @@ pub trait Engine {
 
     fn add_each(world: &mut Self::World, entities: &[Self::Entity]);
     fn remove_each(world: &mut Self::World, entities: &[Self::Entity]);
+    /// Marks every entity, then none, by whatever is cheapest.
+    fn toggle_each(world: &mut Self::World, entities: &[Self::Entity]);
     /// Sums one position lane over `entities`, looked up one by one.
     fn lookup(world: &mut Self::World, entities: &[Self::Entity]) -> f32;
+}
+
+/// An engine with a scheduler.
+pub trait Scheduled: Engine {
+    type Schedule;
+
+    /// Eight systems of which half conflict with another, over a world too
+    /// small for their work to matter.
+    fn schedule(world: &mut Self::World, single_threaded: bool) -> Self::Schedule;
+    fn run(world: &mut Self::World, schedule: &mut Self::Schedule);
 }
 
 /// The per-row work of [`Engine::integrate`].

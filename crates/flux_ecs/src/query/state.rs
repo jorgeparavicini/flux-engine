@@ -1,8 +1,8 @@
-use super::iter::Matched;
 use super::{Query, QueryData, QueryFilter, ReadOnlyQueryData, Term};
 use crate::World;
 use crate::access::QueryAccess;
 use crate::component::ComponentId;
+use crate::storage::TableId;
 use crate::tick::{Run, Tick};
 use crate::world::WorldId;
 
@@ -53,9 +53,9 @@ pub struct Prepared<DataState, FilterState, DataPlan, FilterPlan> {
     world: WorldId,
     data: DataState,
     filter: FilterState,
-    matched: Vec<Matched<DataPlan, FilterPlan>>,
+    matched: Vec<(TableId, (DataPlan, FilterPlan))>,
     /// See [`Query`].
-    by_table: Vec<u32>,
+    by_table: Vec<Option<(DataPlan, FilterPlan)>>,
     sparse: Vec<ComponentId>,
 }
 
@@ -130,7 +130,7 @@ pub fn prepare<D: QueryData, F: QueryFilter>(
     }
 }
 
-impl<DataState, FilterState, DataPlan, FilterPlan>
+impl<DataState, FilterState, DataPlan: Copy, FilterPlan: Copy>
     Prepared<DataState, FilterState, DataPlan, FilterPlan>
 {
     /// Catches up with tables added since the last call, and hands out the
@@ -151,15 +151,8 @@ impl<DataState, FilterState, DataPlan, FilterPlan>
         let tables = &world.structure.tables;
         for (id, table) in tables.iter_from(self.by_table.len()) {
             let plans = D::plan(&self.data, table).zip(F::plan(&self.filter, table));
-            let position = plans.map_or(0, |(data, filter)| {
-                self.matched.push(Matched {
-                    table: id,
-                    data,
-                    filter,
-                });
-                u32::try_from(self.matched.len()).expect("no more matches than tables")
-            });
-            self.by_table.push(position);
+            self.matched.extend(plans.map(|plans| (id, plans)));
+            self.by_table.push(plans);
         }
         Query {
             world,

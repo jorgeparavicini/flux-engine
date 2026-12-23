@@ -1,6 +1,8 @@
 use crate::{Data, Engine, Position, Stunned, Velocity, body, integrate_row};
 use hecs::{Entity, PreparedQuery, World};
 
+struct Selected;
+
 pub struct Hecs;
 
 impl Engine for Hecs {
@@ -68,6 +70,17 @@ impl Engine for Hecs {
             world
                 .remove_one::<Stunned>(entity)
                 .expect("entity is stunned");
+        }
+    }
+
+    fn toggle_each(world: &mut World, entities: &[Entity]) {
+        for &entity in entities {
+            world.insert_one(entity, Selected).expect("entity is alive");
+        }
+        for &entity in entities {
+            world
+                .remove_one::<Selected>(entity)
+                .expect("entity is selected");
         }
     }
 

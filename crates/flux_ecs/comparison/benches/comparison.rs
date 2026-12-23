@@ -2,10 +2,10 @@
 //! names are engines, so criterion reports them side by side.
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use flux_ecs_comparison::Engine;
 use flux_ecs_comparison::engines::{
     bevy::Bevy, flecs::Flecs, flux::Flux, hecs::Hecs, shipyard::Shipyard,
 };
+use flux_ecs_comparison::{Engine, Scheduled};
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -89,10 +89,23 @@ fn contest<E: Engine>(c: &mut Criterion) {
         });
     });
 
+    bench("toggle_10k", &mut |b| {
+        b.iter(|| E::toggle_each(&mut world, &entities));
+    });
+
     let scattered = shuffled(&entities);
     bench("lookup_10k", &mut |b| {
         b.iter(|| black_box(E::lookup(&mut world, &scattered)));
     });
+}
+
+fn schedule_contest<E: Scheduled>(c: &mut Criterion) {
+    for (workload, single_threaded) in [("schedule_8_serial", true), ("schedule_8_pool", false)] {
+        let mut world = E::world();
+        let mut schedule = E::schedule(&mut world, single_threaded);
+        c.benchmark_group(workload)
+            .bench_function(E::NAME, |b| b.iter(|| E::run(&mut world, &mut schedule)));
+    }
 }
 
 fn config() -> Criterion {
@@ -105,6 +118,7 @@ fn config() -> Criterion {
 criterion_group! {
     name = benches;
     config = config();
-    targets = contest::<Flux>, contest::<Bevy>, contest::<Hecs>, contest::<Shipyard>, contest::<Flecs>
+    targets = contest::<Flux>, contest::<Bevy>, contest::<Hecs>, contest::<Shipyard>,
+        contest::<Flecs>, schedule_contest::<Flux>, schedule_contest::<Bevy>
 }
 criterion_main!(benches);
