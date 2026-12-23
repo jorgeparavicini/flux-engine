@@ -16,6 +16,7 @@ use std::marker::PhantomData;
 ///
 /// `init` declares everything `run` touches.
 pub unsafe trait System: Send + Sync + 'static {
+    /// What running yields.
     type Out;
 
     fn name(&self) -> &'static str;
@@ -48,8 +49,10 @@ pub unsafe trait System: Send + Sync + 'static {
     note = "a system is a function whose arguments are all system parameters, such as `Query<..>`, `Res<..>`, `ResMut<..>`, `Commands` or `EventReader<..>`, or just `&mut World`"
 )]
 pub trait IntoSystem<Marker, Out>: 'static {
+    /// The system.
     type System: System<Out = Out>;
 
+    /// Makes the system.
     fn into_system(self) -> Self::System;
 }
 

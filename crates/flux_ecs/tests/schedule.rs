@@ -98,6 +98,11 @@ fn sets_can_be_ordered_before_they_have_members() {
 
 #[test]
 fn faulty_schedules_are_explained() {
+    fn aliasing(_: Query<&mut A>, _: Query<&A, With<B>>) {}
+    fn writes(_: ResMut<Counter>) -> bool {
+        true
+    }
+
     let mut world = World::new();
     world.insert_resource(Log::default());
     let cycle = panic_message(|| {
@@ -109,7 +114,6 @@ fn faulty_schedules_are_explained() {
     });
     assert!(missing.contains("two") && missing.contains("not in the schedule"));
 
-    fn aliasing(_: Query<&mut A>, _: Query<&A, With<B>>) {}
     let conflict = panic_message(|| {
         let _ = schedule(aliasing).run(&mut world);
     });
@@ -118,9 +122,6 @@ fn faulty_schedules_are_explained() {
         "{conflict}"
     );
 
-    fn writes(_: ResMut<Counter>) -> bool {
-        true
-    }
     let condition = panic_message(|| {
         let _ = schedule(one.run_if(writes)).run(&mut world);
     });
@@ -314,7 +315,7 @@ fn conditions_decide_and_a_skipped_system_misses_nothing() {
     world.spawn(T(0));
     let mut schedule = schedule((react.run_if(even), count).chain());
     schedule.run(&mut world).unwrap();
-    assert!(world.resource::<Log>().unwrap().0.is_empty());
+    assert_eq!(world.resource::<Log>().unwrap().0, [] as [&str; 0]);
     schedule.run(&mut world).unwrap();
     schedule.run(&mut world).unwrap();
     schedule.run(&mut world).unwrap();
@@ -406,10 +407,9 @@ fn exclusive_systems_run_alone_and_see_everything() {
     fn spawn(mut commands: Commands) {
         commands.spawn(A(1));
     }
-    fn alone(world: &mut World) -> Result<(), BoxError> {
+    fn alone(world: &mut World) {
         assert_eq!(world.len(), 1);
         world.spawn(A(2));
-        Ok(())
     }
     fn after(all: Query<&A>) {
         assert_eq!(all.count(), 2);
@@ -533,7 +533,7 @@ fn threads_do_not_change_the_outcome() {
     fn trace_children(children: Sources<ChildOf>, all: Query<Entity>, mut trace: ResMut<Trace>) {
         let counts = all
             .iter()
-            .map(|e| (3, e.to_bits(), children.of(e).len() as u32));
+            .map(|e| (3, e.to_bits(), u32::try_from(children.of(e).len()).unwrap()));
         trace.0.extend(counts);
     }
 

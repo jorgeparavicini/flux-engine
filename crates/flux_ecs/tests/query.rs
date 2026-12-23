@@ -233,7 +233,9 @@ fn slices_cover_every_row() {
     let mut rows = 0;
     for (entities, values) in state.on(&mut world).chunks_mut() {
         assert_eq!(entities.len(), values.len());
-        values.iter_mut().for_each(|a| a.0 = 1);
+        for a in &mut *values {
+            a.0 = 1;
+        }
         rows += values.len();
     }
     assert_eq!(rows, 1010);

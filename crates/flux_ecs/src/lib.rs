@@ -45,6 +45,8 @@
 //!
 //! `DESIGN.md`, next to this crate's sources, explains how it works and why.
 #![feature(const_trait_impl, const_cmp)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+#![warn(missing_docs)]
 
 // Lets the derives, which name this crate, be used inside it.
 extern crate self as flux_ecs;

@@ -10,7 +10,7 @@ use crate::command::CommandQueue;
 use crate::component::{Component, ComponentId, Hook, Hooks, WritesInPlace};
 use crate::entity::Entity;
 use crate::event::Events;
-use crate::hash::FastMap;
+use crate::hash::FastSet;
 use crate::query::{QueryData, QueryFilter, QueryState};
 use crate::relation::{OnTargetDespawn, Relation};
 use crate::resource::{Resource, Resources};
@@ -77,6 +77,7 @@ impl Default for World {
 
 /// # Entities
 impl World {
+    /// An empty world.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -97,11 +98,7 @@ impl World {
     /// Creates an entity with the bundle's components.
     pub fn spawn<B: Bundle>(&mut self, bundle: B) -> Entity {
         let id = self.structure.register_bundle::<B>();
-        let mut spawned = None;
-        let bundle = std::iter::once(bundle);
-        self.structure
-            .spawn(id, bundle, self.tick, |entity| spawned = Some(entity));
-        let entity = spawned.expect("one entity per bundle");
+        let entity = self.structure.spawner(id, self.tick).spawn(bundle);
         self.arrived(id, &[entity], Replaced::default());
         entity
     }
@@ -111,9 +108,9 @@ impl World {
     pub fn spawn_batch<B: Bundle>(&mut self, bundles: impl IntoIterator<Item = B>) -> Vec<Entity> {
         let id = self.structure.register_bundle::<B>();
         let bundles = bundles.into_iter();
-        let mut entities = Vec::with_capacity(bundles.size_hint().0);
-        self.structure
-            .spawn(id, bundles, self.tick, |entity| entities.push(entity));
+        let mut spawner = self.structure.spawner(id, self.tick);
+        spawner.reserve(bundles.size_hint().0);
+        let entities: Vec<Entity> = bundles.map(|bundle| spawner.spawn(bundle)).collect();
         self.arrived(id, &entities, Replaced::default());
         entities
     }
@@ -122,7 +119,7 @@ impl World {
     /// `B`, so that spawning them does not have to grow storage.
     pub fn reserve<B: Bundle>(&mut self, count: usize) {
         let id = self.structure.register_bundle::<B>();
-        self.structure.reserve(id, count);
+        self.structure.spawner(id, self.tick).reserve(count);
     }
 
     /// Destroys `entity` and its components. Relations to it end as
@@ -148,8 +145,8 @@ impl World {
 
     fn despawn_with_sources(&mut self, entity: Entity) {
         let mut doomed = vec![entity];
-        let mut seen: FastMap<Entity, ()> = FastMap::default();
-        seen.insert(entity, ());
+        let mut seen = FastSet::default();
+        seen.insert(entity);
         let mut unlinked = Vec::new();
         let mut next = 0;
         while let Some(&target) = doomed.get(next) {
@@ -157,11 +154,9 @@ impl World {
             for relation in self.structure.relations() {
                 let sources = relation.links.sources(target);
                 match relation.kind.on_target_despawn {
-                    OnTargetDespawn::Despawn => doomed.extend(
-                        sources
-                            .iter()
-                            .filter(|&&source| seen.insert(source, ()).is_none()),
-                    ),
+                    OnTargetDespawn::Despawn => {
+                        doomed.extend(sources.iter().filter(|&&source| seen.insert(source)));
+                    }
                     OnTargetDespawn::Unlink => {
                         unlinked.extend(sources.iter().map(|&source| (source, relation.id)));
                     }
@@ -169,7 +164,7 @@ impl World {
             }
         }
         for (source, relation) in unlinked {
-            if !seen.contains_key(&source) {
+            if !seen.contains(&source) {
                 self.remove_component(source, relation);
             }
         }
@@ -179,17 +174,13 @@ impl World {
     }
 
     fn despawn_one(&mut self, entity: Entity) {
-        let structure = &self.structure;
-        if let Some(at) = structure.entities.location(entity) {
-            let mut leaving = structure.tables.get(at.table).on_remove().to_vec();
-            leaving.extend(structure.sparse_of(entity));
-            for id in leaving {
-                self.call_hook(id, &[entity], |hooks| hooks.on_remove);
-            }
+        for id in self.structure.reacting_to_despawn(entity) {
+            self.call_hook(id, &[entity], |hooks| hooks.on_remove);
         }
         self.structure.despawn(entity);
     }
 
+    /// Whether `entity` exists.
     #[must_use]
     pub fn is_alive(&self, entity: Entity) -> bool {
         self.structure.entities.is_alive(entity)
@@ -201,6 +192,7 @@ impl World {
         self.structure.entities.len()
     }
 
+    /// Whether no entity is alive.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len() == 0
@@ -260,6 +252,7 @@ impl World {
         self.structure.remove(entity, bundle);
     }
 
+    /// `entity`'s `T`, if it has one.
     #[must_use]
     pub fn get<T: Component>(&self, entity: Entity) -> Option<&T> {
         let id = self.structure.components.get::<T>()?;
@@ -291,6 +284,7 @@ impl World {
         Some(T::Writes::wrap(value, || column.stamp(row, run)))
     }
 
+    /// Whether `entity` has a `T`.
     #[must_use]
     pub fn has<T: Component>(&self, entity: Entity) -> bool {
         self.get::<T>(entity).is_some()
@@ -315,10 +309,12 @@ impl World {
         self.resources.insert(value, self.tick)
     }
 
+    /// Removes the world's `T` and returns it.
     pub fn remove_resource<T: Resource>(&mut self) -> Option<T> {
         self.resources.remove()
     }
 
+    /// The world's `T`, if there is one.
     #[must_use]
     pub fn resource<T: Resource>(&self) -> Option<&T> {
         let id = self.resources.get_id::<T>()?;
@@ -326,6 +322,7 @@ impl World {
         unsafe { self.resources.get(id) }.map(|(value, _)| value)
     }
 
+    /// Mutable access to the world's `T`, if there is one.
     pub fn resource_mut<T: Resource>(&mut self) -> Option<Mut<'_, T>> {
         let id = self.resources.get_id::<T>()?;
         let run = Run {

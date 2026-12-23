@@ -159,7 +159,7 @@ pub struct SystemAccess {
 
 impl SystemAccess {
     /// Nothing yet, for the named system.
-    pub fn new(system: &'static str) -> Self {
+    pub(crate) fn new(system: &'static str) -> Self {
         Self {
             system,
             queries: Vec::new(),
@@ -173,60 +173,62 @@ impl SystemAccess {
 
     /// For one parameter of this system, to be [merged](Self::merge) once it
     /// is known not to conflict.
-    pub fn nested(&self) -> Self {
+    pub(crate) fn nested(&self) -> Self {
         Self {
             commands: self.commands,
             ..Self::new(self.system)
         }
     }
 
-    pub const fn system(&self) -> &'static str {
+    pub(crate) const fn system(&self) -> &'static str {
         self.system
     }
 
-    pub fn add_query(&mut self, query: QueryAccess) {
+    pub(crate) fn add_query(&mut self, query: QueryAccess) {
         self.queries.push(query);
     }
 
-    pub fn add_resource(&mut self, id: ResourceId, write: bool) {
+    pub(crate) fn add_resource(&mut self, id: ResourceId, write: bool) {
         self.resources.add(id.index(), write);
         self.resource_ids.push(id);
     }
 
-    pub fn read_world(&mut self) {
-        self.whole = self.whole.max(Whole::Read);
+    pub(crate) const fn read_world(&mut self) {
+        if matches!(self.whole, Whole::None) {
+            self.whole = Whole::Read;
+        }
     }
 
-    pub fn write_world(&mut self) {
+    pub(crate) const fn write_world(&mut self) {
         self.whole = Whole::Write;
     }
 
     /// Pins the system to the thread that runs the schedule.
-    pub const fn use_non_send(&mut self) {
+    pub(crate) const fn use_non_send(&mut self) {
         self.non_send = true;
     }
 
     /// Registers one more [`Commands`](crate::Commands) and returns its
     /// position among them.
-    pub const fn add_commands(&mut self) -> usize {
+    pub(crate) const fn add_commands(&mut self) -> usize {
         self.commands += 1;
         self.commands - 1
     }
 
-    pub const fn uses_non_send(&self) -> bool {
+    pub(crate) const fn uses_non_send(&self) -> bool {
         self.non_send
     }
 
-    pub const fn commands(&self) -> usize {
+    pub(crate) const fn commands(&self) -> usize {
         self.commands
     }
 
-    pub fn is_exclusive(&self) -> bool {
+    pub(crate) fn is_exclusive(&self) -> bool {
         self.whole == Whole::Write
     }
 
     /// Whether nothing is written, now or later.
-    pub fn is_read_only(&self) -> bool {
+    pub(crate) fn is_read_only(&self) -> bool {
         self.commands == 0 && !self.writes()
     }
 
@@ -238,7 +240,7 @@ impl SystemAccess {
     }
 
     /// What keeps the two from running at the same time, if anything.
-    pub fn conflict(&self, other: &Self) -> Option<Contested> {
+    pub(crate) fn conflict(&self, other: &Self) -> Option<Contested> {
         if (self.whole > Whole::None && other.writes())
             || (other.whole > Whole::None && self.writes())
             || self.is_exclusive()
@@ -259,7 +261,7 @@ impl SystemAccess {
 
     /// Adds everything `other` touches, which was [`nested`](Self::nested) in
     /// this one or uses no commands.
-    pub fn merge(&mut self, other: &Self) {
+    pub(crate) fn merge(&mut self, other: &Self) {
         self.queries.extend(other.queries.iter().cloned());
         for &id in &other.resource_ids {
             self.add_resource(id, other.resources.writes.contains(id.index()));

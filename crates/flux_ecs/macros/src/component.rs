@@ -86,24 +86,26 @@ pub fn derive(mut input: DeriveInput) -> syn::Result<TokenStream> {
         hook(&options.on_remove),
     );
 
-    let mut relation_kind = quote!(::core::option::Option::None);
-    let mut relation_impl = TokenStream::new();
-    if let Some(policy) = &options.relation {
-        relation_kind = quote! {
-            ::core::option::Option::Some(::flux_ecs::__private::RelationKind::of::<Self>())
-        };
-        let target = target_field(&input)?;
-        relation_impl = quote! {
-            impl #impl_generics ::flux_ecs::Relation for #name #type_generics #where_clause {
-                const ON_TARGET_DESPAWN: ::flux_ecs::OnTargetDespawn =
-                    ::flux_ecs::OnTargetDespawn::#policy;
+    let (relation_kind, relation_impl) = match &options.relation {
+        None => (quote!(::core::option::Option::None), TokenStream::new()),
+        Some(policy) => {
+            let target = target_field(&input)?;
+            let kind = quote! {
+                ::core::option::Option::Some(::flux_ecs::__private::RelationKind::of::<Self>())
+            };
+            let relation = quote! {
+                impl #impl_generics ::flux_ecs::Relation for #name #type_generics #where_clause {
+                    const ON_TARGET_DESPAWN: ::flux_ecs::OnTargetDespawn =
+                        ::flux_ecs::OnTargetDespawn::#policy;
 
-                fn target(&self) -> ::flux_ecs::Entity {
-                    self.#target
+                    fn target(&self) -> ::flux_ecs::Entity {
+                        self.#target
+                    }
                 }
-            }
-        };
-    }
+            };
+            (kind, relation)
+        }
+    };
 
     Ok(quote! {
         impl #impl_generics ::flux_ecs::Component for #name #type_generics #where_clause {

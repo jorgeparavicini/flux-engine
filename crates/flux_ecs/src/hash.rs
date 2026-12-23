@@ -4,6 +4,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub type FastMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
+pub type FastSet<K> = std::collections::HashSet<K, BuildHasherDefault<FastHasher>>;
+
 /// Folds each written word with a multiply, which is enough for ids and
 /// `TypeId`s and far cheaper than a hasher that resists crafted input.
 #[derive(Default)]

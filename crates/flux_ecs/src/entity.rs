@@ -26,11 +26,10 @@ impl Entity {
     /// integer it cannot have produced.
     #[must_use]
     pub const fn from_bits(bits: u64) -> Option<Self> {
-        match NonZeroU32::new((bits >> 32) as u32) {
-            Some(generation) => Some(Self {
-                index: (bits & u32::MAX as u64) as u32,
-                generation,
-            }),
+        #[expect(clippy::cast_possible_truncation, reason = "takes the halves apart")]
+        let (generation, index) = ((bits >> 32) as u32, bits as u32);
+        match NonZeroU32::new(generation) {
+            Some(generation) => Some(Self { index, generation }),
             None => None,
         }
     }
@@ -385,7 +384,7 @@ mod tests {
         taken[63] = 10 * PAGE;
         entities.commit(&taken);
         assert_eq!(entities.len(), 10 * PAGE);
-        assert!(entities.free.is_empty());
+        assert_eq!(entities.free, [0_u32; 0]);
         let before = entities.next_page;
         (0..630 * PAGE).for_each(|_| {
             entities.alloc();

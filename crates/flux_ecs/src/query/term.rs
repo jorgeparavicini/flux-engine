@@ -81,7 +81,7 @@ pub struct Values<'w, T> {
     /// Set for sparse components.
     set: Option<&'w SparseSet>,
     pub run: Run,
-    _values: PhantomData<&'w T>,
+    _borrow: PhantomData<&'w T>,
 }
 
 impl<T> Clone for Values<'_, T> {
@@ -123,7 +123,7 @@ impl<'w, T: Component> Values<'w, T> {
             column,
             set,
             run: view.run,
-            _values: PhantomData,
+            _borrow: PhantomData,
         }
     }
 

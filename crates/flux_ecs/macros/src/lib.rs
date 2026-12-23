@@ -7,7 +7,7 @@ mod system_param;
 
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{DeriveInput, Fields, Ident, Index, Member, parse_macro_input, parse_quote};
+use syn::{DeriveInput, Fields, Index, Member, parse_macro_input, parse_quote};
 
 /// Derives `Component`.
 #[proc_macro_derive(Component, attributes(component))]
@@ -86,9 +86,9 @@ fn members(fields: &Fields) -> Vec<Member> {
     fields
         .iter()
         .enumerate()
-        .map(|(position, field)| match &field.ident {
-            Some(name) => Member::Named(Ident::clone(name)),
-            None => Member::Unnamed(Index::from(position)),
+        .map(|(position, field)| {
+            let position = || Member::Unnamed(Index::from(position));
+            field.ident.clone().map_or_else(position, Member::Named)
         })
         .collect()
 }

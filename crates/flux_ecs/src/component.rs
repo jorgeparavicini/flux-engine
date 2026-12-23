@@ -127,6 +127,7 @@ pub struct Hooks {
 }
 
 impl Hooks {
+    /// No hooks.
     pub const NONE: Self = Self {
         on_add: None,
         on_replace: None,
@@ -140,7 +141,7 @@ pub struct ComponentId(u32);
 
 impl ComponentId {
     #[inline]
-    pub const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         self.0 as usize
     }
 }
@@ -169,13 +170,13 @@ impl Components {
     /// # Panics
     ///
     /// If `T` claims to be another type's relation.
-    pub fn register<T: Component>(&mut self) -> ComponentId {
+    pub(crate) fn register<T: Component>(&mut self) -> ComponentId {
         if let Some(id) = self.get::<T>() {
             return id;
         }
         let relation = T::RELATION;
         assert!(
-            relation.is_none_or(|kind| kind.describes::<T>()),
+            relation.is_none_or(RelationKind::describes::<T>),
             "`{}` declares the relation of another component",
             type_name::<T>()
         );
@@ -195,21 +196,21 @@ impl Components {
 
     /// `T`'s id, if this world has met it.
     #[inline]
-    pub fn get<T: Component>(&self) -> Option<ComponentId> {
+    pub(crate) fn get<T: Component>(&self) -> Option<ComponentId> {
         self.by_type.get(&TypeId::of::<T>()).copied()
     }
 
     #[inline]
-    pub fn info(&self, id: ComponentId) -> &ComponentInfo {
+    pub(crate) fn info(&self, id: ComponentId) -> &ComponentInfo {
         &self.infos[id.index()]
     }
 
-    pub const fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.infos.len()
     }
 
     /// Every id assigned so far, in order.
-    pub fn ids(&self) -> impl Iterator<Item = ComponentId> + use<> {
+    pub(crate) fn ids(&self) -> impl Iterator<Item = ComponentId> + use<> {
         (0..u32::try_from(self.infos.len()).expect("ids fit")).map(ComponentId)
     }
 }

@@ -119,6 +119,7 @@ impl Model {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per operation")]
     fn apply(&mut self, op: Op) {
         match op {
             Op::Spawn(v) => {
@@ -200,14 +201,12 @@ impl Model {
                     e.fleeting = Some(v.into());
                 },
             ),
-            Op::RemovePlain(i) => self.change(
-                i,
-                |world, entity| world.remove::<Plain>(entity),
-                |e| e.plain = None,
-            ),
+            Op::RemovePlain(i) => {
+                self.change(i, flux_ecs::World::remove::<Plain>, |e| e.plain = None);
+            }
             Op::RemoveBoth(i) => self.change(
                 i,
-                |world, entity| world.remove::<(Owned, Fleeting, Marker)>(entity),
+                flux_ecs::World::remove::<(Owned, Fleeting, Marker)>,
                 |e| {
                     e.owned = None;
                     e.fleeting = None;
@@ -244,14 +243,10 @@ impl Model {
                     self.die(child);
                 }
             }
-            Op::Unfollow(i) => self.change(
-                i,
-                |world, entity| world.remove::<(Follows, ChildOf)>(entity),
-                |e| {
-                    e.follows = None;
-                    e.parent = None;
-                },
-            ),
+            Op::Unfollow(i) => self.change(i, flux_ecs::World::remove::<(Follows, ChildOf)>, |e| {
+                e.follows = None;
+                e.parent = None;
+            }),
             Op::Write(i, v) => {
                 let Some(entity) = self.pick(i) else { return };
                 if let Some(mut owned) = self.world.get_mut::<Owned>(entity) {

@@ -32,6 +32,7 @@ pub trait Relation: Component<Writes = Immutable> {
     /// What becomes of the sources when their target is despawned.
     const ON_TARGET_DESPAWN: OnTargetDespawn;
 
+    /// The entity pointed at.
     fn target(&self) -> Entity;
 }
 
@@ -58,6 +59,7 @@ pub struct RelationKind {
 }
 
 impl RelationKind {
+    /// Describes `R`.
     #[must_use]
     pub const fn of<R: Relation>() -> Self {
         /// # Safety

@@ -70,11 +70,10 @@ impl Tables {
     ///
     /// If they are the same.
     pub fn get_two(&mut self, a: TableId, b: TableId) -> (&mut Table, &mut Table) {
-        let [a, b] = self
-            .list
+        self.list
             .get_disjoint_mut([a.index(), b.index()])
-            .expect("two different tables");
-        (a, b)
+            .expect("two different tables")
+            .into()
     }
 
     /// Tables are only ever added, so a reader that remembers this number

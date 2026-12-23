@@ -25,8 +25,11 @@ use std::ops::Range;
     note = "ask for components by reference, `&T` or `&mut T`, for `Entity`, `Option<..>`, `Has<T>`, or a tuple of these"
 )]
 pub unsafe trait QueryData: Term {
+    /// The components fetched, for rejecting queries that alias themselves.
     const SHAPE: &'static Shape;
+    /// The same data without write access.
     type ReadOnly: ReadOnlyQueryData<State = Self::State, Plan = Self::Plan>;
+    /// What each entity yields.
     type Item<'w>;
 
     /// Records that a span of rows may be written, before any item is made.
@@ -277,8 +280,9 @@ unsafe impl<D: QueryData> Term for Option<D> {
         plan: Option<D::Plan>,
         view: TableView<'w>,
     ) -> Option<D::Columns<'w>> {
+        let plan = plan?;
         // SAFETY: passed on from the caller.
-        plan.map(|plan| unsafe { D::bind(state, plan, view) })
+        Some(unsafe { D::bind(state, plan, view) })
     }
 }
 
@@ -332,8 +336,9 @@ unsafe impl<T: Component> Term for Has<T> {
         plan: Option<usize>,
         view: TableView<'w>,
     ) -> Option<Values<'w, T>> {
+        let plan = plan?;
         // SAFETY: passed on from the caller.
-        plan.map(|plan| unsafe { Values::bind(id, plan, view) })
+        Some(unsafe { Values::bind(id, plan, view) })
     }
 }
 

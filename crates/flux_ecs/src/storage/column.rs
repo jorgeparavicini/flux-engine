@@ -82,7 +82,7 @@ impl Column {
     ///
     /// `row` is within capacity.
     #[inline]
-    pub unsafe fn ptr(&self, row: usize) -> *mut u8 {
+    pub const unsafe fn ptr(&self, row: usize) -> *mut u8 {
         // SAFETY: the offset stays inside the block; for zero-sized values it
         // is 0.
         unsafe { self.data.as_ptr().add(row * self.item.size()) }
@@ -154,7 +154,7 @@ impl Column {
     /// `row`.
     #[inline]
     pub fn enter_new(&mut self, row: usize, now: Tick) {
-        if row % BLOCK_ROWS == 0 {
+        if row.is_multiple_of(BLOCK_ROWS) {
             self.blocks.push(Ticks::added_at(now));
         } else {
             self.blocks[row / BLOCK_ROWS] = Ticks::added_at(now);
@@ -225,7 +225,7 @@ impl Column {
             let (head, tail) = self.blocks.split_at_mut(from);
             head[to].merge(self.rows.as_ref().map_or(&tail[0], |rows| &rows[last]));
         }
-        if last % BLOCK_ROWS == 0 {
+        if last.is_multiple_of(BLOCK_ROWS) {
             self.blocks.truncate(from);
         }
         if let Some(rows) = &mut self.rows {

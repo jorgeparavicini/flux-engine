@@ -202,12 +202,14 @@ impl<'w, 's> Commands<'w, 's> {
         }
     }
 
+    /// Stores the world's `T`, replacing the previous one.
     pub fn insert_resource<T: Resource>(&mut self, value: T) {
         self.queue.push(|world| {
             world.insert_resource(value);
         });
     }
 
+    /// Removes and drops the world's `T`.
     pub fn remove_resource<T: Resource>(&mut self) {
         self.queue.push(|world| {
             world.remove_resource::<T>();
@@ -228,6 +230,7 @@ pub struct EntityCommands<'c, 'w, 's> {
 
 impl EntityCommands<'_, '_, '_> {
     #[must_use]
+    /// The entity these commands are for.
     pub const fn id(&self) -> Entity {
         self.entity
     }
@@ -250,6 +253,7 @@ impl EntityCommands<'_, '_, '_> {
         self
     }
 
+    /// Destroys the entity and its components; see [`World::despawn`].
     pub fn despawn(&mut self) {
         let entity = self.entity;
         self.commands.queue.push(move |world| {

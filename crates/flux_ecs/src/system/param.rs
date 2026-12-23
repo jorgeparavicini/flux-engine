@@ -29,6 +29,7 @@ use std::ops::{Deref, DerefMut};
 pub unsafe trait SystemParam: Sized {
     /// Kept by the system between runs.
     type State: Send + Sync + 'static;
+    /// What the system receives.
     type Item<'w, 's>: SystemParam<State = Self::State>;
 
     /// Prepares the state and declares what fetching touches. A parameter
@@ -122,6 +123,7 @@ pub struct Single<'w, D: QueryData, F: QueryFilter = ()> {
 }
 
 impl<'w, D: QueryData, F: QueryFilter> Single<'w, D, F> {
+    /// What the query fetched, on its own.
     pub fn into_inner(self) -> D::Item<'w> {
         self.item
     }
@@ -372,9 +374,9 @@ unsafe impl<T: Default + Send + Sync + 'static> SystemParam for Local<'_, T> {
         T::default()
     }
 
-    unsafe fn fetch<'w, 's>(
+    unsafe fn fetch<'s>(
         state: &'s mut T,
-        _cx: &SystemCx<'w, 's>,
+        _cx: &SystemCx<'_, 's>,
     ) -> Result<Local<'s, T>, ParamError> {
         Ok(Local(state))
     }

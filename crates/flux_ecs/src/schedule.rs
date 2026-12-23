@@ -4,7 +4,7 @@ mod config;
 mod execute;
 mod plan;
 
-pub use config::{IntoLabel, IntoSystems, SystemSet, Systems};
+pub use config::{IntoSystems, SystemSet, Systems};
 
 use crate::World;
 use crate::resource::NonSendResources;
@@ -116,7 +116,9 @@ impl<Out: 'static> Prepared<Out> {
 /// in puts in order; see [`Schedule::implicit_order`].
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ImplicitOrder {
+    /// The system that goes first.
     pub first: &'static str,
+    /// The system that goes second.
     pub second: &'static str,
     /// The component or resource they fight over.
     pub contested: &'static str,
@@ -147,6 +149,7 @@ impl std::error::Error for ScheduleError {
 }
 
 impl Schedule {
+    /// An empty schedule.
     #[must_use]
     pub fn new() -> Self {
         Self::default()

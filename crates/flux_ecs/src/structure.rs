@@ -173,6 +173,21 @@ impl Structure {
             .filter(move |&id| self.sparse(id).is_some_and(|set| set.row(entity).is_some()))
     }
 
+    /// The components of `entity` whose hooks want to know when they leave.
+    #[inline]
+    pub fn reacting_to_despawn(&self, entity: Entity) -> Vec<ComponentId> {
+        let Some(at) = self.entities.location(entity) else {
+            return Vec::new();
+        };
+        let in_table = self.tables.get(at.table).on_remove();
+        if in_table.is_empty() && self.sparse_ids.is_empty() {
+            return Vec::new();
+        }
+        let reacts = |id: &ComponentId| self.components.info(*id).hooks.on_remove.is_some();
+        let sparse = self.sparse_of(entity).filter(reacts);
+        in_table.iter().copied().chain(sparse).collect()
+    }
+
     pub fn relations(&self) -> &[RelationIndex] {
         &self.relations
     }
@@ -253,47 +268,18 @@ impl Structure {
         self.removals.add(from, bundle, plan)
     }
 
-    /// Makes room for `count` more entities with exactly bundle `id`.
-    pub fn reserve(&mut self, id: BundleId, count: usize) {
-        let plan = self.insert_plan(TableId::EMPTY, id);
-        let to = self.inserts.list[plan].to;
-        self.tables.get_mut(to).reserve(count);
-    }
-
-    /// Creates an entity per bundle, whose id is `id`.
-    pub fn spawn<B: Bundle>(
-        &mut self,
-        id: BundleId,
-        bundles: impl Iterator<Item = B>,
-        tick: Tick,
-        mut spawned: impl FnMut(Entity),
-    ) {
+    /// Gets ready to spawn entities with exactly the components of bundle
+    /// `id`.
+    #[inline]
+    pub fn spawner(&mut self, id: BundleId, tick: Tick) -> Spawner<'_> {
         let plan = self.insert_plan(TableId::EMPTY, id);
         let plan = &self.inserts.list[plan];
-        let table = self.tables.get_mut(plan.to);
-        table.reserve(bundles.size_hint().0);
-        for bundle in bundles {
-            let mut bundle = ManuallyDrop::new(bundle);
-            let row = table.len();
-            let entity = self.entities.alloc_at(location_of(plan.to, row));
-            let mut writer = Writer {
-                entity,
-                row,
-                tick,
-                table: &mut *table,
-                sparse: &mut self.sparse,
-                fields: &plan.fields,
-                position: 0,
-                replaced: Replaced::default(),
-            };
-            // SAFETY: a table reached from the empty one has only columns
-            // that the bundle fills. The bundle is not dropped, and as the
-            // entity is new, all of it was moved out of.
-            unsafe {
-                writer.table.push(entity);
-                B::visit(&raw mut *bundle, &mut writer);
-            }
-            spawned(entity);
+        Spawner {
+            entities: &mut self.entities,
+            table: self.tables.get_mut(plan.to),
+            sparse: &mut self.sparse,
+            plan,
+            tick,
         }
     }
 
@@ -511,6 +497,48 @@ impl Structure {
     }
 }
 
+/// Spawns entities into one table.
+pub struct Spawner<'a> {
+    entities: &'a mut Entities,
+    table: &'a mut Table,
+    sparse: &'a mut [Option<SparseSet>],
+    plan: &'a InsertPlan,
+    tick: Tick,
+}
+
+impl Spawner<'_> {
+    /// Makes room for `count` entities.
+    pub fn reserve(&mut self, count: usize) {
+        self.table.reserve(count);
+    }
+
+    /// Creates an entity from the bundle this spawner was made for.
+    #[inline]
+    pub fn spawn<B: Bundle>(&mut self, bundle: B) -> Entity {
+        let mut bundle = ManuallyDrop::new(bundle);
+        let row = self.table.len();
+        let entity = self.entities.alloc_at(location_of(self.plan.to, row));
+        let mut writer = Writer {
+            entity,
+            row,
+            tick: self.tick,
+            table: self.table,
+            sparse: self.sparse,
+            fields: &self.plan.fields,
+            position: 0,
+            replaced: Replaced::default(),
+        };
+        // SAFETY: a table reached from the empty one has only columns that
+        // the bundle fills. The bundle is not dropped, and as the entity is
+        // new, all of it is moved out of.
+        unsafe {
+            writer.table.push(entity);
+            B::visit(&raw mut *bundle, &mut writer);
+        }
+        entity
+    }
+}
+
 /// The column pairs of the components both tables have.
 fn shared_columns(from: &Table, to: &Table) -> Box<[(usize, usize)]> {
     from.components()
@@ -592,13 +620,12 @@ impl Visitor for Writer<'_> {
                 let set = self.sparse[id.index()]
                     .as_mut()
                     .expect("a sparse component");
-                match set.row(self.entity) {
-                    Some(row) => (set.table_mut(), 0, row, false),
-                    None => {
-                        // SAFETY: the only column is written right below.
-                        let row = unsafe { set.push(self.entity) };
-                        (set.table_mut(), 0, row, true)
-                    }
+                if let Some(row) = set.row(self.entity) {
+                    (set.table_mut(), 0, row, false)
+                } else {
+                    // SAFETY: the only column is written right below.
+                    let row = unsafe { set.push(self.entity) };
+                    (set.table_mut(), 0, row, true)
                 }
             }
         };

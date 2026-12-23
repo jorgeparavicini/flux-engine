@@ -83,7 +83,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                 next_row,
             } => loop {
                 let matched = self.query.matched.get(*next_table)?;
-                let len = structure.tables.get(matched.table).len();
+                let table = structure.tables.get(matched.table);
+                let len = table.len();
                 if *next_row >= len {
                     *next_table += 1;
                     *next_row = 0;
@@ -91,7 +92,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                 }
                 // SAFETY: the items of different spans never alias, and the
                 // query's user vouches for everything else.
-                let columns = unsafe { self.query.bind(matched) };
+                let columns = unsafe { self.query.bind(matched, table) };
                 match columns.next_blocks(*next_row, len) {
                     Some(rows) => {
                         *next_row = rows.end;
@@ -108,9 +109,10 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                     .expect("has a component");
                 let position = self.query.by_table[at.table.index()];
                 if position != 0 {
+                    let matched = &self.query.matched[position as usize - 1];
+                    let table = structure.tables.get(matched.table);
                     // SAFETY: as above; every entity is in a set only once.
-                    let columns =
-                        unsafe { self.query.bind(&self.query.matched[position as usize - 1]) };
+                    let columns = unsafe { self.query.bind(matched, table) };
                     let row = at.row as usize;
                     if columns.next_blocks(row, row + 1).is_some() {
                         break (columns, row..row + 1);

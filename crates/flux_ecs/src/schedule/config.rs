@@ -117,6 +117,8 @@ pub trait IntoSystems<Marker>: Sized {
         self.into_systems().each(|node| node.after.push(label))
     }
 
+    /// Makes the systems members of `set`, so that others can be ordered
+    /// against them as a whole.
     fn in_set(self, set: impl SystemSet) -> Systems {
         let label = Label::of_set(&set);
         self.into_systems().each(|node| node.labels.push(label))
@@ -161,8 +163,8 @@ impl Systems {
     }
 }
 
-impl IntoSystems<Systems> for Systems {
-    fn into_systems(self) -> Systems {
+impl IntoSystems<Self> for Systems {
+    fn into_systems(self) -> Self {
         self
     }
 }
@@ -185,7 +187,7 @@ where
                 conditions: Vec::new(),
             }],
             chained: Vec::new(),
-            parts: vec![0..1],
+            parts: vec![Range { start: 0, end: 1 }],
         }
     }
 }

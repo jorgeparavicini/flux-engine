@@ -16,6 +16,7 @@ pub use term::{Row, TableView, Term};
 use crate::Entity;
 use crate::World;
 use crate::component::ComponentId;
+use crate::storage::Table;
 use crate::tick::Run;
 use iter::{Matched, Spans};
 use std::fmt;
@@ -89,7 +90,9 @@ impl std::error::Error for QueryError {}
 /// Why there is no single match.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum SingleError {
+    /// No entity matches.
     NoMatch,
+    /// More than one entity matches.
     SeveralMatches,
 }
 
@@ -143,6 +146,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     }
 
     /// Visits every match, for as long as the world is borrowed.
+    #[must_use]
     pub fn into_iter_mut(self) -> QueryIter<'w, 's, D, F> {
         QueryIter::new(self)
     }
@@ -185,12 +189,11 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         }
         // SAFETY: the entities differ, and `self` stays mutably borrowed.
         let items = entities.map(|entity| unsafe { self.get_unchecked(entity) });
-        let mut error = None;
-        let items = items.map(|item| item.map_err(|why| error = Some(why)).ok());
-        match error {
-            Some(error) => Err(error),
-            None => Ok(items.map(|item| item.expect("no error was seen"))),
-        }
+        let error = items.iter().find_map(|item| item.as_ref().err().copied());
+        error.map_or_else(
+            || Ok(items.map(|item| item.unwrap_or_else(|_| unreachable!("no item is an error")))),
+            Err,
+        )
     }
 
     /// As [`get_mut`](Self::get_mut), through a shared query.
@@ -218,7 +221,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         // SAFETY: the plans belong to this table, which holds the row; the
         // caller excludes aliasing.
         unsafe {
-            let columns = self.bind(matched);
+            let columns = self.bind(matched, self.world.structure.tables.get(matched.table));
             if columns.next_blocks(row.index, row.index + 1).is_none() || !columns.selects(row) {
                 return Err(QueryError::NoMatch(entity));
             }
@@ -247,6 +250,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         only(self.iter_mut())
     }
 
+    /// Whether nothing matches.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.iter().next().is_none()
@@ -259,6 +263,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         self.iter().count()
     }
 
+    /// Whether `entity` matches.
     #[must_use]
     pub fn contains(&self, entity: Entity) -> bool {
         self.get(entity).is_ok()
@@ -316,19 +321,24 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         })
     }
 
-    /// Resolves a matched table's columns to pointers.
+    /// Resolves the columns of `table`, the one that `matched` is about, to
+    /// pointers.
     ///
     /// # Safety
     ///
     /// The items made from the result do not alias others.
     #[inline]
-    unsafe fn bind<'a>(&self, matched: &Matched<D::Plan, F::Plan>) -> Columns<'a, D, F>
+    unsafe fn bind<'a>(
+        &self,
+        matched: &Matched<D::Plan, F::Plan>,
+        table: &'a Table,
+    ) -> Columns<'a, D, F>
     where
         'w: 'a,
     {
         let view = TableView {
             structure: &self.world.structure,
-            table: self.world.structure.tables.get(matched.table),
+            table,
             run: self.run,
         };
         // SAFETY: the plans were made for this table.

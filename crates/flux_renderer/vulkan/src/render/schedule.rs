@@ -143,3 +143,16 @@ fn release_gpu_resources(meshes: Query<(Entity, &VulkanMesh)>, mut commands: Com
     commands.remove_resource::<StagingRing>();
     commands.remove_resource::<Uploader>();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_order_that_matters_is_stated() {
+        for mut schedule in [startup_schedule(), render_schedule(), shutdown_schedule()] {
+            let implicit = schedule.implicit_order(&mut World::new());
+            assert!(implicit.is_empty(), "{implicit:?}");
+        }
+    }
+}

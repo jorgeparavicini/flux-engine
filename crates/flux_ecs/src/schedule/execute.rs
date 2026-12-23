@@ -20,7 +20,7 @@ pub fn run(
     nodes: &mut [Node],
     plan: &Plan,
     world: &mut World,
-    non_send: &mut NonSendResources,
+    non_send: &NonSendResources,
     single_threaded: bool,
 ) -> Result<(), ScheduleError> {
     let id = world.id();
@@ -86,7 +86,7 @@ struct Running<'a> {
 unsafe impl Sync for Running<'_> {}
 
 impl<'a> Running<'a> {
-    fn new(stage: &'a Stage, nodes: &'a mut [Node], world: &mut World) -> Self {
+    const fn new(stage: &'a Stage, nodes: &'a mut [Node], world: &mut World) -> Self {
         Self {
             stage,
             // SAFETY: `UnsafeCell<T>` has the layout of `T`, and the nodes
@@ -142,8 +142,8 @@ impl<'a> Running<'a> {
                     sender.send((at, outcome)).expect("this scope is waiting");
                 });
             };
-            for at in 0..steps.len() {
-                if waits_for[at] == 0 {
+            for (at, step) in steps.iter().enumerate() {
+                if step.waits_for == 0 {
                     start(at, &mut ours);
                 }
             }

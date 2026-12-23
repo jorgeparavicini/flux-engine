@@ -42,6 +42,10 @@ pub struct Resources {
     order: Vec<ResourceId>,
 }
 
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "the fields' types do not say that the values are thread-safe"
+)]
 // SAFETY: only `Resource`s are inserted, and those are `Send + Sync`. Values
 // are written through a shared store only by a system whose declared access
 // excludes every other user of the same resource.
@@ -96,10 +100,6 @@ impl Resources {
         self.order.retain(|&present| present != id);
         let value = cell.value.into_inner().downcast::<T>();
         Some(*value.expect("keyed by type"))
-    }
-
-    pub fn ticks(&self, id: ResourceId) -> Option<&Ticks> {
-        self.slots[id.index()].1.as_ref().map(|cell| &cell.ticks)
     }
 
     /// # Safety
@@ -221,6 +221,7 @@ pub struct NonSendResources {
 }
 
 impl NonSendResources {
+    /// No values.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -232,6 +233,7 @@ impl NonSendResources {
             .insert(TypeId::of::<T>(), UnsafeCell::new(Box::new(value)));
     }
 
+    /// The `T`, if there is one.
     #[must_use]
     pub fn get<T: 'static>(&self) -> Option<&T> {
         // SAFETY: the store is `!Sync`, so systems only reach it through the
@@ -239,6 +241,7 @@ impl NonSendResources {
         unsafe { self.get_unchecked() }
     }
 
+    /// Mutable access to the `T`, if there is one.
     pub fn get_mut<T: 'static>(&mut self) -> Option<&mut T> {
         self.values
             .get_mut(&TypeId::of::<T>())?

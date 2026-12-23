@@ -3,7 +3,7 @@
 mod function;
 mod param;
 
-pub use function::{IntoSystem, System, SystemFunction, SystemOutput};
+pub use function::{IntoSystem, System, SystemOutput};
 pub use param::{
     Local, NonSend, NonSendMut, ParamError, ParamSet, Single, Sources, SystemCx, SystemParam,
 };
@@ -23,6 +23,7 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// A system that did not do its work.
 #[derive(Debug)]
 pub struct SystemError {
+    /// The name of its function.
     pub system: &'static str,
     /// What the system returned, or why it could not run.
     pub source: BoxError,

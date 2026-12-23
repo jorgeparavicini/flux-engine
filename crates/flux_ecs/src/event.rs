@@ -41,7 +41,7 @@ impl<E> Events<E> {
     }
 
     /// Drops the events of the previous frame.
-    pub fn end_frame(&mut self) {
+    pub(crate) fn end_frame(&mut self) {
         let old = usize::try_from(self.frame - self.first).expect("part of the buffer");
         self.buffer.drain(..old);
         self.first = self.frame;
@@ -57,10 +57,12 @@ impl<E> Events<E> {
 pub struct EventWriter<'w, E>(&'w mut Events<E>);
 
 impl<E> EventWriter<'_, E> {
+    /// Sends one event.
     pub fn send(&mut self, event: E) {
         self.0.send(event);
     }
 
+    /// Sends several events, in order.
     pub fn send_batch(&mut self, events: impl IntoIterator<Item = E>) {
         self.0.buffer.extend(events);
     }
@@ -78,12 +80,9 @@ impl<E> EventReader<'_, '_, E> {
     /// iterator is dropped are read next time.
     pub fn read(&mut self) -> impl Iterator<Item = &E> {
         *self.next = (*self.next).max(self.events.first);
-        let start = usize::try_from(*self.next - self.events.first).expect("fits the buffer");
+        let read = usize::try_from(*self.next - self.events.first).unwrap_or(usize::MAX);
         let next = &mut *self.next;
-        let unread = self
-            .events
-            .buffer
-            .range(start.min(self.events.buffer.len())..);
+        let unread = self.events.buffer.iter().skip(read);
         unread.inspect(move |_| *next += 1)
     }
 
@@ -122,7 +121,7 @@ unsafe impl<E: Send + Sync + 'static> SystemParam for EventWriter<'_, E> {
         // SAFETY: the declared write makes this the only use.
         let events = unsafe { cx.world.resources.get_mut::<Events<E>>(id) };
         Ok(EventWriter(
-            events.ok_or(ParamError::missing::<Events<E>>())?.0,
+            events.ok_or_else(ParamError::missing::<Events<E>>)?.0,
         ))
     }
 }
@@ -154,7 +153,7 @@ unsafe impl<E: Send + Sync + 'static> SystemParam for EventReader<'_, '_, E> {
         // SAFETY: the declared read excludes writers.
         let events = unsafe { cx.world.resources.get::<Events<E>>(state.events) };
         Ok(EventReader {
-            events: events.ok_or(ParamError::missing::<Events<E>>())?.0,
+            events: events.ok_or_else(ParamError::missing::<Events<E>>)?.0,
             next: &mut state.next,
         })
     }
