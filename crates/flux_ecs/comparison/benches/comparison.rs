@@ -1,0 +1,105 @@
+//! Every workload, once per engine. Group names are workloads, function
+//! names are engines, so criterion reports them side by side.
+
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use flux_ecs_comparison::Engine;
+use flux_ecs_comparison::engines::{
+    bevy::Bevy, flecs::Flecs, flux::Flux, hecs::Hecs, shipyard::Shipyard,
+};
+use std::hint::black_box;
+use std::time::Duration;
+
+const ENTITIES: usize = 10_000;
+/// Enough bodies to leave every cache level but the last.
+const MANY: usize = 200_000;
+const PER_FRAGMENT: usize = 20;
+
+/// A fixed permutation of `entities`, so lookups do not follow storage order.
+fn shuffled<T: Copy>(entities: &[T]) -> Vec<T> {
+    let mut out = entities.to_vec();
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    for last in (1..out.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.swap(last, (state % (last as u64 + 1)) as usize);
+    }
+    out
+}
+
+fn contest<E: Engine>(c: &mut Criterion) {
+    let mut bench = |workload: &str, run: &mut dyn FnMut(&mut criterion::Bencher)| {
+        c.benchmark_group(workload)
+            .bench_function(E::NAME, |b| run(b));
+    };
+
+    bench("spawn_10k", &mut |b| {
+        b.iter_batched_ref(
+            E::world,
+            |world| E::spawn_each(world, ENTITIES),
+            BatchSize::LargeInput,
+        );
+    });
+    bench("spawn_bulk_10k", &mut |b| {
+        b.iter_batched_ref(
+            E::world,
+            |world| E::spawn_bulk(world, ENTITIES),
+            BatchSize::LargeInput,
+        );
+    });
+    bench("despawn_10k", &mut |b| {
+        b.iter_batched_ref(
+            || {
+                let mut world = E::world();
+                let entities = E::spawn_each(&mut world, ENTITIES);
+                (world, entities)
+            },
+            |(world, entities)| E::despawn_each(world, entities),
+            BatchSize::LargeInput,
+        );
+    });
+
+    for (workload, count) in [("iterate_10k", ENTITIES), ("iterate_200k", MANY)] {
+        let mut world = E::world();
+        E::spawn_bulk(&mut world, count);
+        let mut query = E::moving(&mut world);
+        bench(workload, &mut |b| {
+            b.iter(|| E::integrate(&mut world, &mut query));
+        });
+    }
+
+    let mut world = E::world();
+    E::spawn_fragments(&mut world, PER_FRAGMENT);
+    let mut query = E::fragmented(&mut world);
+    bench("iterate_26_fragments", &mut |b| {
+        b.iter(|| E::double(&mut world, &mut query));
+    });
+
+    let mut world = E::world();
+    let entities = E::spawn_each(&mut world, ENTITIES);
+    bench("add_remove_10k", &mut |b| {
+        b.iter(|| {
+            E::add_each(&mut world, &entities);
+            E::remove_each(&mut world, &entities);
+        });
+    });
+
+    let scattered = shuffled(&entities);
+    bench("lookup_10k", &mut |b| {
+        b.iter(|| black_box(E::lookup(&mut world, &scattered)));
+    });
+}
+
+fn config() -> Criterion {
+    Criterion::default()
+        .warm_up_time(Duration::from_millis(200))
+        .measurement_time(Duration::from_millis(600))
+        .sample_size(15)
+}
+
+criterion_group! {
+    name = benches;
+    config = config();
+    targets = contest::<Flux>, contest::<Bevy>, contest::<Hecs>, contest::<Shipyard>, contest::<Flecs>
+}
+criterion_main!(benches);

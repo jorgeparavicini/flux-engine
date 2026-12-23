@@ -16,7 +16,7 @@ members = [
 ]
 # Rust shader crates build in workspaces of their own, on rust-gpu's
 # toolchain.
-exclude = ["shaders", "examples/external_shaders/rust"]
+exclude = ["shaders", "examples/external_shaders/rust", "crates/flux_ecs/comparison"]
 resolver = "2"
 
 [workspace.package]
