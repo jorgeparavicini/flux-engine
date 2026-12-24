@@ -496,7 +496,7 @@ impl World {
             count: observer.access().commands(),
         };
         let host = Host {
-            cause,
+            cause: &cause,
             ..Host::shared(self)
         };
         // SAFETY: the world is borrowed mutably, and `make_observer` checked

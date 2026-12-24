@@ -130,6 +130,34 @@ fn contest<E: Engine>(c: &mut Criterion) {
     });
 }
 
+/// One frame of a made-up game: mostly systems that go through everything, and
+/// a little of whatever else happens.
+fn frame_contest<E: Engine>(c: &mut Criterion) {
+    let mut world = E::world();
+    let mut entities = E::spawn_each(&mut world, ENTITIES);
+    let mut moving = E::moving(&mut world);
+    let mut reading = E::reading(&mut world);
+    let mut frame = 0;
+    c.benchmark_group("frame_10k").bench_function(E::NAME, |b| {
+        b.iter(|| {
+            for _ in 0..5 {
+                E::integrate_in_loop(&mut world, &mut moving);
+            }
+            // One in a hundred dies, is born, or gets something and loses it.
+            let first = frame % 100 * 100;
+            frame += 1;
+            E::despawn_each(&mut world, &entities[first..first + 100]);
+            let born = E::spawn_each(&mut world, 100);
+            entities[first..first + 100].copy_from_slice(&born);
+            let other = (first + 5000) % ENTITIES;
+            E::attach_each(&mut world, &entities[other..other + 100]);
+            let sum = E::lookup(&mut world, &mut reading, &entities[other..other + 100]);
+            E::detach_each(&mut world, &entities[other..other + 100]);
+            black_box(sum)
+        });
+    });
+}
+
 fn schedule_contest<E: Scheduled>(c: &mut Criterion) {
     for (workload, single_threaded) in [("schedule_8_serial", true), ("schedule_8_pool", false)] {
         let mut world = E::world();
@@ -165,7 +193,8 @@ criterion_group! {
     name = benches;
     config = config();
     targets = contest::<Flux>, contest::<Bevy>, contest::<Hecs>, contest::<Shipyard>,
-        contest::<Flecs>, schedule_contest::<Flux>, schedule_contest::<Bevy>,
+        contest::<Flecs>, frame_contest::<Flux>, frame_contest::<Bevy>, frame_contest::<Hecs>,
+        frame_contest::<Shipyard>, frame_contest::<Flecs>, schedule_contest::<Flux>, schedule_contest::<Bevy>,
         change_contest::<Flux>, change_contest::<Bevy>
 }
 criterion_main!(benches);

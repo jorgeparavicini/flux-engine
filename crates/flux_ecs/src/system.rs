@@ -59,7 +59,7 @@ pub struct Host<'w> {
     /// Only present on the thread they belong to.
     pub non_send: Option<&'w NonSendResources>,
     /// For observers: what set them off.
-    pub cause: Cause<'w>,
+    pub cause: &'w Cause<'w>,
 }
 
 impl<'w> Host<'w> {
@@ -68,7 +68,7 @@ impl<'w> Host<'w> {
         Self {
             world: NonNull::from_ref(world),
             non_send: None,
-            cause: Cause::NONE,
+            cause: &Cause::NONE,
         }
     }
 
@@ -77,7 +77,7 @@ impl<'w> Host<'w> {
         Self {
             world: NonNull::from_mut(world),
             non_send: None,
-            cause: Cause::NONE,
+            cause: &Cause::NONE,
         }
     }
 }
