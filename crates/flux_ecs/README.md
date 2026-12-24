@@ -104,7 +104,8 @@ that shows how the pieces fit together.
 ## What it does not do
 
 - No components defined at run time, and no reflection. `World::components`
-  yields every value as `dyn Any`, which is enough to build an inspector on.
+  yields every value as `dyn Any`, which is enough for a read-only
+  inspector or a save file.
 - One target per relation and source; no wildcard queries over relations.
 - It needs the nightly compiler that the engine pins.
 

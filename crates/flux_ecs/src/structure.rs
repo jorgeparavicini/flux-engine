@@ -9,7 +9,7 @@
 use crate::Entity;
 use crate::bundle::{Bundle, BundleId, BundleInfo, Bundles, Visitor};
 use crate::component::{Component, ComponentId, Components, Storage};
-use crate::entity::{Entities, Location, TableId, Tie};
+use crate::entity::{Entities, Location, TableId, Tie, Ties};
 use crate::hash::FastMap;
 use crate::reaction::Lifecycle;
 use crate::relation::{Links, RelationKind};
@@ -144,6 +144,14 @@ pub struct Incoming<B: Bundle> {
 }
 
 impl<B: Bundle> Incoming<B> {
+    const fn new(bundle: B) -> Self {
+        Self {
+            bundle: ManuallyDrop::new(bundle),
+            held: Positions::ALL,
+            defaults: None,
+        }
+    }
+
     /// The components that hold a value: all of them until inserted, then
     /// those that replaced one.
     pub const fn held(&self) -> Positions {
@@ -260,16 +268,15 @@ impl Structure {
             .filter(move |&id| self.sparse(id).is_some_and(|set| set.row(entity).is_some()))
     }
 
-    /// Whether there may be more to despawning `entity` than taking it out of
-    /// storage.
+    /// Whether there may be more to despawning an entity than taking it out of
+    /// storage, given where it is and its ties.
     #[inline]
     #[must_use]
-    pub(crate) fn may_react_to_despawn(&self, entity: Entity) -> bool {
-        let ties = self.entities.ties(entity);
+    pub(crate) fn may_react_to_despawn(&self, location: Option<Location>, ties: Ties) -> bool {
         ties.has(Tie::Target)
             || ties.has(Tie::Observed)
             || (ties.has(Tie::Sparse) && self.has_reacting_sparse)
-            || self.entities.location(entity).is_some_and(|at| {
+            || location.is_some_and(|at| {
                 let table = self.tables.get(at.table);
                 !table.reacting_to_leaving().is_empty()
             })
@@ -414,20 +421,20 @@ impl Structure {
         id: BundleId,
         bundle: B,
     ) -> Incoming<B> {
-        let location = self.entities.location(entity);
-        let from = location.map_or(TableId::EMPTY, |location| location.table);
-        let plan = self.insert_plan(from, id);
-        let plan = &self.inserts.list[plan];
-        let sparse = &self.sparse;
-        let defaults = make_defaults(plan, self.bundles.info(id), &self.components, |id| {
-            let set = sparse[id.index()].as_ref();
-            set.is_some_and(|set| set.row(entity).is_some())
-        });
-        Incoming {
-            bundle: ManuallyDrop::new(bundle),
-            held: Positions::ALL,
-            defaults,
+        let mut incoming = Incoming::new(bundle);
+        if !self.bundles.info(id).required.is_empty() {
+            let location = self.entities.location(entity);
+            let from = location.map_or(TableId::EMPTY, |location| location.table);
+            let plan = self.insert_plan(from, id);
+            let plan = &self.inserts.list[plan];
+            let sparse = &self.sparse;
+            incoming.defaults =
+                make_defaults(plan, self.bundles.info(id), &self.components, |id| {
+                    let set = sparse[id.index()].as_ref();
+                    set.is_some_and(|set| set.row(entity).is_some())
+                });
         }
+        incoming
     }
 
     /// Swaps `incoming`, whose id is `id`, into `entity`, which is alive. An
@@ -456,7 +463,7 @@ impl Structure {
                     move_row(
                         &mut self.entities,
                         source,
-                        location.row as usize,
+                        location,
                         target,
                         plan.to,
                         &plan.kept,
@@ -564,7 +571,7 @@ impl Structure {
                 move_row(
                     &mut self.entities,
                     source,
-                    location.row as usize,
+                    location,
                     target,
                     plan.to,
                     &plan.kept,
@@ -630,7 +637,7 @@ impl Structure {
             move_row(
                 &mut self.entities,
                 source,
-                location.row as usize,
+                location,
                 target,
                 plan.to,
                 &plan.kept,
@@ -685,12 +692,6 @@ impl Structure {
     }
 }
 
-/// A bundle with everything it requires, ready to be spawned.
-pub struct Complete<B> {
-    bundle: B,
-    defaults: Option<Vec<Missing>>,
-}
-
 /// Spawns entities into one table.
 pub struct Spawner<'a> {
     entities: &'a mut Entities,
@@ -710,17 +711,16 @@ impl Spawner<'_> {
 
     /// Adds the components that the bundle's own ones require.
     #[inline]
-    pub fn complete<B: Bundle>(&self, bundle: B) -> Complete<B> {
-        let defaults = make_defaults(self.plan, self.info, self.components, |_| false);
-        Complete { bundle, defaults }
+    pub fn complete<B: Bundle>(&self, bundle: B) -> Incoming<B> {
+        let mut incoming = Incoming::new(bundle);
+        incoming.defaults = make_defaults(self.plan, self.info, self.components, |_| false);
+        incoming
     }
 
     /// Creates an entity from the bundle this spawner was made for. Its
     /// relations are not [linked](Structure::link) yet. Runs no user code.
     #[inline]
-    pub fn spawn<B: Bundle>(&mut self, complete: Complete<B>) -> Entity {
-        let Complete { bundle, defaults } = complete;
-        let mut bundle = ManuallyDrop::new(bundle);
+    pub fn spawn<B: Bundle>(&mut self, mut incoming: Incoming<B>) -> Entity {
         self.table.reserve(1);
         let row = self.table.len();
         let guard = AbortOnUnwind::arm();
@@ -736,12 +736,13 @@ impl Spawner<'_> {
             replaced: Positions::NONE,
         };
         // SAFETY: a table reached from the empty one has only columns that
-        // the bundle fills. The bundle is not dropped, and as the entity is
-        // new, all of it is moved out of.
+        // the bundle fills. As the entity is new, all of the bundle is
+        // moved out of, which is what gets recorded.
         unsafe {
             writer.table.push(entity);
-            B::visit(&raw mut *bundle, &mut writer);
-            if let Some(defaults) = defaults {
+            B::visit(&raw mut *incoming.bundle, &mut writer);
+            incoming.held = Positions::NONE;
+            if let Some(defaults) = incoming.defaults.take() {
                 writer.fill(defaults, self.info);
             }
         }
@@ -887,20 +888,20 @@ fn location_of(table: TableId, row: usize) -> Location {
 ///
 /// # Safety
 ///
-/// `row` exists, `kept` pairs columns of the same component, and the caller
+/// `from` is where a row of `source` is, `kept` pairs columns of the same component, and the caller
 /// initialises the remaining columns of the new row before anything else uses
 /// the table.
 #[inline]
 unsafe fn move_row(
     entities: &mut Entities,
     source: &mut Table,
-    row: usize,
+    from: Location,
     target: &mut Table,
     to: TableId,
     kept: &[(usize, usize)],
 ) -> usize {
+    let row = from.row as usize;
     let entity = source.entities()[row];
-    let from = entities.location(entity).expect("has a row");
     let guard = AbortOnUnwind::arm();
     // SAFETY: every column of the new row is written here or by the caller.
     let new_row = unsafe { target.push(entity) };

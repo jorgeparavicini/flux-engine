@@ -194,4 +194,4 @@ misses no change.
 | ids that do not depend on timing | commands inside `par_for_each`; use `par_filter_map` |
 | ties per entity, not a list of its sparse sets | despawning an entity with sparse components asks every sparse set |
 | sparse markers, not enable bits in tables, nor an archetype level above tables as in bevy | a marker is either quick to toggle (sparse) or quick to filter by (in tables), not both; `chunks_mut` on sparse ones |
-| checked handles everywhere | about a nanosecond per lookup |
+| entity slots in pages, so that threads can hand out ids in bulk | half a nanosecond per lookup |

@@ -158,12 +158,12 @@ impl World {
     ///
     /// Returns false if it was dead already.
     pub fn despawn(&mut self, entity: Entity) -> bool {
-        if !self.is_alive(entity) {
+        let Some((location, ties)) = self.structure.entities.find(entity) else {
             return false;
-        }
-        if self.structure.may_react_to_despawn(entity) {
+        };
+        if self.structure.may_react_to_despawn(location, ties) {
             self.reacting(|world| {
-                if world.structure.entities.ties(entity).has(Tie::Target) {
+                if ties.has(Tie::Target) {
                     world.despawn_with_sources(entity);
                 } else {
                     world.despawn_one(entity);

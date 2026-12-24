@@ -90,7 +90,7 @@ impl Resources {
         let id = self.register::<T>();
         let slot = &mut self.slots[id.index()].1;
         if let Some(cell) = slot {
-            cell.ticks.set_changed(tick);
+            cell.ticks.changed.set(tick);
             let old = cell
                 .value
                 .get_mut()
@@ -126,7 +126,7 @@ impl Resources {
         // Whoever looked for changes meanwhile found no resource, and will not
         // look that far back again.
         if now > lent {
-            cell.ticks.set_changed(now);
+            cell.ticks.changed.set(now);
         }
         let id = self.register::<T>();
         self.slots[id.index()].1.replace(cell)
@@ -209,14 +209,14 @@ impl<'w, T: Resource> Res<'w, T> {
     /// Whether the resource was inserted since this system last ran.
     #[must_use]
     pub fn is_added(&self) -> bool {
-        self.ticks.added() > self.run.last
+        self.ticks.added.get() > self.run.last
     }
 
     /// Whether the resource was inserted or written since this system last
     /// ran.
     #[must_use]
     pub fn is_changed(&self) -> bool {
-        self.ticks.changed() > self.run.last
+        self.ticks.changed.get() > self.run.last
     }
 }
 

@@ -80,6 +80,23 @@ pub struct TableView<'w> {
 pub struct Row {
     pub(crate) entity: Entity,
     pub(crate) index: usize,
+    /// Set if a sparse set led to the entity.
+    pub(crate) driver: Option<Driver>,
+}
+
+/// A place in a sparse set, which saves looking it up.
+#[derive(Copy, Clone)]
+pub struct Driver {
+    /// The set's address, which only tells which one it is.
+    set: usize,
+    row: usize,
+}
+
+impl Driver {
+    pub fn new(set: &SparseSet, row: usize) -> Self {
+        let set = std::ptr::from_ref(set).addr();
+        Self { set, row }
+    }
 }
 
 /// `T`'s column as seen from one table: its own, or the sparse set's.
@@ -140,7 +157,15 @@ impl<'w, T: Component> Values<'w, T> {
     pub fn row(&self, row: Row) -> Option<usize> {
         match T::STORAGE {
             Storage::Table => Some(row.index),
-            Storage::Sparse => self.set.and_then(|set| set.row(row.entity)),
+            Storage::Sparse => {
+                let set = self.set?;
+                match row.driver {
+                    Some(driver) if driver.set == std::ptr::from_ref(set).addr() => {
+                        Some(driver.row)
+                    }
+                    _ => set.row(row.entity),
+                }
+            }
         }
     }
 

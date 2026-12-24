@@ -3,7 +3,7 @@ use crate::access::QueryAccess;
 use crate::component::{Component, ComponentId, Storage, Writes};
 use crate::storage::Table;
 use crate::structure::Structure;
-use crate::tick::Ticks;
+use crate::tick::AtomicTick;
 use std::marker::PhantomData;
 
 /// Which entities a query leaves out.
@@ -100,8 +100,8 @@ impl<T: Component> QueryFilter for Without<T> {}
 /// The ticks of `T` as seen from one table.
 pub struct TickColumn<'w, T> {
     values: Values<'w, T>,
-    /// By row, if they are tracked that finely.
-    rows: &'w [Ticks],
+    /// The one that the filter is about, by row, if tracked that finely.
+    rows: &'w [AtomicTick],
 }
 
 impl<T> Clone for TickColumn<'_, T> {
@@ -151,7 +151,7 @@ macro_rules! tick_filter {
                 let values: Values<'w, T> = unsafe { <&T>::bind(id, plan, view) };
                 TickColumn {
                     values,
-                    rows: values.column.rows(),
+                    rows: values.column.rows().map_or(&[], |rows| &*rows.$tick),
                 }
             }
 
@@ -159,7 +159,7 @@ macro_rules! tick_filter {
             fn selects_block(ticks: &TickColumn<'_, T>, block: usize) -> bool {
                 let values = &ticks.values;
                 T::STORAGE == Storage::Sparse
-                    || values.column.blocks()[block].$tick() > values.run.last
+                    || values.column.blocks()[block].$tick.get() > values.run.last
             }
 
             #[inline]
@@ -169,7 +169,7 @@ macro_rules! tick_filter {
                 };
                 // Sparse components have ticks per row whether tracked or not.
                 let is_precise = $precise || T::STORAGE == Storage::Sparse;
-                !is_precise || ticks.rows[row].$tick() > ticks.values.run.last
+                !is_precise || ticks.rows[row].get() > ticks.values.run.last
             }
 
             fn sparse(id: &ComponentId, out: &mut Vec<ComponentId>) {

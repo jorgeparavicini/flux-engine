@@ -26,55 +26,109 @@ pub struct Run {
     pub this: Tick,
 }
 
-/// When something was added, and when it was last written.
+/// A tick that several threads may write at once.
 ///
-/// Atomic because a system may stamp a block from several threads at once.
-/// They all write the same tick, and whoever compares it is ordered after
-/// them, so relaxed operations are enough.
+/// They all write the same, and whoever compares it is ordered after them, so
+/// relaxed operations are enough.
+#[derive(Debug, Default)]
+pub struct AtomicTick(AtomicU64);
+
+impl AtomicTick {
+    pub const fn new(tick: Tick) -> Self {
+        Self(AtomicU64::new(tick.0))
+    }
+
+    #[inline]
+    pub fn get(&self) -> Tick {
+        Tick(self.0.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn set(&self, tick: Tick) {
+        self.0.store(tick.0, Ordering::Relaxed);
+    }
+
+    /// Takes over `other` if it is newer.
+    fn merge(&mut self, other: &Self) {
+        *self = Self::new(self.get().max(other.get()));
+    }
+}
+
+/// When something was added, and when it was last written.
 #[derive(Debug, Default)]
 pub struct Ticks {
-    added: AtomicU64,
-    changed: AtomicU64,
+    pub added: AtomicTick,
+    pub changed: AtomicTick,
 }
 
 impl Ticks {
     pub const fn added_at(tick: Tick) -> Self {
         Self {
-            added: AtomicU64::new(tick.0),
-            changed: AtomicU64::new(tick.0),
+            added: AtomicTick::new(tick),
+            changed: AtomicTick::new(tick),
         }
     }
 
-    #[inline]
-    pub fn added(&self) -> Tick {
-        Tick(self.added.load(Ordering::Relaxed))
-    }
-
-    #[inline]
-    pub fn changed(&self) -> Tick {
-        Tick(self.changed.load(Ordering::Relaxed))
-    }
-
-    #[inline]
-    pub fn set_changed(&self, tick: Tick) {
-        self.changed.store(tick.0, Ordering::Relaxed);
+    pub const fn by_ref(&self) -> TicksRef<'_> {
+        TicksRef {
+            added: &self.added,
+            changed: &self.changed,
+        }
     }
 
     /// Takes the newer of each tick, so nothing recorded by either is missed.
-    pub fn merge(&mut self, other: &Self) {
-        let added = self.added.get_mut();
-        *added = (*added).max(other.added().0);
-        let changed = self.changed.get_mut();
-        *changed = (*changed).max(other.changed().0);
+    pub fn merge(&mut self, other: TicksRef<'_>) {
+        self.added.merge(other.added);
+        self.changed.merge(other.changed);
     }
 }
 
-impl Clone for Ticks {
-    fn clone(&self) -> Self {
-        Self {
-            added: AtomicU64::new(self.added().0),
-            changed: AtomicU64::new(self.changed().0),
+/// [`Ticks`], wherever each of the two is.
+#[derive(Copy, Clone)]
+pub struct TicksRef<'w> {
+    pub added: &'w AtomicTick,
+    pub changed: &'w AtomicTick,
+}
+
+/// The [`Ticks`] of many rows. The two are apart, as whoever goes through all
+/// of them usually wants one.
+#[derive(Default)]
+pub struct RowTicks {
+    pub added: Vec<AtomicTick>,
+    pub changed: Vec<AtomicTick>,
+}
+
+impl RowTicks {
+    #[inline]
+    pub fn get(&self, row: usize) -> TicksRef<'_> {
+        TicksRef {
+            added: &self.added[row],
+            changed: &self.changed[row],
         }
+    }
+
+    #[inline]
+    pub fn push(&mut self, ticks: TicksRef<'_>) {
+        self.added.push(AtomicTick::new(ticks.added.get()));
+        self.changed.push(AtomicTick::new(ticks.changed.get()));
+    }
+
+    /// Adds rows up to `end`, all added at `now`.
+    pub fn extend_to(&mut self, end: usize, now: Tick) {
+        for ticks in [&mut self.added, &mut self.changed] {
+            ticks.resize_with(end, || AtomicTick::new(now));
+        }
+    }
+
+    #[inline]
+    pub fn swap_remove(&mut self, row: usize) {
+        self.added.swap_remove(row);
+        self.changed.swap_remove(row);
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.added.shrink_to_fit();
+        self.changed.shrink_to_fit();
     }
 }
 
@@ -82,16 +136,16 @@ impl Clone for Ticks {
 #[derive(Copy, Clone)]
 pub struct Stamp<'w> {
     /// The value's own ticks.
-    pub own: &'w Ticks,
-    /// The ticks it shares with its block, if it is part of one.
-    pub block: Option<&'w Ticks>,
+    pub own: TicksRef<'w>,
+    /// The tick it shares with its block, if it is part of one.
+    pub block: Option<&'w AtomicTick>,
     pub run: Run,
 }
 
 impl<'w> Stamp<'w> {
     pub const fn of_resource(ticks: &'w Ticks, run: Run) -> Self {
         Self {
-            own: ticks,
+            own: ticks.by_ref(),
             block: None,
             run,
         }
@@ -99,9 +153,9 @@ impl<'w> Stamp<'w> {
 
     #[inline]
     fn set(&self) {
-        self.own.set_changed(self.run.this);
+        self.own.changed.set(self.run.this);
         if let Some(block) = self.block {
-            block.set_changed(self.run.this);
+            block.set(self.run.this);
         }
     }
 }
@@ -130,7 +184,7 @@ impl<'w> Stamp<'w> {
 /// Only for components that are [`Tracked`](crate::Tracked).
 pub struct Ref<'w, T> {
     value: &'w T,
-    ticks: &'w Ticks,
+    ticks: TicksRef<'w>,
     run: Run,
 }
 
@@ -143,7 +197,7 @@ impl<T> Clone for Ref<'_, T> {
 }
 
 impl<'w, T> Ref<'w, T> {
-    pub(crate) const fn new(value: &'w T, ticks: &'w Ticks, run: Run) -> Self {
+    pub(crate) const fn new(value: &'w T, ticks: TicksRef<'w>, run: Run) -> Self {
         Self { value, ticks, run }
     }
 
@@ -156,13 +210,13 @@ impl<'w, T> Ref<'w, T> {
     /// Whether the entity received the component since this system last ran.
     #[must_use]
     pub fn is_added(&self) -> bool {
-        self.ticks.added() > self.run.last
+        self.ticks.added.get() > self.run.last
     }
 
     /// Whether the component was added or written since this system last ran.
     #[must_use]
     pub fn is_changed(&self) -> bool {
-        self.ticks.changed() > self.run.last
+        self.ticks.changed.get() > self.run.last
     }
 }
 
@@ -191,13 +245,13 @@ impl<'w, T> Mut<'w, T> {
     /// Whether the value was added since the reader's last run.
     #[must_use]
     pub fn is_added(&self) -> bool {
-        self.stamp.own.added() > self.stamp.run.last
+        self.stamp.own.added.get() > self.stamp.run.last
     }
 
     /// Whether the value was added or written since the reader's last run.
     #[must_use]
     pub fn is_changed(&self) -> bool {
-        self.stamp.own.changed() > self.stamp.run.last
+        self.stamp.own.changed.get() > self.stamp.run.last
     }
 
     /// Writes `value` only if it differs, so that nothing else reacts to a

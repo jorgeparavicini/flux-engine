@@ -261,6 +261,15 @@ impl Entities {
         self.slots.get_mut(entity.index()).state = State(location);
     }
 
+    /// Where `entity` is, if anywhere yet, and what it is tied to. `None` if it
+    /// is dead.
+    #[inline]
+    pub fn find(&self, entity: Entity) -> Option<(Option<Location>, Ties)> {
+        let slot = self.slots.get(entity.index());
+        let is_alive = slot.generation == entity.generation && slot.state != State::FREE;
+        is_alive.then(|| (slot.state.location(), slot.ties))
+    }
+
     /// The ties of a live entity.
     #[inline]
     pub fn ties(&self, entity: Entity) -> Ties {

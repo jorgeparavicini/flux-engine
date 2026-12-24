@@ -1,7 +1,8 @@
+use super::term::Driver;
 use super::{Columns, Query, QueryData, QueryError, QueryFilter, ReadOnlyQueryData, Row, Term};
 use crate::Entity;
 use crate::entity::TableId;
-use crate::storage::BLOCK_ROWS;
+use crate::storage::{BLOCK_ROWS, SparseSet};
 use std::hint::cold_path;
 use std::iter::FusedIterator;
 use std::ops::Range;
@@ -23,6 +24,8 @@ pub struct Spans<'w, 's, D: QueryData, F: QueryFilter> {
     /// The table of the latest span. It stays put while spans are of the same
     /// one, as those that follow a sparse set tend to be.
     pub(super) columns: Option<Columns<'w, D, F>>,
+    /// Set if the latest span is a single row that a sparse set led to.
+    driver: Option<Driver>,
 }
 
 impl<D: ReadOnlyQueryData, F: QueryFilter> Clone for Spans<'_, '_, D, F> {
@@ -32,6 +35,7 @@ impl<D: ReadOnlyQueryData, F: QueryFilter> Clone for Spans<'_, '_, D, F> {
             query: unsafe { self.query.duplicate() },
             source: self.source.clone(),
             columns: self.columns,
+            driver: self.driver,
         }
     }
 }
@@ -46,12 +50,70 @@ enum Source<'w> {
     },
     /// Go through some rows of the matched table at `position`.
     Rows { position: usize, rows: Range<usize> },
-    /// Go through the entities of a small sparse set, or part of it.
-    Set {
-        entities: std::slice::Iter<'w, Entity>,
-        /// The table that `columns` are of.
-        bound: Option<TableId>,
-    },
+    /// Go through a small sparse set, or part of it.
+    Set(Trail<'w>),
+}
+
+/// The entities of some rows of a sparse set, which are in any table.
+#[derive(Clone)]
+struct Trail<'w> {
+    set: &'w SparseSet,
+    rows: Range<usize>,
+    /// The table of the latest entity.
+    bound: Option<TableId>,
+}
+
+impl<'w> Trail<'w> {
+    const fn new(set: &'w SparseSet, rows: Range<usize>) -> Self {
+        Self {
+            set,
+            rows,
+            bound: None,
+        }
+    }
+
+    /// The next entity in a matched table: its row there, and its place in the
+    /// set. From now on `columns` are of that table; pass the same every time.
+    ///
+    /// There is nothing to touch yet: queries that look at sparse components
+    /// judge every row by itself.
+    ///
+    /// # Safety
+    ///
+    /// No other part of the query has the rows.
+    #[expect(
+        clippy::inline_always,
+        reason = "following a set takes a third longer otherwise"
+    )]
+    #[inline(always)]
+    unsafe fn next<D: QueryData, F: QueryFilter>(
+        &mut self,
+        query: &Query<'w, '_, D, F>,
+        columns: &mut Option<Columns<'w, D, F>>,
+    ) -> Option<(usize, Driver)> {
+        let structure = &query.world.structure;
+        for row in self.rows.by_ref() {
+            let entity = self.set.table().entities()[row];
+            let at = structure.entities.location(entity);
+            let at = at.expect("it has a component");
+            if self.bound != Some(at.table) {
+                let Some(plans) = query.prepared().by_table[at.table.index()] else {
+                    continue;
+                };
+                let table = structure.tables.get(at.table);
+                // SAFETY: passed on from the caller; every entity is in a set
+                // only once.
+                *columns = Some(unsafe { query.bind(plans, table) });
+                self.bound = Some(at.table);
+            }
+            let index = at.row as usize;
+            let columns = columns.as_ref().expect("bound above");
+            if !columns.next_blocks(index, index + 1).is_empty() {
+                return Some((index, Driver::new(self.set, row)));
+            }
+        }
+        None
+    }
 }
 
 impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
@@ -62,30 +124,25 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
             .sparse
             .iter()
             .filter_map(|&id| structure.sparse(id));
-        let smallest = sets
-            .map(|set| set.table().entities())
-            .min_by_key(|entities| entities.len())
-            .filter(|entities| {
-                let mut tables = query.prepared().matched.iter();
-                let mut rows = 0;
-                tables.any(|&(table, _)| {
-                    rows += structure.tables.get(table).len();
-                    rows > entities.len() * LOOKUP_COST
-                })
-            });
+        let smallest = sets.min_by_key(|set| set.table().len()).filter(|set| {
+            let mut tables = query.prepared().matched.iter();
+            let mut rows = 0;
+            tables.any(|&(table, _)| {
+                rows += structure.tables.get(table).len();
+                rows > set.table().len() * LOOKUP_COST
+            })
+        });
         Self {
             source: smallest.map_or(
                 Source::Tables {
                     next_table: 0,
                     next_row: 0,
                 },
-                |entities| Source::Set {
-                    entities: entities.iter(),
-                    bound: None,
-                },
+                |set| Source::Set(Trail::new(set, 0..set.table().len())),
             ),
             query,
             columns: None,
+            driver: None,
         }
     }
 
@@ -136,28 +193,13 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                 }
                 (columns, selected)
             }
-            Source::Set { entities, bound } => loop {
-                let &entity = entities.next()?;
-                let at = structure.entities.location(entity);
-                let at = at.expect("it has a component");
-                if *bound != Some(at.table) {
-                    let plans = self.query.prepared().by_table[at.table.index()];
-                    let Some(plans) = plans else { continue };
-                    let table = structure.tables.get(at.table);
-                    // SAFETY: as above; every entity is in a set only once.
-                    self.columns = Some(unsafe { self.query.bind(plans, table) });
-                    *bound = Some(at.table);
-                }
-                let row = at.row as usize;
-                let columns = self.columns.as_ref().expect("bound above");
-                let rows = columns.next_blocks(row, row + 1);
-                if !rows.is_empty() {
-                    if !Columns::<D, F>::SELECTS_ROWS {
-                        columns.touch(rows.clone());
-                    }
-                    return Some(rows);
-                }
-            },
+            Source::Set(trail) => {
+                // SAFETY: as above.
+                let next = unsafe { trail.next(&self.query, &mut self.columns) };
+                let (row, driver) = next?;
+                self.driver = Some(driver);
+                return Some(row..row + 1);
+            }
         };
         if !Columns::<D, F>::SELECTS_ROWS {
             columns.touch(rows.clone());
@@ -183,7 +225,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                 rows - next_row
             }
             Source::Rows { rows, .. } => rows.len(),
-            Source::Set { .. } => return None,
+            Source::Set(_) => return None,
         })
     }
 
@@ -198,16 +240,14 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                 query: unsafe { self.query.duplicate() },
                 source,
                 columns: None,
+                driver: None,
             })
         };
-        if let Source::Set { entities, .. } = &self.source {
-            let chunks = entities.as_slice().chunks(rows);
-            return chunks
-                .map(|chunk| Source::Set {
-                    entities: chunk.iter(),
-                    bound: None,
-                })
-                .map(part)
+        if let Source::Set(Trail { set, rows: all, .. }) = &self.source {
+            let starts = all.clone().step_by(rows);
+            return starts
+                .map(|start| start..all.end.min(start.saturating_add(rows)))
+                .map(|rows| part(Source::Set(Trail::new(set, rows))))
                 .collect();
         }
         let tables = &self.query.world.structure.tables;
@@ -278,7 +318,13 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
             self.touch(index..index + 1);
         }
         // SAFETY: passed on from the caller.
-        let item = unsafe { self.visit(Row { entity, index }) };
+        let item = unsafe {
+            self.visit(Row {
+                entity,
+                index,
+                driver: None,
+            })
+        };
         item.ok_or(QueryError::NoMatch(entity))
     }
 
@@ -288,12 +334,18 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
     ///
     /// As for [`visit`](Self::visit).
     #[inline]
-    unsafe fn visit_at(&self, index: usize) -> Option<D::Item<'w>> {
+    unsafe fn visit_at(&self, index: usize, driver: Option<Driver>) -> Option<D::Item<'w>> {
         // SAFETY: the row exists. Unchecked, so that nothing remains of this
         // where the entity is not used.
         let entity = unsafe { *self.entities.get_unchecked(index) };
         // SAFETY: passed on from the caller.
-        unsafe { self.visit(Row { entity, index }) }
+        unsafe {
+            self.visit(Row {
+                entity,
+                index,
+                driver,
+            })
+        }
     }
 }
 
@@ -325,7 +377,10 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
             for row in self.rows.by_ref() {
                 // SAFETY: there are only rows once there are columns, which
                 // they are a span of, and the range yields each once.
-                let item = unsafe { self.spans.columns.unwrap_unchecked().visit_at(row) };
+                let item = unsafe {
+                    let columns = self.spans.columns.unwrap_unchecked();
+                    columns.visit_at(row, self.spans.driver)
+                };
                 if item.is_some() {
                     return item;
                 }
@@ -353,12 +408,32 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
     #[inline]
     fn fold<B, G: FnMut(B, Self::Item) -> B>(mut self, init: B, mut visit: G) -> B {
         let mut state = init;
+        if let Source::Set(trail) = &self.spans.source {
+            // The same as below, with everything at hand: spans of single rows
+            // are not worth going through `Spans` for.
+            let (mut trail, mut columns) = (trail.clone(), self.spans.columns);
+            let mut current = self.rows.next().zip(self.spans.driver);
+            loop {
+                if let Some((row, driver)) = current {
+                    let columns = columns.as_ref().expect("bound along with the row");
+                    // SAFETY: as in `next`.
+                    if let Some(item) = unsafe { columns.visit_at(row, Some(driver)) } {
+                        state = visit(state, item);
+                    }
+                }
+                // SAFETY: as for `Spans::next`, which is not used again.
+                current = unsafe { trail.next(&self.spans.query, &mut columns) };
+                if current.is_none() {
+                    return state;
+                }
+            }
+        }
         let mut current = Some(self.rows);
         while let Some(rows) = current {
             if let Some(columns) = self.spans.columns {
                 for row in rows {
                     // SAFETY: as in `next`.
-                    if let Some(item) = unsafe { columns.visit_at(row) } {
+                    if let Some(item) = unsafe { columns.visit_at(row, None) } {
                         state = visit(state, item);
                     }
                 }

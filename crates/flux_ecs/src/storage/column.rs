@@ -1,7 +1,7 @@
 //! One component's values for the rows of a table, type-erased.
 
 use crate::component::ComponentInfo;
-use crate::tick::{Run, Stamp, Tick, Ticks};
+use crate::tick::{RowTicks, Run, Stamp, Tick, Ticks, TicksRef};
 use std::alloc::{Layout, handle_alloc_error};
 use std::ops::Range;
 use std::ptr::NonNull;
@@ -20,7 +20,7 @@ pub struct Column {
     /// One entry per started block: the newest ticks of its rows.
     blocks: Vec<Ticks>,
     /// One entry per row, for components that track rows.
-    rows: Option<Vec<Ticks>>,
+    rows: Option<RowTicks>,
 }
 
 // SAFETY: the values are `Send + Sync`, which `Component` requires, and a
@@ -36,7 +36,7 @@ impl Column {
             item: info.layout,
             drop: info.drop,
             blocks: Vec::new(),
-            rows: info.track_rows.then(Vec::new),
+            rows: info.track_rows.then(RowTicks::default),
         }
     }
 
@@ -177,7 +177,7 @@ impl Column {
             self.blocks[row / BLOCK_ROWS] = Ticks::added_at(now);
         }
         if let Some(rows) = &mut self.rows {
-            rows.push(Ticks::added_at(now));
+            rows.push(Ticks::added_at(now).by_ref());
         }
     }
 
@@ -192,29 +192,29 @@ impl Column {
         let blocks = rows.end.div_ceil(BLOCK_ROWS);
         self.blocks.resize_with(blocks, || Ticks::added_at(now));
         if let Some(ticks) = &mut self.rows {
-            ticks.resize_with(rows.end, || Ticks::added_at(now));
+            ticks.extend_to(rows.end, now);
         }
     }
 
     /// Records that a value with `ticks` now occupies `row`.
     #[inline]
-    fn enter(&mut self, row: usize, ticks: &Ticks) {
+    fn enter(&mut self, row: usize, ticks: TicksRef<'_>) {
         let block = row / BLOCK_ROWS;
         if block == self.blocks.len() {
             self.blocks.push(Ticks::default());
         }
         self.blocks[block].merge(ticks);
         if let Some(rows) = &mut self.rows {
-            debug_assert_eq!(rows.len(), row, "rows are entered in order");
-            rows.push(ticks.clone());
+            debug_assert_eq!(rows.added.len(), row, "rows are entered in order");
+            rows.push(ticks);
         }
     }
 
     /// Records that the value at `row` was written at `tick`.
     pub fn set_changed(&self, row: usize, tick: Tick) {
-        self.blocks[row / BLOCK_ROWS].set_changed(tick);
+        self.blocks[row / BLOCK_ROWS].changed.set(tick);
         if let Some(rows) = &self.rows {
-            rows[row].set_changed(tick);
+            rows.changed[row].set(tick);
         }
     }
 
@@ -224,29 +224,30 @@ impl Column {
     pub fn set_blocks_changed(&self, rows: Range<usize>, tick: Tick) {
         debug_assert!(!rows.is_empty(), "nothing is not written");
         if rows.len() == 1 {
-            self.blocks[rows.start / BLOCK_ROWS].set_changed(tick);
+            self.blocks[rows.start / BLOCK_ROWS].changed.set(tick);
             return;
         }
         for block in &self.blocks[rows.start / BLOCK_ROWS..rows.end.div_ceil(BLOCK_ROWS)] {
-            block.set_changed(tick);
+            block.changed.set(tick);
         }
     }
 
     /// The most precise ticks known for `row`: its own, or its block's.
     #[inline]
-    pub fn ticks(&self, row: usize) -> &Ticks {
-        self.rows
-            .as_ref()
-            .map_or_else(|| &self.blocks[row / BLOCK_ROWS], |rows| &rows[row])
+    pub fn ticks(&self, row: usize) -> TicksRef<'_> {
+        self.rows.as_ref().map_or_else(
+            || self.blocks[row / BLOCK_ROWS].by_ref(),
+            |rows| rows.get(row),
+        )
     }
 
     pub fn blocks(&self) -> &[Ticks] {
         &self.blocks
     }
 
-    /// One entry per row, or none if only blocks are tracked.
-    pub fn rows(&self) -> &[Ticks] {
-        self.rows.as_deref().unwrap_or(&[])
+    /// The ticks of every row, if they are tracked.
+    pub const fn rows(&self) -> Option<&RowTicks> {
+        self.rows.as_ref()
     }
 
     /// Where a write to `row` is recorded.
@@ -254,7 +255,10 @@ impl Column {
     pub fn stamp(&self, row: usize, run: Run) -> Stamp<'_> {
         Stamp {
             own: self.ticks(row),
-            block: self.rows.is_some().then(|| &self.blocks[row / BLOCK_ROWS]),
+            block: self
+                .rows
+                .is_some()
+                .then(|| &self.blocks[row / BLOCK_ROWS].changed),
             run,
         }
     }
@@ -266,7 +270,8 @@ impl Column {
         let (to, from) = (row / BLOCK_ROWS, last / BLOCK_ROWS);
         if to != from {
             let (head, tail) = self.blocks.split_at_mut(from);
-            head[to].merge(self.rows.as_ref().map_or(&tail[0], |rows| &rows[last]));
+            let rows = self.rows.as_ref();
+            head[to].merge(rows.map_or_else(|| tail[0].by_ref(), |rows| rows.get(last)));
         }
         if last.is_multiple_of(BLOCK_ROWS) {
             self.blocks.truncate(from);
