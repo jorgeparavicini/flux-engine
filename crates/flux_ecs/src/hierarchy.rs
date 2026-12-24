@@ -3,20 +3,31 @@
 use crate::Entity;
 use crate::component::{Component, Tracked};
 use crate::hash::FastMap;
-use crate::query::{Changed, ChangedAtBest, Or, Query, QueryLookup, With, Without};
+use crate::query::{Changed, ChangedAtBest, EvenDisabled, Or, Query, QueryLookup, With, Without};
 use crate::relation::ChildOf;
 use crate::system::{IntoSystem, Local, ParamSet, Sources};
 use crate::tick::Mut;
 use rayon_core::Scope;
 
-type Roots<'w, 's, L, G> = Query<'w, 's, (Entity, &'static L, &'static mut G), Without<ChildOf>>;
-type Nodes<'w, 's, L, G> = Query<'w, 's, (&'static L, &'static mut G), With<ChildOf>>;
+type Roots<'w, 's, L, G> =
+    Query<'w, 's, (Entity, &'static L, &'static mut G), (Without<ChildOf>, EvenDisabled)>;
+type Nodes<'w, 's, L, G> =
+    Query<'w, 's, (&'static L, &'static mut G), (With<ChildOf>, EvenDisabled)>;
 
 /// Entities whose own part changed.
-type OwnNews<'w, 's, L, G> = Query<'w, 's, Entity, (With<G>, ChangedAtBest<L>)>;
+type OwnNews<'w, 's, L, G> = Query<'w, 's, Entity, (With<G>, ChangedAtBest<L>, EvenDisabled)>;
 /// Entities whose parent or value changed.
-type OtherNews<'w, 's, L, G> =
-    Query<'w, 's, Entity, (With<L>, With<G>, Or<(Changed<ChildOf>, Changed<G>)>)>;
+type OtherNews<'w, 's, L, G> = Query<
+    'w,
+    's,
+    Entity,
+    (
+        With<L>,
+        With<G>,
+        Or<(Changed<ChildOf>, Changed<G>)>,
+        EvenDisabled,
+    ),
+>;
 
 /// First what changed, then what to change. The set lends each in turn, so
 /// the lifetimes inside do not matter.
@@ -35,7 +46,7 @@ type Values<'w, 's, L, G> = ParamSet<
 /// The marker of the system that [`propagate`] returns.
 type Signature<L, G> = fn(
     Values<'static, 'static, L, G>,
-    Query<'static, 'static, &'static ChildOf>,
+    Query<'static, 'static, &'static ChildOf, EvenDisabled>,
     Sources<'static, ChildOf>,
     Local<'static, Marks>,
 );
@@ -57,7 +68,8 @@ const FEW: usize = 8;
 /// either component are left alone. Values are only written if they differ, so
 /// `Changed<Global>` finds just what moved. Nothing is computed unless
 /// something about the entity or above it changed, so what stands still costs
-/// next to nothing; make `Own` [`Tracked`] to have this work for single
+/// next to nothing, and entities that are [`Disabled`](crate::Disabled) are
+/// kept up to date all the same; make `Own` [`Tracked`] to have this work for single
 /// entities rather than blocks of them.
 ///
 /// ```
@@ -90,7 +102,7 @@ where
     Global: Component<Writes = Tracked> + Clone + PartialEq,
 {
     move |mut values: Values<'_, '_, Own, Global>,
-          parents: Query<&ChildOf>,
+          parents: Query<&ChildOf, EvenDisabled>,
           children: Sources<ChildOf>,
           mut marks: Local<Marks>| {
         let (roots, nodes) = values.p1();
@@ -174,7 +186,7 @@ impl Marks {
         &mut self,
         own: &OwnNews<'_, '_, L, G>,
         others: &OtherNews<'_, '_, L, G>,
-        parents: &Query<'_, '_, &ChildOf>,
+        parents: &Query<'_, '_, &ChildOf, EvenDisabled>,
         total: usize,
     ) {
         self.by_entity.clear();
@@ -202,7 +214,7 @@ impl Marks {
 
 /// Everything there is to know while descending.
 struct Tree<'a, 'w, L: Component, G: Component<Writes = Tracked>, F> {
-    nodes: QueryLookup<'w, (&'static L, &'static mut G), With<ChildOf>>,
+    nodes: QueryLookup<'w, (&'static L, &'static mut G), (With<ChildOf>, EvenDisabled)>,
     children: Sources<'w, ChildOf>,
     child: &'a F,
     marks: &'a Marks,

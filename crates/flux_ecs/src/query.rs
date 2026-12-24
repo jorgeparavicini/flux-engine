@@ -10,7 +10,10 @@ mod state;
 mod term;
 
 pub use data::{Contiguous, Has, QueryData, ReadOnlyQueryData};
-pub use filter::{Added, Changed, ChangedAtBest, MaybeChanged, Or, QueryFilter, With, Without};
+pub use filter::{
+    Added, Changed, ChangedAtBest, Disabled, EvenDisabled, MaybeChanged, Or, QueryFilter, With,
+    Without,
+};
 pub use iter::QueryIter;
 pub use lookup::QueryLookup;
 pub use shape::Shape;

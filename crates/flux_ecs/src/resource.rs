@@ -195,14 +195,15 @@ impl Drop for Resources {
 /// assert_eq!(world.resource::<Score>().unwrap().0, 10);
 /// ```
 ///
-/// This is just [`Ref`]. The detour makes the compiler say so if `T` is no
-/// resource.
+/// This is just [`Ref`], which is also what to write in a generic function. The
+/// detour makes the compiler say so if `T` is no resource.
 pub type Res<'w, T> = <T as InWorld>::Ref<'w>;
 
 /// Mutable access to a [`Resource`], as a system parameter. It records a
 /// change only when it is used to write.
 ///
-/// This is just [`Mut`], in the same way as [`Res`] is [`Ref`].
+/// This is just [`Mut`], in the same way as [`Res`] is [`Ref`]. Both types have
+/// more methods than those of the value.
 pub type ResMut<'w, T> = <T as InWorld>::Mut<'w>;
 
 /// See [`Res`] and [`ResMut`].

@@ -1,4 +1,4 @@
-use super::{Query, QueryData, QueryFilter, ReadOnlyQueryData, Term};
+use super::{Disabled, Query, QueryData, QueryFilter, ReadOnlyQueryData, Term};
 use crate::World;
 use crate::access::QueryAccess;
 use crate::component::ComponentId;
@@ -58,6 +58,8 @@ pub struct Prepared<DataState, FilterState, DataPlan, FilterPlan> {
     pub by_table: Vec<Option<(DataPlan, FilterPlan)>>,
     /// Sparse components every matched entity has.
     pub sparse: Vec<ComponentId>,
+    /// [`Disabled`], unless the query mentions it.
+    hidden: Option<ComponentId>,
 }
 
 impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
@@ -83,6 +85,16 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         };
         // SAFETY: the world is borrowed mutably.
         unsafe { self.prepared.query(world, run) }
+    }
+
+    /// When the query last ran.
+    pub(crate) const fn last(&self) -> Tick {
+        self.last
+    }
+
+    /// Makes the next run look back to `last`.
+    pub(crate) const fn rewind(&mut self, last: Tick) {
+        self.last = last;
     }
 
     /// The query, ready to run on a shared `world`. It keeps no track of
@@ -118,6 +130,11 @@ pub fn prepare<D: QueryData, F: QueryFilter>(
     }
     let data = D::init(&mut world.structure, access);
     let filter = F::init(&mut world.structure, access);
+    let disabled = world.structure.register::<Disabled>();
+    let hidden = (!access.mentions(disabled)).then_some(disabled);
+    if hidden.is_some() {
+        access.exclude(disabled);
+    }
     let mut sparse = Vec::new();
     D::sparse(&data, &mut sparse);
     F::sparse(&filter, &mut sparse);
@@ -128,6 +145,7 @@ pub fn prepare<D: QueryData, F: QueryFilter>(
         matched: Vec::new(),
         by_table: Vec::new(),
         sparse,
+        hidden,
     }
 }
 
@@ -163,7 +181,10 @@ impl<DataState, FilterState, DataPlan: Copy, FilterPlan: Copy>
         F: QueryFilter<State = FilterState, Plan = FilterPlan>,
     {
         for (id, table) in world.structure.tables.iter_from(self.by_table.len()) {
-            let plans = D::plan(&self.data, table).zip(F::plan(&self.filter, table));
+            let is_hidden = self.hidden.is_some_and(|disabled| table.has(disabled));
+            let plans = D::plan(&self.data, table)
+                .zip(F::plan(&self.filter, table))
+                .filter(|_| !is_hidden);
             // In this order, running out of memory leaves nothing listed twice.
             self.matched.reserve(1);
             self.by_table.push(plans);

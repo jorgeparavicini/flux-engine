@@ -207,3 +207,18 @@ fn deep_and_wide_hierarchies_do_not_overflow_the_stack() {
     }
     assert_eq!(world.get(parent), Some(&last));
 }
+
+#[test]
+fn a_child_is_up_to_date_when_it_is_enabled_again() {
+    let mut world = World::new();
+    let parent = world.spawn((Own(1), Path(0)));
+    let child = world.spawn((Own(2), Path(0), ChildOf(parent), flux_ecs::Disabled));
+    let (mut schedule, _) = schedule();
+    schedule.run(&mut world).unwrap();
+    world.insert(parent, Own(3));
+    schedule.run(&mut world).unwrap();
+    world.remove::<flux_ecs::Disabled>(child);
+    schedule.run(&mut world).unwrap();
+    let expected = below(at_root(Own(3)), Own(2));
+    assert_eq!(world.get(child), Some(&expected));
+}

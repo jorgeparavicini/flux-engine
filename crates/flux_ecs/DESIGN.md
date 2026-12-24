@@ -107,6 +107,10 @@ table, and the rest per block, per 64 rows or per row. Iteration is a sequence o
 of rows of one table; `iter`, `chunks_mut` and the parallel methods differ only
 in what they do with them.
 
+Entities with the table component `Disabled` are left out of every query that does
+not mention it, which is decided per table and costs nothing per entity. That is
+also why even a query for one sparse component has to know the entity's table.
+
 A query that aliases itself, such as `(&T, &mut T)`, does not compile. Two
 parameters of a system that alias are rejected when the schedule prepares it,
 which is at its first run, unless `With` and `Without` of a *table* component
@@ -183,8 +187,10 @@ whichever thread finished the last of them.
 
 A run condition is a system too, placed before those it guards. It also goes
 after everything these are told to go after, however that was said, to see the
-same as they will. Left out is what comes after one of them itself. This is only
-about order: the condition is asked even if one of those failed.
+same as they will. Left out is what comes after one of them itself, be it only
+because the two conflict or one of them has commands: a condition never changes
+the order of others. This is only about order: the condition is asked even if one
+of those failed.
 
 A failed system cancels those that were *told* to go after it. A system without
 its `Single` entity is merely skipped. Neither moves on its last run, so it

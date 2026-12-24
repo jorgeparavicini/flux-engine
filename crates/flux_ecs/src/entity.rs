@@ -17,6 +17,10 @@ pub struct Entity {
 
 impl Entity {
     /// The handle as an integer, for save files and network messages.
+    ///
+    /// It means something only to the world that made it. Another world, even
+    /// one filled from the save file, may give the same handle to a different
+    /// entity, so whoever loads a file keeps a map from old handles to new ones.
     #[must_use]
     pub const fn to_bits(self) -> u64 {
         ((self.generation.get() as u64) << 32) | self.index as u64

@@ -23,6 +23,8 @@ struct Plan {
     second_run: Vec<(bool, bool)>,
     /// Pairs of which the first goes before the second.
     order: Vec<(usize, usize)>,
+    /// Systems that share a condition, which always holds.
+    group: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -105,8 +107,10 @@ fn plan() -> impl Strategy<Value = Plan> {
         prop::collection::vec((prop::bool::weighted(0.15), any::<bool>()), SYSTEMS),
         prop::collection::vec((0..SYSTEMS, 0..SYSTEMS), 0..5),
         Just((0..SYSTEMS).collect::<Vec<_>>()).prop_shuffle(),
+        prop::collection::vec(any::<bool>(), SYSTEMS),
     )
-        .prop_map(|(systems, second_run, pairs, rank)| Plan {
+        .prop_map(|(systems, second_run, pairs, rank, group)| Plan {
+            group,
             systems,
             second_run,
             // Ranked at random, so that constraints often go against the
@@ -148,6 +152,9 @@ struct SpawnedBy(usize);
 #[derive(Debug, PartialEq, Clone, Copy)]
 struct Nth(usize);
 impl SystemSet for Nth {}
+#[derive(Debug, PartialEq, Clone, Copy)]
+struct Group;
+impl SystemSet for Group {}
 
 /// What everyone noted during one run.
 struct Notes {
@@ -221,6 +228,9 @@ fn add(schedule: &mut Schedule, n: usize, plan: &Plan, reports: &Reports) {
     let early = for_system.filter(|condition| !condition.is_late);
     let constrain = |mut systems: flux_ecs::Systems| {
         systems = systems.in_set(Nth(n));
+        if plan.group[n] {
+            systems = systems.in_set(Group);
+        }
         if early.is_some() {
             systems = systems.run_if(ask.clone());
         }
@@ -409,6 +419,7 @@ proptest! {
             let reports = Reports::new(Mutex::new(Notes::new(false)));
             let mut schedule = Schedule::new();
             schedule.single_threaded(single_threaded);
+            schedule.run_set_if(Group, || true);
             for n in 0..SYSTEMS {
                 add(&mut schedule, n, &plan, &reports);
             }

@@ -1122,3 +1122,12 @@ fn an_entity_leaves_all_of_many_sparse_sets() {
     }
     with_each!(check);
 }
+
+#[test]
+fn a_relation_prints_its_target() {
+    let mut world = World::new();
+    let parent = world.spawn(());
+    let child = world.spawn(ChildOf(parent));
+    let text = format!("{:?}", world.debug(child));
+    assert!(text.contains(&format!("ChildOf({parent:?})")), "{text}");
+}

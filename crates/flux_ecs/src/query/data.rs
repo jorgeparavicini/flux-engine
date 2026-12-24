@@ -84,6 +84,7 @@ fn init_component<T: Component>(
 ) -> ComponentId {
     let id = structure.register::<T>();
     declare(access, id);
+    access.mention(id);
     if T::STORAGE == Storage::Table {
         access.require(id);
     }
@@ -400,8 +401,10 @@ unsafe impl<T: Component> Term for Has<T> {
     type Plan = Option<usize>;
     type Columns<'w> = Option<Values<'w, T>>;
 
-    fn init(structure: &mut Structure, _access: &mut QueryAccess) -> ComponentId {
-        structure.register::<T>()
+    fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
+        let id = structure.register::<T>();
+        access.mention(id);
+        id
     }
 
     fn plan(&id: &ComponentId, table: &Table) -> Option<Option<usize>> {

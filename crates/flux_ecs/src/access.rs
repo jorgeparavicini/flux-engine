@@ -22,6 +22,10 @@ impl IdSet {
             .is_some_and(|word| word & (1 << (id % 64)) != 0)
     }
 
+    fn extend(&mut self, other: &Self) {
+        other.iter().for_each(|id| self.insert(id));
+    }
+
     fn iter(&self) -> impl Iterator<Item = usize> {
         (0..self.0.len() * 64).filter(|&id| self.contains(id))
     }
@@ -83,6 +87,8 @@ pub struct QueryAccess {
     with: IdSet,
     /// Table components that no matched entity has.
     without: IdSet,
+    /// Every component it says anything about.
+    mentioned: IdSet,
 }
 
 impl QueryAccess {
@@ -102,9 +108,18 @@ impl QueryAccess {
         self.without.insert(id.index());
     }
 
+    pub(crate) fn mention(&mut self, id: ComponentId) {
+        self.mentioned.insert(id.index());
+    }
+
+    pub(crate) fn mentions(&self, id: ComponentId) -> bool {
+        self.mentioned.contains(id.index())
+    }
+
     /// Takes over what `other` touches, but not its limits.
     pub(crate) fn touch_like(&mut self, other: &Self) {
         self.components.merge(&other.components);
+        self.mentioned.extend(&other.mentioned);
     }
 
     fn conflict(&self, other: &Self) -> Option<usize> {

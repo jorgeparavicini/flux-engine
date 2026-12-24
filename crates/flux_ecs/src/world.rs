@@ -78,6 +78,12 @@ impl Default for World {
     }
 }
 
+impl fmt::Debug for World {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "World with {} entities", self.len())
+    }
+}
+
 /// # Entities
 impl World {
     /// An empty world.
@@ -224,16 +230,19 @@ impl World {
     /// Destroys all entities there are now, as [`despawn`](Self::despawn) does.
     /// Resources and observers stay.
     pub fn despawn_all(&mut self) {
-        let tables = self.structure.tables.iter_from(0);
-        let entities: Vec<Entity> = tables
-            .flat_map(|(_, table)| table.entities())
-            .copied()
-            .collect();
+        let entities: Vec<Entity> = self.entities().collect();
         self.reacting(|world| {
             for entity in entities {
                 world.despawn(entity);
             }
         });
+    }
+
+    /// All entities there are, in no particular order, for save files and the
+    /// like. To find some of them use a [query](Self::query).
+    pub fn entities(&self) -> impl Iterator<Item = Entity> {
+        let tables = self.structure.tables.iter_from(0);
+        tables.flat_map(|(_, table)| table.entities()).copied()
     }
 
     /// Whether `entity` exists.
@@ -255,7 +264,8 @@ impl World {
     }
 
     /// Everything there is to know about `entity`, for printing. Components show
-    /// their values if they ask for it, and their names otherwise.
+    /// their values if they ask for it, and their names otherwise. Relations
+    /// always show their target.
     ///
     /// ```
     /// use flux_ecs::{Component, World};
@@ -285,9 +295,16 @@ impl World {
                 for (info, value) in world.values(*entity) {
                     // SAFETY: `values` yields values of what `info` describes,
                     // and the world stays borrowed.
-                    match unsafe { (info.debug)(value).map(|value| &*value) } {
-                        Some(value) => set.entry(value),
-                        None => set.entry(&format_args!("{}", info.name)),
+                    let (printed, target) = unsafe {
+                        let printed = (info.debug)(value).map(|value| &*value);
+                        (printed, info.relation.map(|kind| kind.target(value)))
+                    };
+                    match (printed, target) {
+                        (Some(value), _) => set.entry(value),
+                        (None, Some(target)) => {
+                            set.entry(&format_args!("{}({target:?})", info.name))
+                        }
+                        (None, None) => set.entry(&format_args!("{}", info.name)),
                     };
                 }
                 set.finish()

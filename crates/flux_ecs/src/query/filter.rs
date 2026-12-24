@@ -16,6 +16,35 @@ use std::marker::PhantomData;
 )]
 pub trait QueryFilter: Term {}
 
+/// Hides an entity from every query that does not mention this component, be it
+/// as `With<Disabled>`, `Has<Disabled>` or otherwise.
+///
+/// It is for entities that wait to be used again. They keep their components,
+/// and whatever names them directly, such as [`World::get`](crate::World::get),
+/// still reaches them. So does [`propagate`](crate::propagate), and a parent's
+/// children are not hidden along with it.
+///
+/// ```
+/// use flux_ecs::{Component, Disabled, Entity, EvenDisabled, World};
+///
+/// #[derive(Component)]
+/// struct Bullet;
+///
+/// let mut world = World::new();
+/// let bullet = world.spawn((Bullet, Disabled));
+/// assert_eq!(world.query::<&Bullet>().on(&mut world).count(), 0);
+/// let mut all = world.query_filtered::<&Bullet, EvenDisabled>();
+/// assert_eq!(all.on(&mut world).count(), 1);
+/// world.remove::<Disabled>(bullet);
+/// assert_eq!(world.query::<&Bullet>().on(&mut world).count(), 1);
+/// ```
+#[derive(flux_ecs_macros::Component, Copy, Clone, Default, PartialEq, Eq, Debug)]
+#[component(debug)]
+pub struct Disabled;
+
+/// Passes every entity, those that are [`Disabled`] too.
+pub type EvenDisabled = Or<(With<Disabled>, Without<Disabled>)>;
+
 /// Passes entities that have a `T`.
 pub struct With<T>(PhantomData<fn() -> T>);
 
@@ -30,6 +59,7 @@ unsafe impl<T: Component> Term for With<T> {
 
     fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
         let id = structure.register::<T>();
+        access.mention(id);
         if T::STORAGE == Storage::Table {
             access.require(id);
         }
@@ -78,6 +108,7 @@ unsafe impl<T: Component> Term for Without<T> {
 
     fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
         let id = structure.register::<T>();
+        access.mention(id);
         if T::STORAGE == Storage::Table {
             access.exclude(id);
         }

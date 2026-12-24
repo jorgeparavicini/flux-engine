@@ -1394,3 +1394,60 @@ fn with_several_matches_a_single_is_skipped_and_named() {
     let error = world.run_system(optional).unwrap_err().to_string();
     assert!(error.contains("Option"), "{error}");
 }
+
+/// A condition goes after what the systems it guards go after, unless that would
+/// change which of two others goes first.
+#[test]
+fn a_condition_of_several_systems_does_not_reorder_others() {
+    fn idle() {}
+    let order = |is_guarded: bool, single_threaded: bool| {
+        let mut schedule = Schedule::new();
+        schedule.single_threaded(single_threaded);
+        let pair = (one, idle.after(two));
+        schedule.add(if is_guarded {
+            pair.run_if(|| true)
+        } else {
+            pair.into_systems()
+        });
+        schedule.add(two);
+        let mut world = World::new();
+        world.insert_resource(Log::default());
+        schedule.run(&mut world).unwrap();
+        world.remove_resource::<Log>().unwrap().0
+    };
+    let expected = order(false, true);
+    assert_eq!(expected.len(), 2);
+    for single_threaded in [true, false] {
+        assert_eq!(order(true, single_threaded), expected);
+    }
+}
+
+#[test]
+fn an_exclusive_system_that_failed_sees_the_changes_again() {
+    #[derive(Component)]
+    #[component(tracked)]
+    struct Saved;
+    #[derive(Resource, Default)]
+    struct Seen(Vec<usize>);
+    fn save(
+        world: &mut World,
+        changed: &mut QueryState<Entity, Changed<Saved>>,
+    ) -> Result<(), &'static str> {
+        let count = changed.on(world).count();
+        let seen = &mut world.resource_mut::<Seen>().unwrap().0;
+        seen.push(count);
+        if seen.len() == 1 {
+            Err("disk full")
+        } else {
+            Ok(())
+        }
+    }
+    let mut world = World::new();
+    world.insert_resource(Seen::default());
+    world.spawn(Saved);
+    let mut schedule = schedule(save);
+    schedule.run(&mut world).unwrap_err();
+    schedule.run(&mut world).unwrap();
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.resource::<Seen>().unwrap().0, [1, 1, 0]);
+}

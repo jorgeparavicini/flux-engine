@@ -409,3 +409,39 @@ fn parts_of_a_block_do_not_wake_each_other() {
     assert_eq!(*seen.lock().unwrap(), 0, "nothing changed");
     assert_eq!(reader.on(&mut world).count(), 0, "and nothing was marked");
 }
+
+#[test]
+fn a_disabled_entity_is_found_only_by_name() {
+    use flux_ecs::{Disabled, EvenDisabled};
+    #[derive(Component)]
+    struct Bullet(#[expect(dead_code, reason = "a value to fetch")] u32);
+    #[derive(Component)]
+    #[component(sparse)]
+    struct Hot(#[expect(dead_code, reason = "a value to fetch")] u32);
+    let mut world = World::new();
+    let active = world.spawn((Bullet(1), Hot(1)));
+    let pooled = world.spawn((Bullet(2), Hot(2), Disabled));
+    macro_rules! find {
+        ($data:ty, $filter:ty) => {{
+            let mut query = world.query_filtered::<(Entity, $data), $filter>();
+            let query = query.on(&mut world);
+            let found: Vec<Entity> = query.iter().map(|(entity, _)| entity).collect();
+            for entity in [active, pooled] {
+                assert_eq!(query.get(entity).is_ok(), found.contains(&entity));
+            }
+            found
+        }};
+    }
+    assert_eq!(find!(&Bullet, ()), [active]);
+    assert_eq!(find!(Has<Hot>, With<Bullet>), [active]);
+    assert_eq!(find!(&Hot, ()), [active]);
+    assert_eq!(find!(&Bullet, Without<Disabled>), [active]);
+    assert_eq!(find!(&Bullet, With<Disabled>), [pooled]);
+    assert_eq!(find!((&Bullet, &Disabled), ()), [pooled]);
+    assert_eq!(find!((&Bullet, Has<Disabled>), ()).len(), 2);
+    assert_eq!(find!((&Bullet, Option<&Disabled>), ()).len(), 2);
+    assert_eq!(find!(&Bullet, EvenDisabled).len(), 2);
+    assert_eq!(world.entities().count(), 2);
+    world.remove::<Disabled>(pooled);
+    assert_eq!(find!(&Bullet, ()).len(), 2);
+}

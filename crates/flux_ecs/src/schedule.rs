@@ -174,6 +174,13 @@ impl std::error::Error for ScheduleError {
     }
 }
 
+impl fmt::Debug for Schedule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let systems = self.nodes.iter().map(|node| node.system.runner().name());
+        f.debug_list().entries(systems).finish()
+    }
+}
+
 impl Schedule {
     /// An empty schedule.
     #[must_use]

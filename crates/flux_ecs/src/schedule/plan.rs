@@ -57,8 +57,9 @@ impl Plan {
     pub fn new(schedule: &Schedule, world: &World) -> Self {
         let nodes = &schedule.nodes;
         let (explicit, gates) = explicit_order(schedule);
-        let inherited = inherited_order(schedule, &gates, &explicit);
-        let mut constraints = explicit.clone();
+        let settled = settled_order(schedule, &gates, &explicit);
+        let inherited = inherited_order(schedule, &gates, &settled);
+        let mut constraints = settled;
         for &(first, condition) in &inherited {
             constraints[first].push(condition);
         }
@@ -385,16 +386,38 @@ fn has(gates: &Gates, answer: &Arc<AtomicBool>) -> bool {
     gates.iter().any(|gate| Arc::ptr_eq(gate, answer))
 }
 
+/// The explicit constraints, and which goes first of two systems to which that
+/// matters. No condition may change that, so it is settled before there is
+/// anything to [inherit](inherited_order).
+fn settled_order(schedule: &Schedule, gates: &[Gates], explicit: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let nodes = &schedule.nodes;
+    let mut order = sort(schedule, gates, explicit);
+    order.retain(|&node| nodes[node].opens.is_none());
+    let access = |node: usize| nodes[node].system.runner().access();
+    let mut after = explicit.to_vec();
+    for (at, &later) in order.iter().enumerate() {
+        for &earlier in &order[..at] {
+            let (first, second) = (access(earlier), access(later));
+            // Whoever is later may see what the commands of the other did.
+            let have_commands = first.commands() > 0 || second.commands() > 0;
+            if have_commands || first.rules_out(second).is_some() {
+                after[earlier].push(later);
+            }
+        }
+    }
+    after
+}
+
 /// A condition goes after whatever the systems that depend on it go after, to
 /// see the same as they will. Left out is what comes after the condition
 /// itself. Returns pairs of a node and a condition.
 fn inherited_order(
     schedule: &Schedule,
     gates: &[Gates],
-    explicit: &[Vec<usize>],
+    settled: &[Vec<usize>],
 ) -> Vec<(usize, usize)> {
     let nodes = &schedule.nodes;
-    let mut after = explicit.to_vec();
+    let mut after = settled.to_vec();
     let mut inherited = Vec::new();
     for (condition, node) in nodes.iter().enumerate() {
         let Some(answer) = &node.opens else { continue };

@@ -10,15 +10,20 @@ help: the trait `flux_ecs::Component` is not implemented for `Health`
 3 | struct Health(u32);
   | ^^^^^^^^^^^^^
   = note: add `#[derive(Component)]` to `Health`
-help: the trait `flux_ecs::Component` is implemented for `ChildOf`
+help: the following other types implement trait `flux_ecs::Component`
  --> src/relation.rs
   |
   | #[derive(Component, Copy, Clone, PartialEq, Eq, Debug)]
-  |          ^^^^^^^^^
+  |          ^^^^^^^^^ `ChildOf`
+  |
+ ::: src/query/filter.rs
+  |
+  | #[derive(flux_ecs_macros::Component, Copy, Clone, Default, PartialEq, Eq, Debug)]
+  |          ^^^^^^^^^^^^^^^^^^^^^^^^^^ `flux_ecs::Disabled`
   = note: required for `&Health` to implement `QueryData`
 note: required by a bound in `Query`
  --> src/query.rs
   |
   | pub struct Query<'w, 's, D: QueryData, F: QueryFilter = ()> {
   |                             ^^^^^^^^^ required by this bound in `Query`
-  = note: this error originates in the derive macro `Component` (in Nightly builds, run with -Z macro-backtrace for more info)
+  = note: this error originates in the derive macro `Component` which comes from the expansion of the derive macro `flux_ecs_macros::Component` (in Nightly builds, run with -Z macro-backtrace for more info)

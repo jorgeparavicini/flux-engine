@@ -11,7 +11,7 @@ use crate::query::{
 };
 use crate::relation::{Links, Relation};
 use crate::resource::{Resource, ResourceId};
-use crate::tick::{Mut, Ref, Run, Stamp};
+use crate::tick::{Mut, Ref, Run, Stamp, Tick};
 use std::any::type_name;
 use std::cell::UnsafeCell;
 use std::fmt;
@@ -572,22 +572,41 @@ unsafe impl SystemParam for &mut World {
     }
 }
 
+/// A [`QueryState`] that a system keeps.
+pub struct KeptQuery<D: QueryData, F: QueryFilter> {
+    query: QueryState<D, F>,
+    /// Where the latest run looked back to, and when it was. If that run
+    /// failed, the next one looks back as far.
+    started: (Tick, Tick),
+}
+
 // SAFETY: touches only its own state. Using that takes a world.
 unsafe impl<D: QueryData + 'static, F: QueryFilter + 'static> SystemParam
     for &mut QueryState<D, F>
 {
-    type State = QueryState<D, F>;
+    type State = KeptQuery<D, F>;
     type Item<'w, 's> = &'s mut QueryState<D, F>;
 
     fn init(world: &mut World, _access: &mut SystemAccess) -> Self::State {
-        QueryState::new(world)
+        KeptQuery {
+            query: QueryState::new(world),
+            started: (Tick::ZERO, Tick::ZERO),
+        }
     }
 
     unsafe fn fetch<'s>(
-        state: &'s mut Self::State,
-        _cx: &SystemCx<'_, 's>,
+        KeptQuery { query, started }: &'s mut Self::State,
+        cx: &SystemCx<'_, 's>,
     ) -> Result<&'s mut QueryState<D, F>, ParamError> {
-        Ok(state)
+        let (last, tick) = *started;
+        // Within a run, a `ParamSet` may fetch it several times.
+        if tick != cx.run.this {
+            if tick > cx.run.last {
+                query.rewind(last);
+            }
+            *started = (query.last(), cx.run.this);
+        }
+        Ok(query)
     }
 }
 

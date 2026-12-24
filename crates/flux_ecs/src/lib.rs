@@ -49,12 +49,13 @@
 //! |---|---|
 //! | create, change and destroy entities | [`World`], or [`Commands`] from a system |
 //! | find entities | [`Query`], [`Single`], [`With`], [`Without`], [`Or`] |
+//! | keep an entity without it taking part | [`Disabled`] |
 //! | have one component bring others along | [`Component::require`] |
 //! | share data that belongs to no entity | [`Res`], [`ResMut`]; [`NonSend`] if bound to a thread |
 //! | keep data in a system | [`Local`] |
 //! | use parameters that conflict | [`ParamSet`] |
 //! | hold a resource and change the world | [`World::resource_scope`] |
-//! | look at whatever an entity has | [`World::debug`] to print it, [`World::components`] |
+//! | look at whatever there is | [`World::debug`] to print an entity, [`World::components`], [`World::entities`] |
 //! | run a system once | [`World::run_system`] |
 //! | group components in a struct | [`derive(Bundle)`](derive@Bundle) |
 //! | save an entity's handle | [`Entity::to_bits`] |
@@ -136,8 +137,9 @@ pub use flux_ecs_macros::{Bundle, Component, QueryData, Resource, SystemParam};
 pub use hierarchy::propagate;
 pub use observer::{Add, Discard, Insert, Observable, On, Remove, Signal};
 pub use query::{
-    Added, Changed, ChangedAtBest, Contiguous, Has, MaybeChanged, Or, Query, QueryData, QueryError,
-    QueryFilter, QueryIter, QueryLookup, QueryState, ReadOnlyQueryData, SingleError, With, Without,
+    Added, Changed, ChangedAtBest, Contiguous, Disabled, EvenDisabled, Has, MaybeChanged, Or,
+    Query, QueryData, QueryError, QueryFilter, QueryIter, QueryLookup, QueryState,
+    ReadOnlyQueryData, SingleError, With, Without,
 };
 pub use reaction::{Hook, Hooks, Lifecycle};
 pub use relation::{ChildOf, OnTargetDespawn, Relation};
