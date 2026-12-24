@@ -342,21 +342,25 @@ impl World {
     ///
     /// Returns false, and drops the bundle, if the entity is dead.
     pub fn insert<B: Bundle>(&mut self, entity: Entity, bundle: B) -> bool {
-        if !self.is_alive(entity) {
+        let Some((location, _)) = self.structure.entities.whereabouts(entity) else {
             return false;
-        }
+        };
         let id = self.structure.register_bundle::<B>();
         // Replaced values are dropped with this, at the very end.
-        let mut incoming = self.structure.complete(entity, id, bundle);
+        let mut incoming = self.structure.complete(entity, location, id, bundle);
         if self.structure.bundles.info(id).is_reactive {
             self.reacting(|world| {
                 world.leaving(entity, id, false);
                 let tick = world.tick;
-                let defaults = world.structure.insert(entity, id, &mut incoming, tick);
+                let defaults = world
+                    .structure
+                    .insert(entity, location, id, &mut incoming, tick);
                 world.arrived(id, &[entity], incoming.held(), &defaults);
             });
         } else {
-            self.structure.insert(entity, id, &mut incoming, self.tick);
+            let tick = self.tick;
+            self.structure
+                .insert(entity, location, id, &mut incoming, tick);
         }
         true
     }

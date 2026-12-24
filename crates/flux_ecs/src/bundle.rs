@@ -1,6 +1,6 @@
 //! Sets of components handled together.
 
-use crate::component::{Component, ComponentId, Components};
+use crate::component::{Component, ComponentId, Components, Home};
 use crate::hash::FastMap;
 use crate::requirement::Requirement;
 use std::any::{TypeId, type_name};
@@ -87,6 +87,9 @@ pub struct BundleInfo {
     /// Whether anything besides storage has to happen when the bundle arrives
     /// or leaves.
     pub is_reactive: bool,
+    /// Whether any of its own components are kept in tables, so that removing it
+    /// may move an entity.
+    pub is_in_tables: bool,
 }
 
 impl BundleInfo {
@@ -100,12 +103,16 @@ impl BundleInfo {
             add_required(requirement.id, &ids, components, &mut required);
             next += 1;
         }
+        let is_in_tables = ids
+            .iter()
+            .any(|id| components.info(*id).home == Home::Table);
         let is_relation = |id: &ComponentId| components.info(*id).relation.is_some();
         let mut info = Self {
             relations: ids.iter().copied().filter(is_relation).collect(),
             components: ids,
             required: required.into(),
             is_reactive: false,
+            is_in_tables,
         };
         info.update_reactions(components);
         info
@@ -144,14 +151,24 @@ const MAX_FIELDS: usize = 128;
 pub struct Bundles {
     infos: Vec<BundleInfo>,
     by_type: FastMap<TypeId, BundleId>,
+    /// The last answer: calls for the same bundle tend to come in rows.
+    recent: Option<(TypeId, BundleId)>,
     singles: FastMap<ComponentId, BundleId>,
 }
 
 impl Bundles {
     /// `B`'s id, if it has one.
     #[inline]
-    pub fn get<B: Bundle>(&self) -> Option<BundleId> {
-        self.by_type.get(&TypeId::of::<B>()).copied()
+    pub fn get<B: Bundle>(&mut self) -> Option<BundleId> {
+        let key = TypeId::of::<B>();
+        match self.recent {
+            Some((recent, id)) if recent == key => Some(id),
+            _ => {
+                let id = *self.by_type.get(&key)?;
+                self.recent = Some((key, id));
+                Some(id)
+            }
+        }
     }
 
     /// Gives `B`, which consists of `ids`, an id.

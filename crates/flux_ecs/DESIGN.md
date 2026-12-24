@@ -199,6 +199,7 @@ misses no change.
 | conflicts by component, with `With` and `Without` | parallelism between queries that are disjoint only by accident |
 | stages | a system waiting for commands it does not need |
 | ids that do not depend on timing | commands inside `par_for_each`; use `par_filter_map` |
+| one way to change entities, with bundles, requirements and observers | the few nanoseconds that shipyard, which adds to one set through a typed view of it, does not spend |
 | a few bits per entity for the sparse sets it has been in, not a list | beyond 29 sets some share a bit, and despawning asks one too many |
 | markers as bits in tables, not an archetype level above them as in bevy | entities with the same markers lying side by side, and thus `chunks_mut` on them; a table with many different markers looks through a list of them |
 | entity slots in pages, so that threads can hand out ids in bulk | half a nanosecond per lookup |

@@ -456,12 +456,12 @@ impl Structure {
     pub(crate) fn complete<B: Bundle>(
         &mut self,
         entity: Entity,
+        location: Option<Location>,
         id: BundleId,
         bundle: B,
     ) -> Incoming<B> {
         let mut incoming = Incoming::new(bundle);
         if !self.bundles.info(id).required.is_empty() {
-            let location = self.entities.location(entity);
             let from = location.map_or(TableId::EMPTY, |location| location.table);
             let plan = self.insert_plan(from, id);
             let plan = &self.inserts.list[plan];
@@ -473,17 +473,18 @@ impl Structure {
         incoming
     }
 
-    /// Swaps `incoming`, whose id is `id`, into `entity`, which is alive. An
-    /// entity without a location gets one. Returns the components it received
+    /// Swaps `incoming`, whose id is `id`, into `entity`, which is alive and at
+    /// `location`. An entity without a location gets one. Returns the components it received
     /// because others require them.
     pub(crate) fn insert<B: Bundle>(
         &mut self,
         entity: Entity,
+        location: Option<Location>,
         id: BundleId,
         incoming: &mut Incoming<B>,
         tick: Tick,
     ) -> Vec<ComponentId> {
-        let location = self.entities.location(entity);
+        debug_assert_eq!(location, self.entities.location(entity), "it has moved");
         let from = location.map_or(TableId::EMPTY, |location| location.table);
         let plan = self.insert_plan(from, id);
         let plan = &self.inserts.list[plan];
@@ -602,9 +603,11 @@ impl Structure {
             // First, so that they are not taken along.
             table.flags.clear(id, location.row as usize);
         }
-        let plan = self.remove_plan(from, id);
-        let plan = &self.removals.list[plan];
-        if plan.to != from {
+        let plan = self.bundles.info(id).is_in_tables;
+        let plan = plan.then(|| self.remove_plan(from, id));
+        let plan = plan.map(|plan| &self.removals.list[plan]);
+        let plan = plan.filter(|plan| plan.to != from);
+        if let Some(plan) = plan {
             let (source, target) = self.tables.get_two(from, plan.to);
             // SAFETY: a table reached by removal has only columns that `kept`
             // fills.
@@ -632,7 +635,7 @@ impl Structure {
             }
         }
 
-        if plan.to != from {
+        if let Some(plan) = plan {
             for &column in &plan.drops {
                 // SAFETY: the row was detached above, and this column is not
                 // one of those moved out.
