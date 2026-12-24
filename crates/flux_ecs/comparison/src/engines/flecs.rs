@@ -22,6 +22,7 @@ impl Engine for Flecs {
     type Moving = Query<(&'static mut Position, &'static Velocity)>;
     type Fragmented = Query<&'static mut Data>;
     type Selected = Query<(&'static mut Position, &'static Velocity)>;
+    type Unselected = Query<(&'static mut Position, &'static Velocity)>;
     type Reading = ();
 
     fn world() -> World {
@@ -141,6 +142,23 @@ impl Engine for Flecs {
     }
 
     fn integrate_selected(_world: &mut World, query: &mut Self::Selected) -> usize {
+        let mut count = 0;
+        query.each(|(position, velocity)| {
+            integrate_row(position, velocity);
+            count += 1;
+        });
+        count
+    }
+
+    fn unselected(world: &mut World) -> Self::Unselected {
+        world
+            .query::<(&mut Position, &Velocity)>()
+            .without(Selected::id())
+            .set_cached()
+            .build()
+    }
+
+    fn integrate_unselected(_world: &mut World, query: &mut Self::Unselected) -> usize {
         let mut count = 0;
         query.each(|(position, velocity)| {
             integrate_row(position, velocity);

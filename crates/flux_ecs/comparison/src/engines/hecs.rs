@@ -13,6 +13,8 @@ impl Engine for Hecs {
     type Fragmented = PreparedQuery<&'static mut Data>;
     type Selected =
         PreparedQuery<hecs::With<(&'static mut Position, &'static Velocity), &'static Selected>>;
+    type Unselected =
+        PreparedQuery<hecs::Without<(&'static mut Position, &'static Velocity), &'static Selected>>;
     type Reading = ();
 
     fn world() -> World {
@@ -101,6 +103,19 @@ impl Engine for Hecs {
     }
 
     fn integrate_selected(world: &mut World, query: &mut Self::Selected) -> usize {
+        let mut count = 0;
+        query.query_mut(world).for_each(|(position, velocity)| {
+            integrate_row(position, velocity);
+            count += 1;
+        });
+        count
+    }
+
+    fn unselected(_world: &mut World) -> Self::Unselected {
+        PreparedQuery::new()
+    }
+
+    fn integrate_unselected(world: &mut World, query: &mut Self::Unselected) -> usize {
         let mut count = 0;
         query.query_mut(world).for_each(|(position, velocity)| {
             integrate_row(position, velocity);

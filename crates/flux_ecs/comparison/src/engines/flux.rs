@@ -2,7 +2,9 @@ use crate::{
     Data, Engine, Position, Rotation, Scheduled, Stunned, TracksChanges, Transform, Velocity, body,
     integrate_row,
 };
-use flux_ecs::{Changed, Commands, Component, Entity, Query, QueryState, Schedule, With, World};
+use flux_ecs::{
+    Changed, Commands, Component, Entity, Query, QueryState, Schedule, With, Without, World,
+};
 
 #[derive(Component)]
 #[component(sparse)]
@@ -25,6 +27,7 @@ impl Engine for Flux {
     type Moving = QueryState<(&'static mut Position, &'static Velocity)>;
     type Fragmented = QueryState<&'static mut Data>;
     type Selected = QueryState<(&'static mut Position, &'static Velocity), With<Selected>>;
+    type Unselected = QueryState<(&'static mut Position, &'static Velocity), Without<Selected>>;
     type Reading = QueryState<&'static Position>;
 
     fn world() -> World {
@@ -120,6 +123,19 @@ impl Engine for Flux {
     }
 
     fn integrate_selected(world: &mut World, query: &mut Self::Selected) -> usize {
+        let mut count = 0;
+        query.on(world).iter_mut().for_each(|(position, velocity)| {
+            integrate_row(position, velocity);
+            count += 1;
+        });
+        count
+    }
+
+    fn unselected(world: &mut World) -> Self::Unselected {
+        world.query_filtered()
+    }
+
+    fn integrate_unselected(world: &mut World, query: &mut Self::Unselected) -> usize {
         let mut count = 0;
         query.on(world).iter_mut().for_each(|(position, velocity)| {
             integrate_row(position, velocity);

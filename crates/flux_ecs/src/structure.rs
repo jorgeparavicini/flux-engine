@@ -473,13 +473,13 @@ impl Structure {
         incoming
     }
 
-    /// Swaps `incoming`, whose id is `id`, into `entity`, which is alive and at
-    /// `location`. An entity without a location gets one. Returns the components it received
+    /// Swaps `incoming`, whose id is `id`, into `entity`, which is alive and has
+    /// this location and these ties. An entity without a location gets one. Returns the components it received
     /// because others require them.
     pub(crate) fn insert<B: Bundle>(
         &mut self,
         entity: Entity,
-        location: Option<Location>,
+        (location, ties): (Option<Location>, Ties),
         id: BundleId,
         incoming: &mut Incoming<B>,
         tick: Tick,
@@ -538,7 +538,7 @@ impl Structure {
             None => Vec::new(),
         };
         guard.disarm();
-        if plan.sets != Ties::NONE {
+        if ties.and(plan.sets) != ties {
             self.entities.tie(entity, plan.sets);
         }
         self.link(entity, id);
@@ -591,12 +591,10 @@ impl Structure {
         }
     }
 
-    /// Removes the components of bundle `id` that `entity` has, and drops
+    /// Removes the components of bundle `id` that `entity`, at `location`, has, and drops
     /// their values last.
-    pub(crate) fn remove(&mut self, entity: Entity, id: BundleId, now: Tick) {
-        let Some(location) = self.entities.location(entity) else {
-            return;
-        };
+    pub(crate) fn remove(&mut self, entity: Entity, location: Location, id: BundleId, now: Tick) {
+        debug_assert_eq!(Some(location), self.entities.location(entity), "it moved");
         let from = location.table;
         let table = self.tables.get_mut(from);
         for &id in &self.bundles.info(id).components {
@@ -660,7 +658,8 @@ impl Structure {
         now: Tick,
     ) -> Option<T> {
         let location = self.entities.location(entity)?;
-        let plan = self.remove_plan(location.table, bundle);
+        let plan =
+            (Home::of::<T>() == Home::Table).then(|| self.remove_plan(location.table, bundle));
         let (column, row) = self.find(entity, id)?;
         // Until the row is gone, the value exists twice.
         let guard = AbortOnUnwind::arm();
@@ -668,16 +667,14 @@ impl Structure {
         // behind ends up past the last row, where nobody drops it.
         let value = unsafe { column.ptr(row).cast::<T>().read() };
         unlink(&mut self.relations, id, entity, now);
-        if let Some(set) = &mut self.sparse[id.index()] {
-            set.detach(entity);
+        let Some(plan) = plan else {
+            match &mut self.sparse[id.index()] {
+                Some(set) => set.detach(entity),
+                None => self.tables.get_mut(location.table).flags.clear(id, row),
+            };
             guard.disarm();
             return Some(value);
-        }
-        if Home::of::<T>() == Home::Flag {
-            self.tables.get_mut(location.table).flags.clear(id, row);
-            guard.disarm();
-            return Some(value);
-        }
+        };
         let plan = &self.removals.list[plan];
         let (source, target) = self.tables.get_two(location.table, plan.to);
         // SAFETY: as in `remove`; `T`'s value was moved out above and is not
@@ -910,6 +907,7 @@ impl Drop for NewRows<'_> {
 
 /// Those of all `sets` that an entity with these ties may be in.
 fn sets_among(sets: &[ComponentId], ties: Ties) -> impl Iterator<Item = ComponentId> {
+    let sets = if ties.meet(Ties::ANY_SET) { sets } else { &[] };
     let sets = sets.iter().copied().enumerate();
     let sets = sets.filter(move |&(position, _)| ties.meet(Ties::set(position)));
     sets.map(|(_, id)| id)

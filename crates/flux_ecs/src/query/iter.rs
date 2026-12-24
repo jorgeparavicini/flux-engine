@@ -10,6 +10,9 @@ use std::ops::Range;
 /// How a query's data and filter are served by a table that it matches.
 pub type Plans<D, F> = (<D as Term>::Plan, <F as Term>::Plan);
 
+/// With more than this many of 64 rows to visit, there are runs of them.
+const MOST: u32 = 40;
+
 /// Following a sparse set costs a lookup per entity, scanning tables a test
 /// per row; this is roughly how many tests one lookup is worth.
 const LOOKUP_COST: usize = 4;
@@ -385,7 +388,8 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
 
 /// Visits the matches of a [`Query`]; see [`Query::iter`].
 ///
-/// A `for` loop is as fast as `for_each`, `sum` and the like.
+/// A `for` loop is as fast as `for_each`, `sum` and the like, except where a
+/// marker leaves out a few entities among many: those visit whole runs at once.
 pub struct QueryIter<'w, 's, D: QueryData, F: QueryFilter = ()> {
     spans: Spans<'w, 's, D, F>,
     /// What is left of the current span.
@@ -500,6 +504,22 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
             let item = |row| unsafe { columns.visit_at(row, None) };
             if Columns::<D, F>::SELECTS_BITS {
                 while let Some((first, mut bits)) = columns.next_bits(&mut rows) {
+                    if bits.count_ones() > MOST {
+                        // Few are left out, so there are runs of rows, which a
+                        // loop goes through faster than picking each.
+                        while bits != 0 {
+                            let start = bits.trailing_zeros();
+                            let end = start + (bits >> start).trailing_ones();
+                            for row in first + start as usize..first + end as usize {
+                                if let Some(item) = item(row) {
+                                    state = visit(state, item);
+                                }
+                            }
+                            // Shifting by all 64 bits is not allowed at once.
+                            bits &= (!0 << (end - 1)) << 1;
+                        }
+                        continue;
+                    }
                     while bits != 0 {
                         if let Some(item) = item(first + bits.trailing_zeros() as usize) {
                             state = visit(state, item);

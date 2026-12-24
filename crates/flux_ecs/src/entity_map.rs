@@ -34,6 +34,15 @@ impl<T: Copy + Default> EntityMap<T> {
         &mut page.expect("just made sure")[index % PAGE]
     }
 
+    /// Resets a value to the default, and returns it.
+    #[inline]
+    pub fn take(&mut self, index: usize) -> T {
+        match self.pages.get_mut(index / PAGE) {
+            Some(Some(page)) => std::mem::take(&mut page[index % PAGE]),
+            _ => T::default(),
+        }
+    }
+
     /// All values of a page.
     pub fn page_mut(&mut self, page: usize) -> &mut [T; PAGE] {
         if !matches!(self.pages.get(page), Some(Some(_))) {

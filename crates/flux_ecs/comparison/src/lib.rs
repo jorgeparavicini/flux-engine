@@ -124,6 +124,8 @@ pub trait Engine {
     type Fragmented;
     /// A prepared query of the marked among the moving.
     type Selected;
+    /// A prepared query of those that are not marked.
+    type Unselected;
     /// Whatever [`lookup`](Self::lookup) can prepare.
     type Reading;
 
@@ -164,6 +166,9 @@ pub trait Engine {
     /// [`integrate`](Self::integrate) for marked entities only. Returns how
     /// many there were.
     fn integrate_selected(world: &mut Self::World, query: &mut Self::Selected) -> usize;
+    fn unselected(world: &mut Self::World) -> Self::Unselected;
+    /// [`integrate`](Self::integrate) for all but the marked entities.
+    fn integrate_unselected(world: &mut Self::World, query: &mut Self::Unselected) -> usize;
     fn reading(world: &mut Self::World) -> Self::Reading;
     /// Sums one position lane over `entities`, looked up one by one.
     fn lookup(

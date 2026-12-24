@@ -73,6 +73,13 @@ impl Column {
         self.blocks[block].merge(ticks);
     }
 
+    /// Gives back the ticks of blocks that start at `row` or later, for columns
+    /// [`without_values`](Self::without_values).
+    pub fn forget_rows_from(&mut self, row: usize) {
+        self.blocks.truncate(row.div_ceil(BLOCK_ROWS));
+        self.shrink_ticks();
+    }
+
     /// The memory that `rows` values take, or `None` if that is too much.
     pub fn layout_for(&self, rows: usize) -> Option<Layout> {
         self.item.repeat(rows).ok().map(|(layout, _)| layout)

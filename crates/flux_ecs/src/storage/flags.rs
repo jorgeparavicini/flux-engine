@@ -21,6 +21,8 @@ const _: () = assert!(
 pub struct Flags {
     id: ComponentId,
     words: Vec<u64>,
+    /// How many rows have it.
+    count: usize,
     /// Without values. Its blocks know when a flag was last set.
     column: Column,
 }
@@ -30,6 +32,7 @@ impl Flags {
         Self {
             id,
             words: Vec::new(),
+            count: 0,
             column: Column::without_values(layout),
         }
     }
@@ -60,6 +63,7 @@ impl Flags {
         }
         let was_clear = self.words[word] & bit == 0;
         self.words[word] |= bit;
+        self.count += usize::from(was_clear);
         self.column.note(row, ticks);
         was_clear
     }
@@ -70,6 +74,7 @@ impl Flags {
         let was_set = self.has(row);
         if was_set {
             self.words[row / WORD_ROWS] &= !(1 << (row % WORD_ROWS));
+            self.count -= 1;
         }
         was_set
     }
@@ -83,10 +88,6 @@ impl Flags {
         } else {
             self.clear(row);
         }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.words.iter().all(|&word| word == 0)
     }
 }
 
@@ -109,7 +110,9 @@ impl FlagSet {
 
     /// The flags that are set for `row`.
     pub fn of(&self, row: usize) -> impl Iterator<Item = &Flags> {
-        self.0.iter().filter(move |flags| flags.has(row))
+        self.0
+            .iter()
+            .filter(move |flags| flags.count > 0 && flags.has(row))
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -152,16 +155,17 @@ impl FlagSet {
     /// Fills `row` from the last row, `last`, as removing a row does.
     #[inline]
     pub fn swap_remove(&mut self, row: usize, last: usize) {
-        for flags in &mut self.0 {
+        for flags in self.0.iter_mut().filter(|flags| flags.count > 0) {
             flags.swap_remove(row, last);
         }
     }
 
     pub fn shrink_to_fit(&mut self) {
-        self.0.retain(|flags| !flags.is_empty());
-        for Flags { words, .. } in &mut self.0 {
+        self.0.retain(|flags| flags.count > 0);
+        for Flags { words, column, .. } in &mut self.0 {
             while words.pop_if(|word| *word == 0).is_some() {}
             words.shrink_to_fit();
+            column.forget_rows_from(words.len() * WORD_ROWS);
         }
     }
 }

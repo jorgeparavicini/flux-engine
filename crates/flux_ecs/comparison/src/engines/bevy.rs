@@ -3,7 +3,8 @@ use crate::{
     integrate_row,
 };
 use bevy_ecs::prelude::{
-    Commands, Component, Entity, IntoScheduleConfigs, Query, QueryState, Schedule, With, World,
+    Commands, Component, Entity, IntoScheduleConfigs, Query, QueryState, Schedule, With, Without,
+    World,
 };
 use bevy_ecs::query::Changed;
 use bevy_ecs::schedule::SingleThreadedExecutor;
@@ -30,6 +31,7 @@ impl Engine for Bevy {
     type Moving = QueryState<(&'static mut Position, &'static Velocity)>;
     type Fragmented = QueryState<&'static mut Data>;
     type Selected = QueryState<(&'static mut Position, &'static Velocity), With<Selected>>;
+    type Unselected = QueryState<(&'static mut Position, &'static Velocity), Without<Selected>>;
     type Reading = QueryState<&'static Position>;
 
     fn world() -> World {
@@ -124,6 +126,19 @@ impl Engine for Bevy {
     }
 
     fn integrate_selected(world: &mut World, query: &mut Self::Selected) -> usize {
+        let mut count = 0;
+        query.iter_mut(world).for_each(|(mut position, velocity)| {
+            integrate_row(&mut position, velocity);
+            count += 1;
+        });
+        count
+    }
+
+    fn unselected(world: &mut World) -> Self::Unselected {
+        world.query_filtered()
+    }
+
+    fn integrate_unselected(world: &mut World, query: &mut Self::Unselected) -> usize {
         let mut count = 0;
         query.iter_mut(world).for_each(|(mut position, velocity)| {
             integrate_row(&mut position, velocity);

@@ -117,6 +117,8 @@ impl Ties {
     /// Someone observed it in particular.
     pub const OBSERVED: Self = Self(1 << 2);
     const OTHERS: u32 = 3;
+    /// It was in some sparse set.
+    pub const ANY_SET: Self = Self(!0 << Self::OTHERS);
 
     /// It was in the sparse set at this position in the list of all, or in
     /// one of the few that share its bit.

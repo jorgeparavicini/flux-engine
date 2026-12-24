@@ -11,8 +11,7 @@ use reactions::{Observers, UnderWay};
 
 use crate::bundle::{Bundle, BundleId};
 use crate::component::{Component, ComponentId, ComponentInfo, WritesInPlace};
-use crate::entity::Entity;
-use crate::entity::Ties;
+use crate::entity::{Entity, Location, Ties};
 use crate::event::Events;
 use crate::hash::FastSet;
 use crate::query::{QueryData, QueryFilter, QueryState};
@@ -359,25 +358,25 @@ impl World {
     ///
     /// Returns false, and drops the bundle, if the entity is dead.
     pub fn insert<B: Bundle>(&mut self, entity: Entity, bundle: B) -> bool {
-        let Some((location, _)) = self.structure.entities.whereabouts(entity) else {
+        let Some(whereabouts) = self.structure.entities.whereabouts(entity) else {
             return false;
         };
         let id = self.structure.register_bundle::<B>();
         // Replaced values are dropped with this, at the very end.
-        let mut incoming = self.structure.complete(entity, location, id, bundle);
+        let mut incoming = self.structure.complete(entity, whereabouts.0, id, bundle);
         if self.structure.bundles.info(id).is_reactive {
             self.reacting(|world| {
                 world.leaving(entity, id, false);
                 let tick = world.tick;
                 let defaults = world
                     .structure
-                    .insert(entity, location, id, &mut incoming, tick);
+                    .insert(entity, whereabouts, id, &mut incoming, tick);
                 world.arrived(id, &[entity], incoming.held(), &defaults);
             });
         } else {
             let tick = self.tick;
             self.structure
-                .insert(entity, location, id, &mut incoming, tick);
+                .insert(entity, whereabouts, id, &mut incoming, tick);
         }
         true
     }
@@ -386,11 +385,13 @@ impl World {
     ///
     /// Returns false if the entity is dead.
     pub fn remove<B: Bundle>(&mut self, entity: Entity) -> bool {
-        if !self.is_alive(entity) {
+        let Some((location, _)) = self.structure.entities.whereabouts(entity) else {
             return false;
-        }
+        };
         let id = self.structure.register_bundle::<B>();
-        self.remove_bundle(entity, id);
+        if let Some(location) = location {
+            self.remove_bundle(entity, location, id);
+        }
         true
     }
 
@@ -409,21 +410,23 @@ impl World {
         }
     }
 
-    fn remove_bundle(&mut self, entity: Entity, id: BundleId) {
+    fn remove_bundle(&mut self, entity: Entity, location: Location, id: BundleId) {
         if self.structure.bundles.info(id).is_reactive {
             self.reacting(|world| {
                 world.leaving(entity, id, true);
-                world.structure.remove(entity, id, world.tick);
+                world.structure.remove(entity, location, id, world.tick);
             });
         } else {
-            self.structure.remove(entity, id, self.tick);
+            self.structure.remove(entity, location, id, self.tick);
         }
     }
 
     fn remove_component(&mut self, entity: Entity, id: ComponentId) {
         let structure = &mut self.structure;
         let bundle = structure.bundles.register_single(id, &structure.components);
-        self.remove_bundle(entity, bundle);
+        if let Some(location) = structure.entities.location(entity) {
+            self.remove_bundle(entity, location, bundle);
+        }
     }
 
     /// `entity`'s `T`, if it has one.

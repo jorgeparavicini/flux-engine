@@ -15,6 +15,7 @@ impl Engine for Shipyard {
     type Moving = ();
     type Fragmented = ();
     type Selected = ();
+    type Unselected = ();
     type Reading = ();
 
     fn world() -> World {
@@ -115,6 +116,25 @@ impl Engine for Shipyard {
              selected: View<Selected>| {
                 let mut count = 0;
                 (&mut positions, &velocities, &selected).iter().for_each(
+                    |(position, velocity, _)| {
+                        integrate_row(position, velocity);
+                        count += 1;
+                    },
+                );
+                count
+            },
+        )
+    }
+
+    fn unselected(_world: &mut World) {}
+
+    fn integrate_unselected(world: &mut World, (): &mut ()) -> usize {
+        world.run(
+            |mut positions: ViewMut<Position>,
+             velocities: View<Velocity>,
+             selected: View<Selected>| {
+                let mut count = 0;
+                (&mut positions, &velocities, !&selected).iter().for_each(
                     |(position, velocity, _)| {
                         integrate_row(position, velocity);
                         count += 1;

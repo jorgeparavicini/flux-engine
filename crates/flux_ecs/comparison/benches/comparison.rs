@@ -119,6 +119,14 @@ fn contest<E: Engine>(c: &mut Criterion) {
         bench(workload, &mut |b| {
             b.iter(|| E::integrate_selected(&mut world, &mut query));
         });
+        if step == 20 {
+            let mut others = E::unselected(&mut world);
+            let expected = ENTITIES - some.len();
+            assert_eq!(E::integrate_unselected(&mut world, &mut others), expected);
+            bench("iterate_all_but_500", &mut |b| {
+                b.iter(|| E::integrate_unselected(&mut world, &mut others));
+            });
+        }
         E::deselect(&mut world, &some);
         assert_eq!(E::integrate_selected(&mut world, &mut query), 0);
     }

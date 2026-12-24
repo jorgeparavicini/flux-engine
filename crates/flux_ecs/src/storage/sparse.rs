@@ -62,10 +62,10 @@ impl SparseSet {
     /// Removes `entity`'s row; its value is left as [`Table::detach`] does.
     /// Returns false if it had none.
     pub fn detach(&mut self, entity: Entity) -> bool {
-        let Some(row) = self.row(entity) else {
+        let Some(row) = self.rows.take(entity.index()) else {
             return false;
         };
-        *self.rows.get_mut(entity.index()) = None;
+        let row = row.get() as usize - 1;
         // SAFETY: `rows` only holds existing rows.
         if let Some(moved) = unsafe { self.table.detach(row) } {
             self.set_row(moved, row);
