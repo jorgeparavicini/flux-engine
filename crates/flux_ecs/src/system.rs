@@ -96,8 +96,6 @@ pub struct SystemRunner<Out> {
     deferred: Box<[Deferred]>,
     /// The latest run that did not fail.
     last: Tick,
-    /// The one before that.
-    previous: Tick,
 }
 
 impl<Out: 'static> SystemRunner<Out> {
@@ -112,7 +110,6 @@ impl<Out: 'static> SystemRunner<Out> {
                 .collect(),
             access: Box::new(access),
             last: Tick::ZERO,
-            previous: Tick::ZERO,
         }
     }
 
@@ -157,24 +154,13 @@ impl<Out: 'static> SystemRunner<Out> {
         let result = unsafe { self.system.run(host, run, first_lane, &mut self.deferred) };
         match result {
             Ok(out) => {
-                self.previous = std::mem::replace(&mut self.last, tick);
+                self.last = tick;
                 Ok(out)
             }
             Err(source) => Err(SystemError {
                 system: self.name(),
                 source,
             }),
-        }
-    }
-}
-
-impl<Out> SystemRunner<Out> {
-    /// Treats a run at `since` or later as failed after all, because what it did
-    /// comes to nothing.
-    #[expect(clippy::missing_const_for_fn, reason = "comparing ticks is not const")]
-    pub fn forget_run(&mut self, since: Tick) {
-        if self.last >= since {
-            self.last = self.previous;
         }
     }
 }
@@ -249,15 +235,11 @@ impl World {
             let run = || unsafe { runner.run(host, tick, lane) };
             let result = catch_unwind(AssertUnwindSafe(run));
             let succeeded = matches!(result, Ok(Ok(_)));
-            world.settle(&mut [(runner.deferred_mut(), succeeded)]);
-            result.unwrap_or_else(|panic| resume_unwind(panic))
+            let settled = world.settle(&mut [(runner.deferred_mut(), succeeded)]);
+            let result = result.unwrap_or_else(|panic| resume_unwind(panic));
+            settled.unwrap_or_else(|panic| resume_unwind(panic));
+            result
         })
-    }
-
-    /// Applies the commands of systems that ran, in the given order. The
-    /// commands of those that failed are thrown away.
-    pub(crate) fn settle(&mut self, systems: &mut [(&mut [Deferred], bool)]) {
-        self.reacting(|world| world.adopt(systems));
     }
 }
 

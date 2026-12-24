@@ -14,6 +14,7 @@ use crate::structure::Positions;
 use crate::structure::WorldId;
 use crate::system::{Host, IntoSystem, SystemError, SystemOutput, SystemRunner, fallible};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::thread;
 
 /// How long a chain of commands, each caused by the previous one, may get
 /// before it is taken for an endless loop.
@@ -293,28 +294,54 @@ impl World {
         }
     }
 
-    /// Takes over what systems recorded, to be applied by the operation under
-    /// way. Of systems that failed, nothing remains.
-    pub(crate) fn adopt(&mut self, systems: &mut [(&mut [Deferred], bool)]) {
-        let (mut taken, mut failed, mut discarded) = (Vec::new(), Vec::new(), Vec::new());
-        let mut first = 0;
-        for (deferred, succeeded) in systems {
-            for Deferred { queue, reserved } in &mut **deferred {
+    /// Applies the commands of systems that ran, one system after the other in the
+    /// given order. The commands of those that failed are thrown away.
+    ///
+    /// # Errors
+    ///
+    /// If something panics, with the first panic. That costs only the system
+    /// whose command it was the rest of its commands.
+    pub(crate) fn settle(&mut self, systems: &mut [(&mut [Deferred], bool)]) -> thread::Result<()> {
+        let (mut taken, mut failed) = (Vec::new(), Vec::new());
+        // What of the reserved entities each system took.
+        let mut shares = Vec::with_capacity(systems.len());
+        let mut end = 0;
+        for (deferred, succeeded) in &mut *systems {
+            let start = end;
+            for Deferred { reserved, .. } in &mut **deferred {
                 let count = std::mem::take(reserved);
                 taken.push(count);
-                if *succeeded {
-                    self.under_way.queue.append(queue);
-                } else {
-                    discarded.push(std::mem::take(queue));
-                    failed.push(first..first + count);
-                }
-                first += count;
+                end += count;
+            }
+            shares.push(start..end);
+            if !*succeeded {
+                failed.push(start..end);
             }
         }
         let reserved = self.structure.adopt_reserved(&taken, failed);
-        self.under_way.spawned.extend(reserved);
-        // Last, because dropping commands runs user code.
-        drop(discarded);
+
+        let mut result = Ok(());
+        let id = self.id();
+        for ((deferred, succeeded), share) in systems.iter_mut().zip(shares) {
+            // Whatever was meant for another world is as good as failed.
+            let applies = *succeeded && self.id() == id;
+            let settled = catch_unwind(AssertUnwindSafe(|| {
+                if applies {
+                    self.reacting(|world| {
+                        world.under_way.spawned.extend_from_slice(&reserved[share]);
+                        for Deferred { queue, .. } in &mut **deferred {
+                            world.under_way.queue.append(queue);
+                        }
+                    });
+                } else {
+                    // Emptied first, because dropping commands runs user code.
+                    let queues = deferred.iter_mut().map(|deferred| &mut deferred.queue);
+                    drop(queues.map(std::mem::take).collect::<Vec<_>>());
+                }
+            }));
+            result = result.and(settled);
+        }
+        result
     }
 
     /// Runs `run`, which runs systems, as if nothing else was under way: what
@@ -510,7 +537,9 @@ impl World {
         let run = || unsafe { observer.run(host, tick, lane) };
         let result = catch_unwind(AssertUnwindSafe(run));
         let succeeded = matches!(result, Ok(Ok(())));
-        self.adopt(&mut [(observer.deferred_mut(), succeeded)]);
+        // Part of the operation under way, which applies them.
+        let settled = self.settle(&mut [(observer.deferred_mut(), succeeded)]);
+        settled.unwrap_or_else(|panic| resume_unwind(panic));
         match result {
             Err(panic) => resume_unwind(panic),
             Ok(Err(error)) if !error.is_benign() => match &mut self.observers.failures {

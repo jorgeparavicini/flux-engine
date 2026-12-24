@@ -153,7 +153,10 @@ runs within a command is the exception: it is complete when it returns, like
 anywhere else.
 
 That operation is also where a panic is dealt with: whatever was still to be
-applied is given up, along with entities that were waiting for it. Observers are
+applied is given up, along with entities that were waiting for it. The commands
+of each system are an operation of their own. So a panic, in a system or in one
+of its commands, costs nobody else anything: the rest of the stage is applied
+before the panic goes on. Observers are
 back in place by then, and ids that a panicking one reserved are used up.
 
 An observer that fails is reported by the schedule that is running, like a

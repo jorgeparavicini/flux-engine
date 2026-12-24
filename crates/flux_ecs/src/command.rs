@@ -257,7 +257,9 @@ impl<'w, 's> Commands<'w, 's> {
         self.queue.push(|world| world.signal(signal));
     }
 
-    /// Adds an observer; see [`World::observe`].
+    /// Adds an observer; see [`World::observe`]. To remove it, it can ask
+    /// [`On::observer`](crate::On::observer) for its id. If somebody else is to,
+    /// [`queue`](Self::queue) a change that observes and stores the id.
     pub fn observe<M, Out: SystemOutput, S: IntoSystem<M, Out> + Send>(&mut self, observer: S) {
         self.queue.push(|world| {
             world.observe(observer);

@@ -48,6 +48,7 @@
 //! | To | use |
 //! |---|---|
 //! | create, change and destroy entities | [`World`], or [`Commands`] from a system |
+//! | have entities act on each other | [`Query::for_each_pair`], [`Query::get_many_mut`] |
 //! | find entities | [`Query`], [`Single`], [`With`], [`Without`], [`Or`] |
 //! | keep an entity without it taking part | [`Disabled`] |
 //! | have one component bring others along | [`Component::require`] |
@@ -64,6 +65,8 @@
 //! | process only what changed | [`Changed`], [`Added`], [`MaybeChanged`], [`Ref`] |
 //! | put entities in a hierarchy | [`ChildOf`], [`Sources`], [`propagate`]; [`Relation`] for other links |
 //! | order systems | [`before`](IntoSystems::before), [`after`](IntoSystems::after), [`chain`](IntoSystems::chain), [`SystemSet`] |
+//! | have screens and modes | [`condition::resource_equals`], and [`condition::resource_changed`] for the moment of entering one |
+//! | package a feature | a function of `&mut World` and `&mut Schedule`; [`World::init_resource`] for its settings |
 //! | run systems only sometimes | [`run_if`](IntoSystems::run_if), [`condition`] |
 //! | use several threads within a system | [`Query::par_for_each`], [`Query::par_filter_map`] |
 //! | find out what a schedule does | [`Schedule::describe`], [`Schedule::implicit_order`]; [`Schedule::around`] to time it |

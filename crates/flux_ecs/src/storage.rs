@@ -21,7 +21,8 @@ use std::collections::HashMap;
 /// that is half changed must not be seen by anyone.
 ///
 /// Nothing in the code it guards calls user code or panics by itself. What is
-/// left is running out of memory, which a program may turn into a panic.
+/// left is running out of memory, which a program may turn into a panic, or of
+/// ids.
 pub struct AbortOnUnwind(());
 
 impl AbortOnUnwind {

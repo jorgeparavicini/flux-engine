@@ -31,10 +31,15 @@ pub struct Spans<'w, 's, D: QueryData, F: QueryFilter> {
     driver: Option<Driver>,
 }
 
-impl<D: ReadOnlyQueryData, F: QueryFilter> Clone for Spans<'_, '_, D, F> {
-    fn clone(&self) -> Self {
+impl<D: QueryData, F: QueryFilter> Spans<'_, '_, D, F> {
+    /// The same spans once more.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Query::duplicate`].
+    unsafe fn duplicate(&self) -> Self {
         Self {
-            // SAFETY: the query only reads.
+            // SAFETY: passed on from the caller.
             query: unsafe { self.query.duplicate() },
             source: self.source.clone(),
             columns: self.columns,
@@ -541,12 +546,54 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
 
 impl<D: QueryData, F: QueryFilter> FusedIterator for QueryIter<'_, '_, D, F> {}
 
-impl<D: ReadOnlyQueryData, F: QueryFilter> Clone for QueryIter<'_, '_, D, F> {
-    fn clone(&self) -> Self {
+impl<'w, D: QueryData, F: QueryFilter> QueryIter<'w, '_, D, F> {
+    /// What is left once more.
+    ///
+    /// # Safety
+    ///
+    /// The two never yield the same entity while an item of it is in use, unless
+    /// `D` only reads.
+    unsafe fn duplicate(&self) -> Self {
         Self {
-            spans: self.spans.clone(),
+            // SAFETY: passed on from the caller.
+            spans: unsafe { self.spans.duplicate() },
             rows: self.rows.clone(),
             bits: self.bits,
         }
+    }
+
+    /// Calls `visit` with every two of the matches that are left.
+    pub(super) fn for_each_pair(mut self, mut visit: impl FnMut(D::Item<'w>, D::Item<'w>)) {
+        while let Some((columns, row, driver)) = self.next_place() {
+            // SAFETY: `self` yields nothing until this is used up.
+            let others = unsafe { self.duplicate() };
+            others.for_each(|second| {
+                // SAFETY: the place was just found. Those that are left are other
+                // rows, and what `visit` got before is gone.
+                let first = unsafe { columns.visit_at(row, driver) };
+                visit(first.expect("it was selected"), second);
+            });
+        }
+    }
+
+    /// Where the next match is, in place of the match itself.
+    fn next_place(&mut self) -> Option<(Columns<'w, D, F>, usize, Option<Driver>)> {
+        loop {
+            while let Some(row) = self.next_row() {
+                let (columns, driver) = (self.spans.columns?, self.spans.driver);
+                // SAFETY: as in `next`; the item is dropped at once.
+                if unsafe { columns.visit_at(row, driver) }.is_some() {
+                    return Some((columns, row, driver));
+                }
+            }
+            self.rows = self.spans.next()?;
+        }
+    }
+}
+
+impl<D: ReadOnlyQueryData, F: QueryFilter> Clone for QueryIter<'_, '_, D, F> {
+    fn clone(&self) -> Self {
+        // SAFETY: the query only reads.
+        unsafe { self.duplicate() }
     }
 }

@@ -457,3 +457,51 @@ fn a_disabled_entity_is_found_only_by_name() {
     world.remove::<Disabled>(pooled);
     assert_eq!(find!(&Bullet, ()).len(), 2);
 }
+
+#[test]
+fn every_pair_is_visited_once() {
+    #[derive(Component)]
+    #[component(sparse)]
+    struct Flag;
+    #[derive(Component)]
+    #[component(sparse)]
+    struct Weight(u32);
+    let mut world = World::new();
+    let mut expected = Vec::new();
+    for n in 0..150 {
+        let entity = world.spawn((A(n), Weight(n)));
+        if n % 3 == 0 {
+            world.insert(entity, Tag);
+        }
+        if n % 2 == 0 {
+            world.insert(entity, Flag);
+            expected.push(n);
+        }
+    }
+    let pairs = |all: &[u32]| {
+        let mut pairs = Vec::new();
+        for (at, &a) in all.iter().enumerate() {
+            pairs.extend(all[at + 1..].iter().map(|&b| (a.min(b), a.max(b))));
+        }
+        pairs.sort_unstable();
+        pairs
+    };
+    let mut marked = world.query_filtered::<&mut A, With<Flag>>();
+    let mut visited = Vec::new();
+    marked.on(&mut world).for_each_pair(|a, b| {
+        visited.push((a.0.min(b.0), a.0.max(b.0)));
+        std::mem::swap(a, b);
+        std::mem::swap(a, b);
+    });
+    visited.sort_unstable();
+    assert_eq!(visited, pairs(&expected));
+
+    let all: Vec<u32> = (0..150).collect();
+    let mut visited = Vec::new();
+    let mut weights = world.query::<&mut Weight>();
+    weights.on(&mut world).for_each_pair(|a, b| {
+        visited.push((a.0.min(b.0), a.0.max(b.0)));
+    });
+    visited.sort_unstable();
+    assert_eq!(visited, pairs(&all));
+}

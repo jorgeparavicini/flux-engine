@@ -13,6 +13,7 @@ use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::thread;
 
 /// How far a system got during a run of the schedule.
 ///
@@ -220,42 +221,28 @@ impl Running<'_> {
     }
 
     /// Applies the commands of the stage's systems, all of which have ended,
-    /// and reports what went wrong. If a system panicked, so does this.
+    /// and reports what went wrong. If a system or a command panicked, so does
+    /// this, once everybody else's commands have been applied.
     fn finish(mut self, world: &mut World, failures: &mut Vec<SystemError>) {
         let mishaps = self.mishaps.get_mut();
         let mut mishaps = std::mem::take(mishaps.unwrap_or_else(PoisonError::into_inner));
         // They were noted in the order they happened.
         mishaps.sort_by_key(|(at, _)| *at);
-        let mut panics = mishaps.iter();
-        let panicked = panics.any(|(_, mishap)| matches!(mishap, Mishap::Panic(_)));
-        if panicked {
-            self.forget();
-        }
-        if self.stage.lanes > 0 {
-            self.settle(panicked, world);
-        }
+        let settled = if self.stage.lanes > 0 {
+            self.settle(world)
+        } else {
+            Ok(())
+        };
         for (_, mishap) in mishaps {
             match mishap {
                 Mishap::Error(error) => failures.push(error),
                 Mishap::Panic(panic) => resume_unwind(panic),
             }
         }
+        settled.unwrap_or_else(|panic| resume_unwind(panic));
     }
 
-    /// Has the systems whose commands are about to be discarded look back as far
-    /// again next time, and the conditions, which may have led to those.
-    fn forget(&self) {
-        for step in &self.stage.steps {
-            // SAFETY: the step is over, and each has a node of its own.
-            let node = unsafe { &mut *self.nodes[step.node].get() };
-            let runner = node.system.runner_mut();
-            if node.opens.is_some() || runner.access().commands() > 0 {
-                runner.forget_run(self.first_tick);
-            }
-        }
-    }
-
-    fn settle(&self, panicked: bool, world: &mut World) {
+    fn settle(&self, world: &mut World) -> thread::Result<()> {
         let mut systems: Vec<(&mut [Deferred], bool)> = self
             .stage
             .steps
@@ -263,12 +250,10 @@ impl Running<'_> {
             .map(|step| {
                 // SAFETY: the step is over, and each has a node of its own.
                 let node = unsafe { &mut *self.nodes[step.node].get() };
-                // A panic is about to unwind through the schedule, and nobody
-                // can say which systems should still take effect: none does.
-                let succeeded = !panicked && self.progress[step.node].is(Progress::DONE);
+                let succeeded = self.progress[step.node].is(Progress::DONE);
                 (node.system.runner_mut().deferred_mut(), succeeded)
             })
             .collect();
-        world.settle(&mut systems);
+        world.settle(&mut systems)
     }
 }

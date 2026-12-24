@@ -55,7 +55,9 @@ pub unsafe trait SystemParam: Sized {
         cx: &SystemCx<'w, 's>,
     ) -> Result<Self::Item<'w, 's>, ParamError>;
 
-    /// Finds out whether [`fetch`](Self::fetch) would fail, without fetching.
+    /// Finds out whether [`fetch`](Self::fetch) would fail, without fetching. It
+    /// is called in every run, even if a [`ParamSet`] is never asked for the item,
+    /// so this is where a cursor that a parameter keeps has to begin its run.
     ///
     /// # Errors
     ///
@@ -667,13 +669,22 @@ unsafe impl<D: QueryData + 'static, F: QueryFilter + 'static> SystemParam
     }
 
     unsafe fn fetch<'s>(
-        KeptQuery { query, last }: &'s mut Self::State,
+        state: &'s mut Self::State,
         cx: &SystemCx<'_, 's>,
     ) -> Result<&'s mut QueryState<D, F>, ParamError> {
+        // SAFETY: passed on from the caller.
+        unsafe { Self::check(state, cx) }?;
+        Ok(&mut state.query)
+    }
+
+    unsafe fn check(
+        KeptQuery { query, last }: &mut Self::State,
+        cx: &SystemCx<'_, '_>,
+    ) -> Result<(), ParamError> {
         last.value = query.last();
         last.begin(cx.run);
         query.rewind(last.value);
-        Ok(query)
+        Ok(())
     }
 }
 

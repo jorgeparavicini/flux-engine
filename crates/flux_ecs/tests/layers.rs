@@ -68,18 +68,23 @@ fn modules_only_use_their_own_layer_and_those_below() {
             }
         }
     }
-    let named = |file: &str| {
-        let text = fs::read_to_string(source.join(file)).unwrap();
-        text.contains("rayon_core")
-    };
-    assert!(named("threads.rs"));
-    for file in [
-        "hierarchy.rs",
-        "query/par.rs",
-        "schedule/execute.rs",
-        "schedule/pool.rs",
-    ] {
-        assert!(!named(file), "{file} goes past `threads`");
+    let mut folders = vec![source.clone()];
+    while let Some(folder) = folders.pop() {
+        for path in fs::read_dir(folder)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+        {
+            if path.is_dir() {
+                folders.push(path);
+            } else if !path.ends_with("threads.rs") {
+                let text = fs::read_to_string(&path).unwrap();
+                assert!(
+                    !text.contains("rayon_core"),
+                    "{} goes past `threads`",
+                    path.display()
+                );
+            }
+        }
     }
     let modules = fs::read_dir(&source).unwrap().map(|file| file.unwrap());
     for file in modules.filter(|file| file.path().is_file()) {

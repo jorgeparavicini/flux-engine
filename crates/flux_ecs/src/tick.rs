@@ -42,8 +42,8 @@ impl<T: Copy> Kept<T> {
         }
     }
 
-    /// Call this whenever a run comes to use the value. Returns whether it is
-    /// the first time in this run.
+    /// Call this in every run, before using the value. Returns whether it is the
+    /// first time in this run.
     pub fn begin(&mut self, run: Run) -> bool {
         let (value, tick) = self.started;
         if tick == run.this {

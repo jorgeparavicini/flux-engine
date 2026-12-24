@@ -1754,10 +1754,10 @@ fn a_writer_added_later_does_not_overtake_a_condition() {
     }
 }
 
-/// If a system panics, the commands of its whole stage are discarded. Whoever
-/// recorded them gets to see the same again.
+/// Whoever finished takes effect as a whole, so that running again repeats
+/// nothing.
 #[test]
-fn whoever_loses_commands_to_a_panic_can_record_them_again() {
+fn a_panic_costs_nobody_else_anything() {
     #[derive(Component)]
     #[component(tracked)]
     struct Order;
@@ -1771,34 +1771,76 @@ fn whoever_loses_commands_to_a_panic_can_record_them_again() {
             commands.spawn(A(2));
         }
     }
-    fn greet(mut commands: Commands) {
-        commands.spawn(A(3));
+    fn award(mut score: ResMut<Counter>) {
+        score.0 += 1;
     }
-    fn stumble(mut runs: Local<u32>) {
+    fn stumble(mut runs: Local<u32>, mut commands: Commands) {
         *runs += 1;
+        commands.spawn(A(4));
         assert!(*runs != 1, "stumbled");
     }
-    for single_threaded in [true, false] {
+    fn sabotage(mut runs: Local<u32>, mut commands: Commands) {
+        *runs += 1;
+        let is_first = *runs == 1;
+        commands.queue(move |_| assert!(!is_first, "stumbled"));
+        commands.spawn(A(4));
+    }
+    /// Runs twice, of which the first panics.
+    fn check(mut schedule: Schedule, single_threaded: bool) {
+        schedule.single_threaded(single_threaded);
         let mut world = World::new();
+        world.insert_resource(Counter(0));
         world.spawn(Order);
         world.send_event(1_u8);
-        let guarded = greet.run_if(condition::or(condition::on_event::<u8>, || false));
-        let mut schedule = schedule((serve, answer, guarded, stumble));
-        schedule.single_threaded(single_threaded);
-        catch_unwind(AssertUnwindSafe(|| schedule.run(&mut world))).unwrap_err();
-        assert_eq!(world.len(), 1);
-        for _ in 0..2 {
-            schedule.run(&mut world).unwrap();
-            let mut served: Vec<_> = world
-                .query::<&A>()
-                .on(&mut world)
-                .iter()
-                .map(|a| a.0)
-                .collect();
+        let served = |world: &mut World| {
+            let mut served: Vec<_> = world.query::<&A>().on(world).iter().map(|a| a.0).collect();
             served.sort_unstable();
-            assert_eq!(served, [1, 2, 3], "neither lost nor repeated");
+            (served, world.resource::<Counter>().unwrap().0)
+        };
+        let message = panic_message(|| schedule.run(&mut world).unwrap());
+        assert!(message.contains("stumbled"), "{message}");
+        assert_eq!(served(&mut world), (vec![1, 2], 1));
+        schedule.run(&mut world).unwrap();
+        assert_eq!(served(&mut world), (vec![1, 2, 4], 1));
+    }
+    for single_threaded in [true, false] {
+        let award = || award.run_if(condition::on_event::<u8>);
+        check(schedule((serve, stumble, answer, award())), single_threaded);
+        check(
+            schedule((serve, sabotage, answer, award())),
+            single_threaded,
+        );
+    }
+}
+
+/// A run that never asks for the reader does not make it forget that an earlier
+/// one failed.
+#[test]
+fn a_failed_run_is_remembered_until_the_set_is_asked() {
+    type Reader<'w, 's> = EventReader<'w, 's, u8>;
+    fn read(
+        mut set: ParamSet<(Reader, EventWriter<u8>)>,
+        mut runs: Local<u32>,
+    ) -> Result<(), &'static str> {
+        *runs += 1;
+        match *runs {
+            1 => {
+                assert_eq!(set.p0().read().count(), 1);
+                Err("on purpose")
+            }
+            2 => Ok(()),
+            _ => {
+                assert_eq!(set.p0().read().count(), 1);
+                Ok(())
+            }
         }
     }
+    let mut world = World::new();
+    world.send_event(1_u8);
+    let mut schedule = schedule(read);
+    schedule.run(&mut world).unwrap_err();
+    schedule.run(&mut world).unwrap();
+    schedule.run(&mut world).unwrap();
 }
 
 #[test]

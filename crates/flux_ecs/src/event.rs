@@ -217,6 +217,19 @@ unsafe impl<E: Send + Sync + 'static> SystemParam for EventReader<'_, '_, E> {
         state: &'s mut ReaderState,
         cx: &SystemCx<'w, 's>,
     ) -> Result<EventReader<'w, 's, E>, ParamError> {
+        // SAFETY: passed on from the caller.
+        unsafe { Self::check(state, cx) }?;
+        // SAFETY: the declared read excludes writers.
+        let events = unsafe { cx.world().resources.get::<Events<E>>(state.events) };
+        let (events, _) = events.ok_or_else(ParamError::missing::<Events<E>>)?;
+        Ok(EventReader {
+            events,
+            next: &mut state.next.value,
+            missed: state.missed,
+        })
+    }
+
+    unsafe fn check(state: &mut ReaderState, cx: &SystemCx<'_, '_>) -> Result<(), ParamError> {
         // SAFETY: the declared read excludes writers.
         let events = unsafe { cx.world().resources.get::<Events<E>>(state.events) };
         let (events, _) = events.ok_or_else(ParamError::missing::<Events<E>>)?;
@@ -225,10 +238,6 @@ unsafe impl<E: Send + Sync + 'static> SystemParam for EventReader<'_, '_, E> {
             state.missed = events.first.saturating_sub(state.next.value);
             state.next.value += state.missed;
         }
-        Ok(EventReader {
-            events,
-            next: &mut state.next.value,
-            missed: state.missed,
-        })
+        Ok(())
     }
 }

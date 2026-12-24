@@ -58,8 +58,8 @@ use std::sync::atomic::AtomicBool;
 /// ```
 ///
 /// Do not count on seeing, or not seeing, the commands of a system that nothing
-/// orders, nor on whose apply first: that is the same in every run, but any other
-/// system may change it. One that needs what another inserts or spawns must say
+/// orders, nor on which of two such systems has its commands applied first: that
+/// is the same in every run, but any other system may change it. One that needs what another inserts or spawns must say
 /// so, and so must two that insert the same.
 #[derive(Default)]
 pub struct Schedule {
@@ -276,11 +276,14 @@ impl Schedule {
     /// are discarded, and systems that were told to go after it do not run.
     /// All others do. A failed or skipped system looks back further the next
     /// time, so it misses no change, and no event that is still there; see
-    /// [`EventReader::missed`](crate::EventReader::missed).
+    /// [`EventReader::missed`](crate::EventReader::missed). That is not so for its
+    /// [conditions](crate::IntoSystems::run_if), which did not fail.
     ///
     /// # Panics
     ///
-    /// If a system panics, if the ordering has a cycle or names a system that
+    /// If a system or a command panics. What the other systems of its stage
+    /// recorded is applied before the panic goes on, so running the schedule again
+    /// repeats nothing that was done. Also if the ordering has a cycle or names a system that
     /// was not added, or if parameters of one system conflict.
     pub fn run(&mut self, world: &mut World) -> Result<(), ScheduleError> {
         self.run_with(world, &mut NonSendResources::new())

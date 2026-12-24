@@ -174,6 +174,13 @@ pub trait IntoSystems<Marker>: Sized {
     /// and sees everything done by those that any of these is told to go
     /// after, unless that comes after another of these itself.
     ///
+    /// It is asked even if the systems then do not run for another reason, or
+    /// fail. One that says yes once per change, such as
+    /// [`on_event`](crate::condition::on_event) or
+    /// [`resource_changed`](crate::condition::resource_changed), does not say so
+    /// again. If the systems must not miss anything, have them look for it
+    /// themselves.
+    ///
     /// Given several conditions, a later one is only asked if the earlier ones
     /// said yes. One that cannot be asked, for lack of its
     /// [`Single`](crate::Single) entity, says no.

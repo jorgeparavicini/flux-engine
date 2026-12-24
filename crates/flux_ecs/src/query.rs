@@ -229,6 +229,36 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         )
     }
 
+    /// Visits every two matches together, each pair once, for things that act on
+    /// each other.
+    ///
+    /// ```
+    /// use flux_ecs::{Component, Query, World};
+    ///
+    /// #[derive(Component, Debug, PartialEq)]
+    /// struct Position(f32);
+    ///
+    /// fn keep_apart(mut units: Query<&mut Position>) {
+    ///     units.for_each_pair(|a, b| {
+    ///         if (a.0 - b.0).abs() < 1.0 {
+    ///             a.0 -= 0.5;
+    ///             b.0 += 0.5;
+    ///         }
+    ///     });
+    /// }
+    /// # let mut world = World::new();
+    /// # let units = world.spawn_batch([Position(0.0), Position(0.5), Position(9.0)]);
+    /// # world.run_system(keep_apart).unwrap();
+    /// # assert_eq!(world.get(units[0]), Some(&Position(-0.5)));
+    /// # assert_eq!(world.get(units[1]), Some(&Position(1.0)));
+    /// ```
+    pub fn for_each_pair(&mut self, visit: impl FnMut(D::Item<'_>, D::Item<'_>)) {
+        // SAFETY: `self` stays mutably borrowed.
+        unsafe { self.duplicate() }
+            .into_iter_mut()
+            .for_each_pair(visit);
+    }
+
     /// As [`get_mut`](Self::get_mut), through a shared query.
     ///
     /// # Safety
