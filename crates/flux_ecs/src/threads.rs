@@ -3,6 +3,7 @@
 
 pub use rayon_core::Scope;
 use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 thread_local! {
     /// Whether this thread is to do everything itself.
@@ -33,7 +34,8 @@ pub fn is_in_pool() -> bool {
     rayon_core::current_thread_index().is_some()
 }
 
-/// Runs both, at the same time if there is help.
+/// Runs both, at the same time if there is help. Both are run to the end even if
+/// the other panics, and the panic of the first counts.
 pub fn join<A: Send, B: Send>(
     first: impl FnOnce() -> A + Send,
     second: impl FnOnce() -> B + Send,
@@ -41,7 +43,10 @@ pub fn join<A: Send, B: Send>(
     if have_help() {
         rayon_core::join(first, second)
     } else {
-        (first(), second())
+        let first = catch_unwind(AssertUnwindSafe(first));
+        let second = catch_unwind(AssertUnwindSafe(second));
+        let first = first.unwrap_or_else(|panic| resume_unwind(panic));
+        (first, second.unwrap_or_else(|panic| resume_unwind(panic)))
     }
 }
 

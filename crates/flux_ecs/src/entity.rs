@@ -169,14 +169,9 @@ pub struct Entities {
     /// Untouched pages below `next_page`; the last one is used first.
     free_pages: Vec<u32>,
     next_page: u32,
-    alive: usize,
 }
 
 impl Entities {
-    pub const fn len(&self) -> usize {
-        self.alive
-    }
-
     /// The slot of `entity`, unless it is dead.
     #[inline]
     fn slot(&self, entity: Entity) -> Option<Slot> {
@@ -210,7 +205,6 @@ impl Entities {
         let index = self.free.pop().unwrap_or_else(|| self.start_page());
         let slot = self.slots.get_mut(index as usize);
         slot.state = state;
-        self.alive += 1;
         Entity {
             index,
             generation: slot.generation,
@@ -258,7 +252,6 @@ impl Entities {
                         }
                     }),
             );
-            self.alive += PAGE;
         }
     }
 
@@ -300,7 +293,6 @@ impl Entities {
         let slot = self.slots.get_mut(entity.index());
         let ties = std::mem::take(&mut slot.ties);
         let location = std::mem::replace(&mut slot.state, State::FREE).location();
-        self.alive -= 1;
         // A slot whose generations are used up is retired rather than
         // wrapped, so an old handle can never come back to life.
         if let Some(next) = slot.generation.checked_add(1) {
@@ -320,7 +312,6 @@ impl Entities {
 
     fn revive(&mut self, entity: Entity) {
         self.slots.get_mut(entity.index()).state = State::PENDING;
-        self.alive += 1;
     }
 
     /// The page that is `n` pages away from being used.
@@ -497,7 +488,6 @@ mod tests {
         let mut names = Vec::new();
         many.alloc_rows(table, 0..count, &mut names);
         assert_eq!(names, single);
-        assert_eq!(many.len(), one.len());
         for (row, &entity) in (0..).zip(&names) {
             assert_eq!(many.location(entity), Some(Location { table, row }));
         }
@@ -533,7 +523,6 @@ mod tests {
         let mut taken = [0; 64];
         taken[63] = 10 * PAGE;
         entities.commit(&taken);
-        assert_eq!(entities.len(), 10 * PAGE);
         assert_eq!(entities.free, [0_u32; 0]);
         let before = entities.next_page;
         (0..630 * PAGE).for_each(|_| {
@@ -583,7 +572,6 @@ mod tests {
                         entities.commit(&taken);
                     }
                 }
-                prop_assert_eq!(entities.len(), live.len());
             }
             for entity in &log {
                 prop_assert_eq!(entities.is_alive(*entity), live.contains(entity));

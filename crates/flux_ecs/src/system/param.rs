@@ -55,9 +55,11 @@ pub unsafe trait SystemParam: Sized {
         cx: &SystemCx<'w, 's>,
     ) -> Result<Self::Item<'w, 's>, ParamError>;
 
-    /// Finds out whether [`fetch`](Self::fetch) would fail, without fetching. It
-    /// is called in every run, even if a [`ParamSet`] is never asked for the item,
-    /// so this is where a cursor that a parameter keeps has to begin its run.
+    /// Finds out whether [`fetch`](Self::fetch) would fail, without fetching.
+    ///
+    /// A [`ParamSet`] calls it for all its parts in every run, even if it is never
+    /// asked for the item. So this is where a cursor that a parameter keeps has to
+    /// begin its run, and `fetch` calls it first.
     ///
     /// # Errors
     ///

@@ -153,11 +153,15 @@ runs within a command is the exception: it is complete when it returns, like
 anywhere else.
 
 That operation is also where a panic is dealt with: whatever was still to be
-applied is given up, along with entities that were waiting for it. The commands
-of each system are an operation of their own. So a panic, in a system or in one
-of its commands, costs nobody else anything: the rest of the stage is applied
-before the panic goes on. Observers are
-back in place by then, and ids that a panicking one reserved are used up.
+applied is given up, along with entities that were waiting for it. Observers are
+back in place by then, and ids that a panicking one reserved are used up. The
+commands of each system are an operation of their own. So a panic, in a system or
+in one of its commands, costs the other systems nothing: what they recorded is
+applied before the panic goes on. The one whose command it was loses the rest of
+its commands.
+
+Work shared among threads is done to the end even if a part of it panics, with or
+without threads, and the same panic goes on.
 
 An observer that fails is reported by the schedule that is running, like a
 system. Outside of one there is nobody to tell, so it panics.

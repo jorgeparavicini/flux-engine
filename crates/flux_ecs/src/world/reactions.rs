@@ -537,16 +537,20 @@ impl World {
         let run = || unsafe { observer.run(host, tick, lane) };
         let result = catch_unwind(AssertUnwindSafe(run));
         let succeeded = matches!(result, Ok(Ok(())));
-        // Part of the operation under way, which applies them.
-        let settled = self.settle(&mut [(observer.deferred_mut(), succeeded)]);
+        let settled = if observer.access().commands() > 0 {
+            // Part of the operation under way, which applies them.
+            self.settle(&mut [(observer.deferred_mut(), succeeded)])
+        } else {
+            Ok(())
+        };
+        let result = result.unwrap_or_else(|panic| resume_unwind(panic));
         settled.unwrap_or_else(|panic| resume_unwind(panic));
         match result {
-            Err(panic) => resume_unwind(panic),
-            Ok(Err(error)) if !error.is_benign() => match &mut self.observers.failures {
+            Err(error) if !error.is_benign() => match &mut self.observers.failures {
                 Some(failures) => failures.push(error),
                 None => panic!("{error}"),
             },
-            Ok(_) => {}
+            Ok(()) | Err(_) => {}
         }
     }
 

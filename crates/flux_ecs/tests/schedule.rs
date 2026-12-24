@@ -1945,3 +1945,97 @@ fn small_helpers_do_what_they_say() {
     schedule.run(&mut world).unwrap();
     assert_eq!(world.resource(), Some(&Counter(2)));
 }
+
+/// What a system did counts, whatever the function around it makes of that.
+#[test]
+fn a_panic_around_a_system_does_not_undo_it() {
+    fn answer(mut pings: EventReader<u8>, mut commands: Commands) {
+        for _ in pings.read() {
+            commands.spawn(A(2));
+        }
+    }
+    for single_threaded in [true, false] {
+        let mut world = World::new();
+        world.send_event(1_u8);
+        let mut schedule = schedule((answer, || {}));
+        let is_first = std::sync::atomic::AtomicBool::new(true);
+        schedule
+            .single_threaded(single_threaded)
+            .around(move |name, run| {
+                run();
+                assert!(
+                    !name.contains("answer") || !is_first.swap(false, Ordering::SeqCst),
+                    "noted"
+                );
+            });
+        let message = panic_message(|| schedule.run(&mut world).unwrap());
+        assert!(message.contains("noted"), "{message}");
+        assert_eq!(world.len(), 1);
+        schedule.run(&mut world).unwrap();
+        assert_eq!(world.len(), 1);
+    }
+}
+
+#[test]
+fn events_that_were_missed_unasked_are_still_reported() {
+    fn sync(mut set: ParamSet<(EventReader<u8>, EventWriter<u8>)>, mut runs: Local<u32>) {
+        *runs += 1;
+        if *runs == 3 {
+            assert_eq!(set.p0().missed(), 1);
+        }
+    }
+    let mut world = World::new();
+    let mut schedule = schedule(sync);
+    schedule.run(&mut world).unwrap();
+    world.send_event(1_u8);
+    world.end_frame();
+    world.end_frame();
+    schedule.run(&mut world).unwrap();
+    schedule.run(&mut world).unwrap();
+}
+
+/// Everything that does not depend on what panicked is done, with threads or
+/// without.
+#[test]
+fn a_panic_in_shared_work_leaves_the_same_behind() {
+    fn visit(mut all: Query<&mut A>) {
+        all.par_for_each_batched(1, |a| {
+            assert!(a.0 != 1 && a.0 != 3, "at {}", a.0);
+            a.0 += 10;
+        });
+    }
+    let after = |single_threaded| {
+        let mut world = World::new();
+        world.spawn_batch((0..5).map(A));
+        let mut schedule = schedule(visit);
+        schedule.single_threaded(single_threaded);
+        let message = panic_message(|| schedule.run(&mut world).unwrap());
+        let left: Vec<_> = world
+            .query::<&A>()
+            .on(&mut world)
+            .iter()
+            .map(|a| a.0)
+            .collect();
+        (message, left)
+    };
+    assert_eq!(after(true), ("at 1".to_owned(), vec![10, 1, 12, 3, 14]));
+    assert_eq!(after(false), after(true));
+}
+
+#[test]
+fn entities_that_wait_for_a_command_do_not_count_yet() {
+    fn clear(mut commands: Commands) {
+        commands.queue(|world| {
+            world.despawn_all();
+            assert!(world.is_empty());
+            assert_eq!(world.len(), world.entities().count());
+        });
+    }
+    fn spawn(mut commands: Commands) {
+        commands.spawn(A(1));
+    }
+    let mut world = World::new();
+    world.spawn(A(0));
+    schedule((clear, spawn)).run(&mut world).unwrap();
+    assert_eq!(world.len(), 1);
+}

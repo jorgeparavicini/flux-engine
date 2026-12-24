@@ -194,7 +194,7 @@ pub struct ReaderState {
     events: ResourceId,
     /// The number of the next event to read.
     next: Kept<u64>,
-    /// How many were gone when the latest run started.
+    /// How many were gone when the latest run came to read them.
     missed: u64,
 }
 
@@ -222,6 +222,10 @@ unsafe impl<E: Send + Sync + 'static> SystemParam for EventReader<'_, '_, E> {
         // SAFETY: the declared read excludes writers.
         let events = unsafe { cx.world().resources.get::<Events<E>>(state.events) };
         let (events, _) = events.ok_or_else(ParamError::missing::<Events<E>>)?;
+        // Counted only for a reader that somebody asks.
+        let gone = events.first.saturating_sub(state.next.value);
+        state.missed += gone;
+        state.next.value += gone;
         Ok(EventReader {
             events,
             next: &mut state.next.value,
@@ -230,13 +234,9 @@ unsafe impl<E: Send + Sync + 'static> SystemParam for EventReader<'_, '_, E> {
     }
 
     unsafe fn check(state: &mut ReaderState, cx: &SystemCx<'_, '_>) -> Result<(), ParamError> {
-        // SAFETY: the declared read excludes writers.
-        let events = unsafe { cx.world().resources.get::<Events<E>>(state.events) };
-        let (events, _) = events.ok_or_else(ParamError::missing::<Events<E>>)?;
         // Within a run, a `ParamSet` may fetch the reader several times.
         if state.next.begin(cx.run) {
-            state.missed = events.first.saturating_sub(state.next.value);
-            state.next.value += state.missed;
+            state.missed = 0;
         }
         Ok(())
     }

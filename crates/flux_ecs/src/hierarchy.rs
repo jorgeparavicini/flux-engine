@@ -8,6 +8,9 @@ use crate::relation::ChildOf;
 use crate::system::{IntoSystem, Local, ParamSet, Sources};
 use crate::threads::{self, Scope};
 use crate::tick::Mut;
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::{Mutex, PoisonError};
 
 type Roots<'w, 's, L, G> =
     Query<'w, 's, (Entity, &'static L, &'static mut G), (Without<ChildOf>, EvenDisabled)>;
@@ -155,10 +158,18 @@ where
             children,
             child: &child,
             marks: &marks,
+            panic: Mutex::default(),
         };
         // SAFETY: an entity has one parent, so starting from entities without
         // any, each entity below is reached exactly once.
         threads::share(|scope| unsafe { tree.descend(below, scope) });
+        let panic = tree
+            .panic
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, panic)) = panic {
+            resume_unwind(panic);
+        }
     }
 }
 
@@ -226,6 +237,9 @@ struct Tree<'a, 'w, L: Component, G: Component<Writes = Tracked>, F> {
     children: Sources<'w, ChildOf>,
     child: &'a F,
     marks: &'a Marks,
+    /// A panic of `child`, and the entity it was about: the first in the order of
+    /// entities, so that it does not depend on threads.
+    panic: Mutex<Option<(Entity, Box<dyn Any + Send>)>>,
 }
 
 /// Entities to visit: the children of one parent.
@@ -276,13 +290,27 @@ where
             }
             for &entity in below.siblings {
                 // SAFETY: guaranteed by the caller.
-                stack.extend(unsafe { self.visit(entity, &below) });
+                let visit = || unsafe { self.visit(entity, &below) };
+                // Whatever is not below the entity is brought up to date all the
+                // same.
+                match catch_unwind(AssertUnwindSafe(visit)) {
+                    Ok(children) => stack.extend(children),
+                    Err(panic) => self.note(entity, panic),
+                }
             }
             if let Some(scope) = scope
                 && stack.len() > SPLIT
             {
                 leave_to_others(scope, stack.split_off(stack.len() / 2));
             }
+        }
+    }
+
+    #[cold]
+    fn note(&self, entity: Entity, panic: Box<dyn Any + Send>) {
+        let mut first = self.panic.lock().unwrap_or_else(PoisonError::into_inner);
+        if first.as_ref().is_none_or(|(other, _)| entity < *other) {
+            *first = Some((entity, panic));
         }
     }
 

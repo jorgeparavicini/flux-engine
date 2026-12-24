@@ -282,9 +282,12 @@ impl Schedule {
     /// # Panics
     ///
     /// If a system or a command panics. What the other systems of its stage
-    /// recorded is applied before the panic goes on, so running the schedule again
-    /// repeats nothing that was done. Also if the ordering has a cycle or names a system that
-    /// was not added, or if parameters of one system conflict.
+    /// recorded is applied before the panic goes on. A system whose command
+    /// panicked loses the rest of its commands and does not look back for them;
+    /// what a panicking system wrote stays, though it does look back.
+    ///
+    /// Also if the ordering has a cycle or names a system that was not added, or
+    /// if parameters of one system conflict.
     pub fn run(&mut self, world: &mut World) -> Result<(), ScheduleError> {
         self.run_with(world, &mut NonSendResources::new())
     }

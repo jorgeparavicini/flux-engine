@@ -245,15 +245,17 @@ impl World {
         self.structure.entities.is_alive(entity)
     }
 
-    /// The number of living entities.
+    /// The number of [`entities`](Self::entities). One that commands are about to
+    /// fill is not there yet.
     #[must_use]
-    pub const fn len(&self) -> usize {
-        self.structure.entities.len()
+    pub fn len(&self) -> usize {
+        let tables = self.structure.tables.iter_from(0);
+        tables.map(|(_, table)| table.len()).sum()
     }
 
     /// Whether no entity is alive.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 

@@ -461,6 +461,9 @@ fn a_disabled_entity_is_found_only_by_name() {
 #[test]
 fn every_pair_is_visited_once() {
     #[derive(Component)]
+    #[component(sparse, tracked)]
+    struct Rare(u32);
+    #[derive(Component)]
     #[component(sparse)]
     struct Flag;
     #[derive(Component)]
@@ -504,4 +507,37 @@ fn every_pair_is_visited_once() {
     });
     visited.sort_unstable();
     assert_eq!(visited, pairs(&all));
+
+    // Few enough for the query to follow the set.
+    let few: Vec<u32> = (0..150).step_by(15).collect();
+    let entities: Vec<Entity> = world.entities().collect();
+    let mut numbers = Vec::new();
+    for &at in &few {
+        let entity = entities[at as usize];
+        let number = world.get::<A>(entity).unwrap().0;
+        world.insert(entity, Rare(number));
+        numbers.push(number);
+    }
+    numbers.sort_unstable();
+    let mut visited = Vec::new();
+    let mut rare = world.query_filtered::<(&mut Rare, &mut A), Changed<Rare>>();
+    rare.on(&mut world).for_each_pair(|(mut a, _), (mut b, _)| {
+        visited.push((a.0.min(b.0), a.0.max(b.0)));
+        let (left, right) = (a.0, b.0);
+        (a.0, b.0) = (left, right);
+    });
+    visited.sort_unstable();
+    assert_eq!(visited, pairs(&numbers));
+}
+
+#[test]
+fn an_entity_without_a_partner_is_not_changed() {
+    let mut world = World::new();
+    world.spawn(A(1));
+    let mut changed = world.query_filtered::<&A, MaybeChanged<A>>();
+    assert_eq!(changed.on(&mut world).count(), 1);
+    let mut all = world.query::<&mut A>();
+    all.on(&mut world)
+        .for_each_pair(|_, _| unreachable!("there is no other"));
+    assert_eq!(changed.on(&mut world).count(), 0);
 }

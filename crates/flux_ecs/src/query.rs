@@ -253,10 +253,13 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # assert_eq!(world.get(units[1]), Some(&Position(1.0)));
     /// ```
     pub fn for_each_pair(&mut self, visit: impl FnMut(D::Item<'_>, D::Item<'_>)) {
-        // SAFETY: `self` stays mutably borrowed.
-        unsafe { self.duplicate() }
-            .into_iter_mut()
-            .for_each_pair(visit);
+        // Looked at first, so that one alone is not marked as changed.
+        if self.iter().nth(1).is_some() {
+            // SAFETY: `self` stays mutably borrowed.
+            unsafe { self.duplicate() }
+                .into_iter_mut()
+                .for_each_pair(visit);
+        }
     }
 
     /// As [`get_mut`](Self::get_mut), through a shared query.

@@ -222,3 +222,48 @@ fn a_child_is_up_to_date_when_it_is_enabled_again() {
     let expected = below(at_root(Own(3)), Own(2));
     assert_eq!(world.get(child), Some(&expected));
 }
+
+#[test]
+fn a_panic_costs_only_what_is_below() {
+    let after = |single_threaded| {
+        let mut world = World::new();
+        let root = world.spawn((Own(0), Path(0)));
+        let children: Vec<_> = (0..100)
+            .map(|n| world.spawn((Own(n + 1), Path(0), ChildOf(root))))
+            .collect();
+        let below: Vec<_> = children
+            .iter()
+            .map(|&child| world.spawn((Own(1), Path(0), ChildOf(child))))
+            .collect();
+        let mut schedule = flux_ecs::Schedule::new();
+        schedule.single_threaded(single_threaded);
+        schedule.add(flux_ecs::propagate(
+            |_: &Own| Path(1),
+            |parent: &Path, own: &Own| {
+                assert!(own.0 != 41 && own.0 != 71, "at {}", own.0);
+                Path(parent.0 + 1)
+            },
+        ));
+        let run = std::panic::AssertUnwindSafe(|| schedule.run(&mut world));
+        let panic = std::panic::catch_unwind(run).unwrap_err();
+        let paths = |all: &[flux_ecs::Entity]| -> Vec<_> {
+            all.iter()
+                .map(|&entity| world.get::<Path>(entity).unwrap().0)
+                .collect()
+        };
+        (
+            panic.downcast_ref::<String>().cloned(),
+            paths(&children),
+            paths(&below),
+        )
+    };
+    let (message, children, below) = after(true);
+    assert_eq!(message.as_deref(), Some("at 41"));
+    let expected = |value| -> Vec<_> {
+        (0..100)
+            .map(|n| if n == 40 || n == 70 { 0 } else { value })
+            .collect()
+    };
+    assert_eq!((&children, &below), (&expected(2), &expected(3)));
+    assert_eq!(after(false), (message, children, below));
+}

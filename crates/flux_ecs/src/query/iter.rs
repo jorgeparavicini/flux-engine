@@ -329,8 +329,8 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
     ///
     /// # Safety
     ///
-    /// The row is part of a span of these columns, and is visited once. Its
-    /// driver, if any, is the place of its entity.
+    /// The row is part of a span of these columns, and no other item of it is in
+    /// use. Its driver, if any, is the place of its entity.
     #[inline]
     unsafe fn visit(&self, row: Row) -> Option<D::Item<'w>> {
         if Self::SELECTS_ROWS {
@@ -563,14 +563,16 @@ impl<'w, D: QueryData, F: QueryFilter> QueryIter<'w, '_, D, F> {
     }
 
     /// Calls `visit` with every two of the matches that are left.
-    pub(super) fn for_each_pair(mut self, mut visit: impl FnMut(D::Item<'w>, D::Item<'w>)) {
+    pub(super) fn for_each_pair(mut self, mut visit: impl FnMut(D::Item<'_>, D::Item<'_>)) {
         while let Some((columns, row, driver)) = self.next_place() {
             // SAFETY: `self` yields nothing until this is used up.
             let others = unsafe { self.duplicate() };
             others.for_each(|second| {
                 // SAFETY: the place was just found. Those that are left are other
-                // rows, and what `visit` got before is gone.
+                // rows, and `visit` could not keep what it got before.
                 let first = unsafe { columns.visit_at(row, driver) };
+                // What a query looks at to select a row, nobody changes while it
+                // is in use, except that its own writes make rows pass.
                 visit(first.expect("it was selected"), second);
             });
         }

@@ -186,34 +186,39 @@ impl Running<'_> {
         let tick = self.first_tick.after(at as u64);
         // SAFETY: passed on from the caller.
         let mut run = || unsafe { node.system.runner_mut().run(host, tick, lane) };
+        let mut outcome = None;
         // Caught, because other steps may still be using the world.
         let result = catch_unwind(AssertUnwindSafe(|| match watched {
-            None => Some(run()),
+            None => outcome = Some(run()),
             Some((around, name)) => {
                 // It is up to `around` whether to call this, and how often.
-                let (mut run, mut result) = (Some(run), None);
+                let mut run = Some(run);
                 around(name, &mut || {
                     if let Some(mut run) = run.take() {
                         // In case it panics and `around` hides that.
                         progress.set(Progress::FAILED);
-                        result = Some(run());
+                        outcome = Some(run());
                     }
                 });
-                result
             }
         }));
-        let mishap = match result {
-            Ok(Some(Ok(()))) => return progress.set(Progress::DONE),
-            Ok(None) if progress.is(Progress::FAILED) => Mishap::Error(SystemError {
+        let status = match &outcome {
+            Some(Ok(())) => Progress::DONE,
+            Some(Err(error)) if error.is_benign() => Progress::IDLE,
+            _ => Progress::FAILED,
+        };
+        let mishap = match (result, outcome) {
+            // What the system did counts, whatever `around` made of it.
+            (Err(panic), _) => Mishap::Panic(panic),
+            (Ok(()), Some(Err(error))) if !error.is_benign() => Mishap::Error(error),
+            (Ok(()), Some(_)) => return progress.set(status),
+            (Ok(()), None) if progress.is(Progress::FAILED) => Mishap::Error(SystemError {
                 system: node.system.runner().name(),
                 source: "it panicked, which the function given to `around` kept quiet".into(),
             }),
-            Ok(None) => return,
-            Ok(Some(Err(error))) if error.is_benign() => return progress.set(Progress::IDLE),
-            Ok(Some(Err(error))) => Mishap::Error(error),
-            Err(panic) => Mishap::Panic(panic),
+            (Ok(()), None) => return,
         };
-        progress.set(Progress::FAILED);
+        progress.set(status);
         let mishaps = self.mishaps.lock();
         mishaps
             .unwrap_or_else(PoisonError::into_inner)
