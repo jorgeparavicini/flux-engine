@@ -107,6 +107,12 @@ jobs:
             flags: -Zmiri-tree-borrows
           - tests: --test schedule --test order --test hierarchy
             flags: -Zmiri-tree-borrows
+          # With one CPU, the default, the pool is not used. With more, rayon
+          # breaks the rules of either model now and then, even in programs
+          # that do nothing else. So this looks for data races only.
+          - tests: --test query --test schedule --test order --test hierarchy
+            flags: -Zmiri-disable-stacked-borrows -Zmiri-num-cpus=4
+            expects_pool: 1
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
@@ -115,8 +121,8 @@ jobs:
       - run: cargo miri test -p flux_ecs ${{ matrix.tests }}
         env:
           # The pool's threads outlive the tests, and its dependencies turn
-          # integers into pointers. With one CPU, the default, it is not used.
+          # integers into pointers.
+          FLUX_ECS_EXPECTS_POOL: ${{ matrix.expects_pool }}
           MIRIFLAGS: >-
             -Zmiri-ignore-leaks -Zmiri-permissive-provenance
-            -Zmiri-disable-isolation -Zmiri-num-cpus=4
-            ${{ matrix.flags }}
+            -Zmiri-disable-isolation ${{ matrix.flags }}

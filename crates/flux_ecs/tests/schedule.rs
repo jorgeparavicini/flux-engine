@@ -193,7 +193,9 @@ fn systems_that_do_not_conflict_run_at_the_same_time() {
         MEETING.wait();
     }
     let has_pool = thread::available_parallelism().is_ok_and(|threads| threads.get() > 1);
-    assert!(has_pool || !cfg!(miri), "run Miri with `-Zmiri-num-cpus=4`");
+    // CI says so where it is all about the pool.
+    let expects_pool = std::env::var("FLUX_ECS_EXPECTS_POOL").is_ok_and(|yes| yes == "1");
+    assert!(has_pool || !expects_pool, "one CPU does not make a pool");
     if has_pool {
         schedule((left, right)).run(&mut World::new()).unwrap();
     }
