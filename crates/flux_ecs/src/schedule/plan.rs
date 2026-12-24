@@ -55,7 +55,12 @@ impl Plan {
     pub fn new(schedule: &Schedule, world: &World) -> Self {
         let nodes = &schedule.nodes;
         let explicit = explicit_order(schedule);
-        let order = sort(nodes, &explicit);
+        let inherited = inherited_order(schedule, &explicit);
+        let mut constraints = explicit.clone();
+        for &(first, condition) in &inherited {
+            constraints[first].push(condition);
+        }
+        let order = sort(nodes, &constraints);
         let mut position = vec![0; nodes.len()];
         for (at, &node) in order.iter().enumerate() {
             position[node] = at;
@@ -69,8 +74,13 @@ impl Plan {
                 needs[position[second]].push(position[first]);
             }
         }
+        // Unlike what a system needs, what it merely waits for may fail.
+        let mut waits = needs.clone();
+        for &(first, condition) in &inherited {
+            waits[position[condition]].push(position[first]);
+        }
         let conflicts = conflicts(order.len(), access);
-        let implicit = implicit_order(&needs, &conflicts)
+        let implicit = implicit_order(&waits, &conflicts)
             .map(|(earlier, later)| {
                 let contested = access(earlier).conflict(access(later));
                 let contested = contested.expect("they conflict");
@@ -82,11 +92,11 @@ impl Plan {
             })
             .collect();
 
-        let before: Vec<Vec<usize>> = needs
+        let before: Vec<Vec<usize>> = waits
             .iter()
             .zip(&conflicts)
-            .map(|(needs, conflicts)| {
-                let mut before = [&**needs, conflicts].concat();
+            .map(|(waits, conflicts)| {
+                let mut before = [&**waits, conflicts].concat();
                 before.sort_unstable();
                 before.dedup();
                 before
@@ -115,20 +125,12 @@ impl Plan {
                 .is_none_or(|previous| stage.steps[previous].followers.last() == Some(&offset));
             stage.is_serial &= follows_previous;
             stage.is_exclusive |= access(at).is_exclusive();
-            let labels = &nodes[node].labels;
-            let set_gates = schedule.set_gates.iter();
-            let set_gates = set_gates.filter(|(set, _)| labels.contains(set));
             stage.steps.push(Step {
                 node,
                 followers: Vec::new(),
                 waits_for,
                 needs: needs[at].iter().map(|&earlier| order[earlier]).collect(),
-                gates: nodes[node]
-                    .gates
-                    .iter()
-                    .chain(set_gates.map(|(_, gate)| gate))
-                    .cloned()
-                    .collect(),
+                gates: gates_of(schedule, node).cloned().collect(),
                 first_lane: stage.lanes,
                 offset: offset as u64,
                 is_pinned: access(at).uses_non_send(),
@@ -250,6 +252,53 @@ fn explicit_order(schedule: &Schedule) -> Vec<Vec<usize>> {
         }
     }
     after
+}
+
+/// The conditions that apply to a node, by itself or through its sets.
+fn gates_of(schedule: &Schedule, node: usize) -> impl Iterator<Item = &Arc<AtomicBool>> {
+    let node = &schedule.nodes[node];
+    let of_sets = schedule.set_gates.iter();
+    let of_sets = of_sets.filter(|(set, _)| node.labels.contains(set));
+    node.gates.iter().chain(of_sets.map(|(_, gate)| gate))
+}
+
+/// A condition goes after whatever the systems that depend on it go after, to
+/// see the same as they will. Left out is what comes after the condition
+/// itself. Returns pairs of a node and a condition.
+fn inherited_order(schedule: &Schedule, explicit: &[Vec<usize>]) -> Vec<(usize, usize)> {
+    let nodes = &schedule.nodes;
+    let mut after = explicit.to_vec();
+    let mut inherited = Vec::new();
+    for (condition, node) in nodes.iter().enumerate() {
+        let Some(answer) = &node.opens else { continue };
+        let depends = |&node: &usize| {
+            let mut gates = gates_of(schedule, node);
+            gates.any(|gate| Arc::ptr_eq(gate, answer))
+        };
+        let dependents: Vec<usize> = (0..nodes.len()).filter(depends).collect();
+        let is_later = reachable(&after, condition);
+        for first in 0..nodes.len() {
+            let is_before = after[first].iter().any(|node| dependents.contains(node));
+            if is_before && !is_later[first] && nodes[first].opens.is_none() {
+                after[first].push(condition);
+                inherited.push((first, condition));
+            }
+        }
+    }
+    inherited
+}
+
+/// By node: whether it is `start`, or some chain of constraints puts it
+/// after that.
+fn reachable(after: &[Vec<usize>], start: usize) -> Vec<bool> {
+    let mut reached = vec![false; after.len()];
+    let mut open = vec![start];
+    while let Some(node) = open.pop() {
+        if !std::mem::replace(&mut reached[node], true) {
+            open.extend(&after[node]);
+        }
+    }
+    reached
 }
 
 /// Sorts the nodes by the constraints and otherwise by when they were added.

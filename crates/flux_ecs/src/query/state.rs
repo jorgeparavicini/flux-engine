@@ -51,12 +51,13 @@ pub type PreparedQuery<D, F> =
 /// mentions a borrow.
 pub struct Prepared<DataState, FilterState, DataPlan, FilterPlan> {
     world: WorldId,
-    data: DataState,
-    filter: FilterState,
-    matched: Vec<(TableId, (DataPlan, FilterPlan))>,
-    /// See [`Query`].
-    by_table: Vec<Option<(DataPlan, FilterPlan)>>,
-    sparse: Vec<ComponentId>,
+    pub data: DataState,
+    pub filter: FilterState,
+    pub matched: Vec<(TableId, (DataPlan, FilterPlan))>,
+    /// The same plans again, by table; `None` for tables that do not match.
+    pub by_table: Vec<Option<(DataPlan, FilterPlan)>>,
+    /// Sparse components every matched entity has.
+    pub sparse: Vec<ComponentId>,
 }
 
 impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
@@ -154,14 +155,7 @@ impl<DataState, FilterState, DataPlan: Copy, FilterPlan: Copy>
             self.matched.extend(plans.map(|plans| (id, plans)));
             self.by_table.push(plans);
         }
-        Query {
-            world,
-            data: &self.data,
-            filter: &self.filter,
-            matched: &self.matched,
-            by_table: &self.by_table,
-            sparse: &self.sparse,
-            run,
-        }
+        // SAFETY: passed on from the caller.
+        unsafe { Query::new(world, self, run) }
     }
 }

@@ -2,6 +2,7 @@
 
 use crate::bundle::Bundle;
 use crate::entity::{Entities, Lane};
+use crate::reaction::Signal;
 use crate::resource::Resource;
 use crate::{Entity, World};
 use std::mem::MaybeUninit;
@@ -127,8 +128,9 @@ enum Ids<'w, 's> {
         lane: Lane,
         taken: &'s mut usize,
     },
-    /// With the world to ourselves: alive at once.
-    Allocated(&'s mut Entities),
+    /// With the world to ourselves: alive at once, and noted down in case the
+    /// commands never apply.
+    Allocated(&'s mut Entities, &'s mut Vec<Entity>),
 }
 
 /// Records changes to the world, to be applied when nothing is looking.
@@ -162,10 +164,11 @@ impl<'w, 's> Commands<'w, 's> {
     pub(crate) const fn allocating(
         queue: &'s mut CommandQueue,
         entities: &'s mut Entities,
+        spawned: &'s mut Vec<Entity>,
     ) -> Self {
         Self {
             queue,
-            ids: Ids::Allocated(entities),
+            ids: Ids::Allocated(entities, spawned),
         }
     }
 
@@ -182,7 +185,11 @@ impl<'w, 's> Commands<'w, 's> {
                 **taken += 1;
                 entity
             }
-            Ids::Allocated(entities) => entities.alloc(),
+            Ids::Allocated(entities, spawned) => {
+                let entity = entities.alloc();
+                spawned.push(entity);
+                entity
+            }
         };
         self.queue.push(move |world| {
             world.insert(entity, bundle);
@@ -222,6 +229,11 @@ impl<'w, 's> Commands<'w, 's> {
         });
     }
 
+    /// Tells observers what happened; see [`World::signal`].
+    pub fn signal<S: Signal>(&mut self, signal: S) {
+        self.queue.push(|world| world.signal(signal));
+    }
+
     /// Records any other change.
     pub fn queue(&mut self, change: impl FnOnce(&mut World) + Send + 'static) {
         self.queue.push(change);
@@ -255,6 +267,15 @@ impl EntityCommands<'_, '_, '_> {
         let entity = self.entity;
         self.commands.queue.push(move |world| {
             world.remove::<B>(entity);
+        });
+        self
+    }
+
+    /// Tells observers what happened to the entity; see [`World::signal_at`].
+    pub fn signal<S: Signal>(&mut self, signal: S) -> &mut Self {
+        let entity = self.entity;
+        self.commands.queue.push(move |world| {
+            world.signal_at(entity, signal);
         });
         self
     }

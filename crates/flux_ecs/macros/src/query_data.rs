@@ -40,6 +40,7 @@ pub fn derive(input: DeriveInput) -> syn::Result<TokenStream> {
     };
 
     let field_names = &read_query.names;
+    let types = &query.types;
     let name = &input.ident;
     let read_name = format_ident!("{name}ReadOnly");
     let implementation = query.implement(name, &read_name);
@@ -63,6 +64,13 @@ pub fn derive(input: DeriveInput) -> syn::Result<TokenStream> {
         #read_implementation
         // SAFETY: made of the read-only versions of all fields.
         unsafe impl ::flux_ecs::ReadOnlyQueryData for #read_name {}
+        // SAFETY: only applies if every field reads only. The lifetime is not
+        // used; without it, bounds that do not hold would be errors.
+        unsafe impl ::flux_ecs::ReadOnlyQueryData for #name
+        where
+            #(for<'never> #types: ::flux_ecs::ReadOnlyQueryData,)*
+        {
+        }
     })
 }
 

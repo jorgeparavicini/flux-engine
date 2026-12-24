@@ -47,12 +47,16 @@ enum Source<'w> {
 impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
     pub fn new(query: Query<'w, 's, D, F>) -> Self {
         let structure = &query.world.structure;
-        let sets = query.sparse.iter().filter_map(|&id| structure.sparse(id));
+        let sets = query
+            .prepared()
+            .sparse
+            .iter()
+            .filter_map(|&id| structure.sparse(id));
         let smallest = sets
             .map(|set| set.table().entities())
             .min_by_key(|entities| entities.len())
             .filter(|entities| {
-                let mut tables = query.matched.iter();
+                let mut tables = query.prepared().matched.iter();
                 let mut rows = 0;
                 tables.any(|&(table, _)| {
                     rows += structure.tables.get(table).len();
@@ -84,7 +88,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                 next_table,
                 next_row,
             } => loop {
-                let &(table, plans) = self.query.matched.get(*next_table)?;
+                let &(table, plans) = self.query.prepared().matched.get(*next_table)?;
                 let table = structure.tables.get(table);
                 if table.len() == 0 {
                     *next_table += 1;
@@ -107,7 +111,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                 if rows.start == rows.end {
                     return None;
                 }
-                let (table, plans) = self.query.matched[*position];
+                let (table, plans) = self.query.prepared().matched[*position];
                 // SAFETY: as above; no other part of the query has the rows.
                 let columns = unsafe { self.query.bind(plans, structure.tables.get(table)) };
                 let selected = columns.next_blocks(rows.start, rows.end);
@@ -118,7 +122,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                 let &entity = entities.next()?;
                 let at = structure.entities.location(entity);
                 let at = at.expect("it has a component");
-                if let Some(plans) = self.query.by_table[at.table.index()] {
+                if let Some(plans) = self.query.prepared().by_table[at.table.index()] {
                     let table = structure.tables.get(at.table);
                     // SAFETY: as above; every entity is in a set only once.
                     let columns = unsafe { self.query.bind(plans, table) };
@@ -155,7 +159,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                 .collect();
         }
         let tables = &self.query.world.structure.tables;
-        let matched = self.query.matched.iter().enumerate();
+        let matched = self.query.prepared().matched.iter().enumerate();
         matched
             .flat_map(|(position, &(table, _))| {
                 let len = tables.get(table).len();

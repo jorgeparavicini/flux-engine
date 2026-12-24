@@ -12,6 +12,30 @@ pub use table::Table;
 use crate::component::{ComponentId, Components};
 use std::collections::HashMap;
 
+/// Ends the process if it is dropped, which only a panic can cause: storage
+/// that is half changed must not be seen by anyone.
+///
+/// Nothing in the code it guards calls user code or panics by itself. What is
+/// left is running out of memory, which a program may turn into a panic.
+pub struct AbortOnUnwind(());
+
+impl AbortOnUnwind {
+    pub const fn arm() -> Self {
+        Self(())
+    }
+
+    /// Storage is consistent again.
+    pub const fn disarm(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for AbortOnUnwind {
+    fn drop(&mut self) {
+        std::process::abort();
+    }
+}
+
 /// Index of a table in its world.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct TableId(pub(crate) u32);
@@ -19,6 +43,9 @@ pub struct TableId(pub(crate) u32);
 impl TableId {
     /// The table of entities without table components; it always exists.
     pub const EMPTY: Self = Self(0);
+
+    /// No table has this id or a higher one.
+    pub const END: Self = Self(u32::MAX - 1);
 
     #[inline]
     pub const fn index(self) -> usize {
@@ -49,7 +76,9 @@ impl Tables {
         if let Some(&id) = self.by_components.get(components) {
             return id;
         }
-        let id = TableId(u32::try_from(self.list.len()).expect("out of table ids"));
+        let id = u32::try_from(self.list.len()).map(TableId);
+        let id = id.ok().filter(|&id| id < TableId::END);
+        let id = id.expect("out of table ids");
         self.list.push(Table::new(components.into(), infos));
         self.by_components.insert(components.into(), id);
         id

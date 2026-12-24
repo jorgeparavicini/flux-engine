@@ -111,7 +111,7 @@ pub use query::{
     Added, Changed, Contiguous, Has, MaybeChanged, Or, Query, QueryData, QueryError, QueryFilter,
     QueryIter, QueryState, ReadOnlyQueryData, SingleError, With, Without,
 };
-pub use reaction::{Add, Discard, Hook, Hooks, Insert, Lifecycle, On, Remove};
+pub use reaction::{Add, Discard, Hook, Hooks, Insert, Lifecycle, Observable, On, Remove, Signal};
 pub use relation::{ChildOf, OnTargetDespawn, Relation};
 pub use resource::{NonSendResources, Res, ResMut, Resource};
 pub use schedule::{ImplicitOrder, IntoSystems, Schedule, ScheduleError, SystemSet, Systems};
@@ -120,7 +120,7 @@ pub use system::{
     SystemParam,
 };
 pub use tick::Mut;
-pub use world::{DeferredWorld, World};
+pub use world::{DeferredWorld, ObserverId, World};
 
 /// What the derives expand to; not for direct use.
 #[doc(hidden)]

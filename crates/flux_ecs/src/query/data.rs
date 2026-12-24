@@ -50,7 +50,7 @@ pub unsafe trait QueryData: Term {
 /// # Safety
 ///
 /// `init` declares no writes, and neither items nor slices allow any.
-pub unsafe trait ReadOnlyQueryData: QueryData<ReadOnly = Self> {}
+pub unsafe trait ReadOnlyQueryData: QueryData {}
 
 /// Query data available as slices.
 ///

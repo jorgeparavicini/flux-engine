@@ -59,42 +59,72 @@ pub struct Location {
     pub row: u32,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Default)]
-enum State {
+/// A [`Location`], or one of two states without: packed, so that a [`Slot`]
+/// takes 16 bytes.
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct State(Location);
+
+impl State {
     /// Dead, or never allocated.
-    #[default]
-    Free,
+    const FREE: Self = Self(Location {
+        table: TableId::END,
+        row: 0,
+    });
     /// Alive, but its components have not been placed yet.
-    Pending,
-    Placed(Location),
+    const PENDING: Self = Self(Location {
+        table: TableId::END,
+        row: 1,
+    });
+
+    #[inline]
+    fn location(self) -> Option<Location> {
+        (self.0.table != TableId::END).then_some(self.0)
+    }
 }
 
-/// What has to be looked at when an entity dies, besides its table. Once set
-/// it stays set for life, even if the reason is gone.
-#[derive(Copy, Clone, PartialEq, Eq, Default, Debug)]
-pub struct Ties {
+/// Something to look at when an entity dies, besides its table. Once set it
+/// stays set for life, even if the reason is gone.
+#[derive(Copy, Clone, Debug)]
+pub enum Tie {
     /// It was in a sparse set.
-    pub sparse: bool,
+    Sparse,
     /// It had a relation to another entity.
-    pub source: bool,
+    Source,
     /// Another entity had a relation to it.
-    pub target: bool,
+    Target,
+    /// Someone observed it in particular.
+    Observed,
+}
+
+/// The [`Tie`]s of one entity.
+#[derive(Copy, Clone, PartialEq, Eq, Default, Debug)]
+pub struct Ties(u8);
+
+impl Ties {
+    #[inline]
+    pub const fn has(self, tie: Tie) -> bool {
+        self.0 & (1 << tie as u8) != 0
+    }
+
+    const fn add(&mut self, tie: Tie) {
+        self.0 |= 1 << tie as u8;
+    }
 }
 
 #[derive(Copy, Clone)]
 struct Slot {
+    state: State,
     /// The generation of the current entity, or of the next one when free.
     generation: NonZeroU32,
     ties: Ties,
-    state: State,
 }
 
 impl Default for Slot {
     fn default() -> Self {
         Self {
+            state: State::FREE,
             generation: NonZeroU32::MIN,
             ties: Ties::default(),
-            state: State::Free,
         }
     }
 }
@@ -125,32 +155,29 @@ impl Entities {
         if slot.generation == entity.generation {
             slot.state
         } else {
-            State::Free
+            State::FREE
         }
     }
 
     pub fn is_alive(&self, entity: Entity) -> bool {
-        self.state(entity) != State::Free
+        self.state(entity) != State::FREE
     }
 
     /// Where `entity`'s components are; `None` if it is dead or not placed.
     #[inline]
     pub fn location(&self, entity: Entity) -> Option<Location> {
-        match self.state(entity) {
-            State::Placed(location) => Some(location),
-            State::Free | State::Pending => None,
-        }
+        self.state(entity).location()
     }
 
     /// A new entity, alive but without a location.
     pub fn alloc(&mut self) -> Entity {
-        self.alloc_in(State::Pending)
+        self.alloc_in(State::PENDING)
     }
 
     /// A new entity whose row is at `location`.
     #[inline]
     pub fn alloc_at(&mut self, location: Location) -> Entity {
-        self.alloc_in(State::Placed(location))
+        self.alloc_in(State(location))
     }
 
     #[inline]
@@ -177,7 +204,7 @@ impl Entities {
     #[inline]
     pub fn place(&mut self, entity: Entity, location: Location) {
         debug_assert!(self.is_alive(entity), "placed a dead entity");
-        self.slots.get_mut(entity.index()).state = State::Placed(location);
+        self.slots.get_mut(entity.index()).state = State(location);
     }
 
     /// The ties of a live entity.
@@ -189,9 +216,9 @@ impl Entities {
 
     /// Records a tie of a live entity.
     #[inline]
-    pub fn tie(&mut self, entity: Entity, record: impl FnOnce(&mut Ties)) {
+    pub fn tie(&mut self, entity: Entity, tie: Tie) {
         debug_assert!(self.is_alive(entity), "tied a dead entity");
-        record(&mut self.slots.get_mut(entity.index()).ties);
+        self.slots.get_mut(entity.index()).ties.add(tie);
     }
 
     /// Ends the life of `entity`, which is alive, and returns where it was and
@@ -201,10 +228,7 @@ impl Entities {
         debug_assert!(self.is_alive(entity), "freed a dead entity");
         let slot = self.slots.get_mut(entity.index());
         let ties = std::mem::take(&mut slot.ties);
-        let location = match std::mem::take(&mut slot.state) {
-            State::Placed(location) => Some(location),
-            State::Free | State::Pending => None,
-        };
+        let location = std::mem::replace(&mut slot.state, State::FREE).location();
         self.alive -= 1;
         // A slot whose generations are used up is retired rather than
         // wrapped, so an old handle can never come back to life.
@@ -224,7 +248,7 @@ impl Entities {
     }
 
     fn revive(&mut self, entity: Entity) {
-        self.slots.get_mut(entity.index()).state = State::Pending;
+        self.slots.get_mut(entity.index()).state = State::PENDING;
         self.alive += 1;
     }
 
@@ -307,7 +331,7 @@ impl Entities {
         let end = self.free.split_off(dead - dealt_slots);
         let unused = end
             .into_iter()
-            .filter(|&index| self.slots.get(index as usize).state == State::Free);
+            .filter(|&index| self.slots.get(index as usize).state == State::FREE);
         self.free.extend(unused);
         self.free_pages
             .truncate(self.free_pages.len().saturating_sub(dealt.len()));
@@ -317,7 +341,7 @@ impl Entities {
                 let unused = (0..PAGE)
                     .rev()
                     .map(|offset| index_in(page, offset))
-                    .filter(|&index| self.slots.get(index as usize).state == State::Free);
+                    .filter(|&index| self.slots.get(index as usize).state == State::FREE);
                 self.free.extend(unused);
             } else {
                 self.free_pages.push(page);
@@ -363,7 +387,7 @@ mod tests {
     #[test]
     fn handles_are_eight_bytes_with_a_niche_and_slots_are_compact() {
         assert_eq!(size_of::<Option<Entity>>(), 8);
-        assert_eq!(size_of::<Slot>(), 20);
+        assert_eq!(size_of::<Slot>(), 16);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! The entities that share one set of components, one column per component.
 
+use super::AbortOnUnwind;
 use super::column::Column;
 use crate::component::{ComponentId, Components};
 use crate::entity::Entity;
@@ -153,19 +154,21 @@ impl Table {
     /// Changes how many rows there is room for, which is no less than there
     /// are.
     fn resize(&mut self, capacity: usize) {
-        // Everything that can fail comes first, so that the columns always
-        // agree on their capacity.
+        // Sizes are checked first, so that this can still panic.
         let columns = self.columns.iter();
         let layouts: Option<Vec<Layout>> =
             columns.map(|column| column.layout_for(capacity)).collect();
         let layouts = layouts.expect(TOO_LARGE);
         let len = self.len();
+        // Columns must agree on their capacity.
+        let guard = AbortOnUnwind::arm();
         for (column, layout) in self.columns.iter_mut().zip(layouts) {
             // SAFETY: the layout is this column's for at least `len` rows, and
             // `self.capacity` is what it was last resized to.
             unsafe { column.resize(self.capacity, len, layout) };
         }
         self.capacity = capacity;
+        guard.disarm();
     }
 
     /// Appends a row for `entity` and returns it.

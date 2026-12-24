@@ -79,8 +79,8 @@ struct Node {
     before: Vec<Label>,
     after: Vec<Label>,
     system: Bound,
-    /// Whether it is a run condition.
-    is_condition: bool,
+    /// For run conditions: where the answer goes.
+    opens: Option<Arc<AtomicBool>>,
     /// It runs only if all of these are true. The conditions that set them
     /// are nodes of their own, ordered before this one.
     gates: Vec<Arc<AtomicBool>>,
@@ -266,9 +266,8 @@ impl Schedule {
         for node in &mut self.nodes {
             node.system.bind(world, moved);
             let runner = node.system.runner();
-            runner.assert_not_observer();
             assert!(
-                !node.is_condition || runner.access().is_read_only(),
+                node.opens.is_none() || runner.access().is_read_only(),
                 "run condition `{}` changes the world; conditions may only read",
                 runner.name()
             );

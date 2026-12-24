@@ -1,8 +1,23 @@
-error: the type `Query<'_, '_, &Health, Changed<Health>>` is not well-formed
+error[E0277]: changes to this component are not tracked per entity
  --> tests/compile_fail/changed_untracked.rs:6:13
   |
 6 | fn react(_: Query<&Health, Changed<Health>>) {}
-  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `flux_ecs::query::filter::TracksRows` is not implemented for `Untracked`
+  |
+  = note: declare it with `#[component(tracked)]`, or use the coarser `MaybeChanged`
+help: the following other types implement trait `flux_ecs::query::filter::TracksRows`
+ --> src/query/filter.rs
+  |
+  | impl TracksRows for crate::component::Tracked {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Tracked`
+  | impl TracksRows for crate::component::Immutable {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Immutable`
+  = note: required for `Changed<Health>` to implement `QueryFilter`
+note: required by a bound in `Query`
+ --> src/query.rs
+  |
+  | pub struct Query<'w, 's, D: QueryData, F: QueryFilter = ()> {
+  |                                           ^^^^^^^^^^^ required by this bound in `Query`
 
 error[E0277]: `for<'a, 'b, 'c> fn(Query<'a, 'b, &'c Health, Changed<Health>>) {react}` is not a system
  --> tests/compile_fail/changed_untracked.rs:9:39
@@ -17,8 +32,5 @@ error[E0277]: `for<'a, 'b, 'c> fn(Query<'a, 'b, &'c Health, Changed<Health>>) {r
 note: required by a bound in `flux_ecs::system::<impl World>::run_system`
  --> src/system.rs
   |
-  |     pub fn run_system<M, Out: 'static>(
-  |            ---------- required by a bound in this associated function
-  |         &mut self,
-  |         system: impl IntoSystem<M, Out>,
-  |                      ^^^^^^^^^^^^^^^^^^ required by this bound in `flux_ecs::system::<impl World>::run_system`
+  |     pub fn run_system<M, Out: 'static, S: IntoSystem<M, Out>>(
+  |                                           ^^^^^^^^^^^^^^^^^^ required by this bound in `flux_ecs::system::<impl World>::run_system`

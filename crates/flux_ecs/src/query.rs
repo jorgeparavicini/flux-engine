@@ -19,12 +19,13 @@ pub use term::{Row, TableView, Term};
 
 use crate::Entity;
 use crate::World;
-use crate::component::ComponentId;
-use crate::storage::{Table, TableId};
+use crate::storage::Table;
 use crate::tick::Run;
 use iter::{Plans, Spans};
 use std::fmt;
+use std::marker::PhantomData;
 use std::ops::Range;
+use std::ptr::NonNull;
 
 /// The entities that have certain components, and access to those.
 ///
@@ -60,15 +61,18 @@ use std::ops::Range;
 /// the first settles it.
 pub struct Query<'w, 's, D: QueryData, F: QueryFilter = ()> {
     world: &'w World,
-    data: &'s D::State,
-    filter: &'s F::State,
-    matched: &'s [(TableId, Plans<D, F>)],
-    /// The same plans again, by table; `None` for tables that do not match.
-    by_table: &'s [Option<Plans<D, F>>],
-    /// Sparse components every matched entity has.
-    sparse: &'s [ComponentId],
+    /// Borrowed for `'s`. As a plain reference, it would make rustc answer
+    /// every mistake in `D` or `F` with "not well-formed" and no reason.
+    prepared: NonNull<PreparedQuery<D, F>>,
     run: Run,
+    _prepared: PhantomData<&'s ()>,
 }
+
+// SAFETY: a query is a pair of shared references; what may be done through
+// them is up to the access declared for it. The rest is `Send + Sync`.
+unsafe impl<D: QueryData, F: QueryFilter> Send for Query<'_, '_, D, F> {}
+// SAFETY: as above.
+unsafe impl<D: QueryData, F: QueryFilter> Sync for Query<'_, '_, D, F> {}
 
 /// Why a query has no answer for an entity.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -114,6 +118,24 @@ impl fmt::Display for SingleError {
 impl std::error::Error for SingleError {}
 
 impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
+    /// # Safety
+    ///
+    /// While the query is in use, nothing conflicts with the access that was
+    /// declared when it was prepared.
+    const unsafe fn new(world: &'w World, prepared: &'s PreparedQuery<D, F>, run: Run) -> Self {
+        Self {
+            world,
+            prepared: NonNull::from_ref(prepared),
+            run,
+            _prepared: PhantomData,
+        }
+    }
+
+    const fn prepared(&self) -> &'s PreparedQuery<D, F> {
+        // SAFETY: made from a reference that lives as long.
+        unsafe { self.prepared.as_ref() }
+    }
+
     /// The same query once more.
     ///
     /// # Safety
@@ -130,12 +152,9 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     const fn read_only(&self) -> Query<'_, 's, D::ReadOnly, F> {
         Query {
             world: self.world,
-            data: self.data,
-            filter: self.filter,
-            matched: self.matched,
-            by_table: self.by_table,
-            sparse: self.sparse,
+            prepared: self.prepared,
             run: self.run,
+            _prepared: PhantomData,
         }
     }
 
@@ -216,7 +235,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         let Some(at) = self.world.structure.entities.location(entity) else {
             return Err(QueryError::NoSuchEntity(entity));
         };
-        let Some(&Some(plans)) = self.by_table.get(at.table.index()) else {
+        let Some(&Some(plans)) = self.prepared().by_table.get(at.table.index()) else {
             return Err(QueryError::NoMatch(entity));
         };
         // SAFETY: the plans belong to this table, which holds the row; the
@@ -380,12 +399,13 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
             table,
             run: self.run,
         };
+        let prepared = self.prepared();
         // SAFETY: the plans were made for this table.
         unsafe {
             Columns {
                 entities: view.table.entities(),
-                data: D::bind(self.data, data, view),
-                filter: F::bind(self.filter, filter, view),
+                data: D::bind(&prepared.data, data, view),
+                filter: F::bind(&prepared.filter, filter, view),
             }
         }
     }

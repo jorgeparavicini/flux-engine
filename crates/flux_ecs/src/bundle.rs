@@ -117,23 +117,18 @@ pub struct Bundles {
 }
 
 impl Bundles {
-    /// `B`'s id, assigned on first use.
+    /// `B`'s id, if it has one.
+    #[inline]
+    pub fn get<B: Bundle>(&self) -> Option<BundleId> {
+        self.by_type.get(&TypeId::of::<B>()).copied()
+    }
+
+    /// Gives `B`, which consists of `ids`, an id.
     ///
     /// # Panics
     ///
     /// If `B` contains a component twice, or too many.
-    #[inline]
-    pub fn register<B: Bundle>(&mut self, components: &mut Components) -> BundleId {
-        match self.by_type.get(&TypeId::of::<B>()) {
-            Some(&id) => id,
-            None => self.register_new::<B>(components),
-        }
-    }
-
-    #[cold]
-    fn register_new<B: Bundle>(&mut self, components: &mut Components) -> BundleId {
-        let mut ids = Vec::new();
-        B::register(components, &mut ids);
+    pub fn add<B: Bundle>(&mut self, ids: Vec<ComponentId>, components: &Components) -> BundleId {
         assert!(
             ids.len() <= MAX_FIELDS,
             "bundle `{}` has more than {MAX_FIELDS} components",

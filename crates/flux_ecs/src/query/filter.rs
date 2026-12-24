@@ -106,7 +106,7 @@ macro_rules! tick_filter {
         rows: $selects_rows:expr, $row:expr;
     ) => {
         $(#[$doc])*
-        pub struct $name<T: Component<Writes: $bound>>(PhantomData<fn() -> T>);
+        pub struct $name<T>(PhantomData<fn() -> T>);
 
         // SAFETY: declares a read of `T`, and reads its ticks.
         unsafe impl<T: Component<Writes: $bound>> Term for $name<T> {

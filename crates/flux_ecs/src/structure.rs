@@ -3,16 +3,17 @@
 //!
 //! No operation here runs user code while rows, locations and links disagree.
 //! Values that leave are dropped last, when a panicking destructor can do no
-//! more than leak the values after it.
+//! more than leak the values after it. Values that are replaced are handed
+//! back to the caller, in the [`Incoming`] that brought the new ones.
 
 use crate::Entity;
 use crate::bundle::{Bundle, BundleId, Bundles, Visitor};
 use crate::component::{Component, ComponentId, Components, Storage};
-use crate::entity::{Entities, Location};
+use crate::entity::{Entities, Location, Tie};
 use crate::hash::FastMap;
 use crate::reaction::Lifecycle;
 use crate::relation::{Links, RelationKind};
-use crate::storage::{SparseSet, Table, TableId, Tables};
+use crate::storage::{AbortOnUnwind, SparseSet, Table, TableId, Tables};
 use crate::tick::Tick;
 use std::mem::ManuallyDrop;
 
@@ -26,6 +27,8 @@ pub struct Structure {
     sparse: Vec<Option<SparseSet>>,
     /// The components kept in sparse sets.
     sparse_ids: Vec<ComponentId>,
+    /// Whether something reacts when one of those leaves.
+    has_reacting_sparse: bool,
     relations: Vec<RelationIndex>,
     pub(crate) bundles: Bundles,
     inserts: Plans<InsertPlan>,
@@ -107,17 +110,71 @@ struct RemovePlan {
     drops: Box<[usize]>,
 }
 
-/// Which components of an inserted bundle replaced a value, by position.
-#[derive(Copy, Clone, Default)]
-pub struct Replaced(u128);
+/// Some of a bundle's components, by position.
+#[derive(Copy, Clone)]
+pub struct Positions(u128);
 
-impl Replaced {
+impl Positions {
+    pub const NONE: Self = Self(0);
+    const ALL: Self = Self(u128::MAX);
+
     pub const fn contains(self, position: usize) -> bool {
         self.0 & (1 << position) != 0
     }
 
     const fn insert(&mut self, position: usize) {
         self.0 |= 1 << position;
+    }
+}
+
+/// A bundle on its way into storage. Afterwards it holds the values that were
+/// replaced. Whatever it holds is dropped with it.
+pub struct Incoming<B: Bundle> {
+    bundle: ManuallyDrop<B>,
+    /// The components that hold a value.
+    held: Positions,
+}
+
+impl<B: Bundle> Incoming<B> {
+    pub const fn new(bundle: B) -> Self {
+        Self {
+            bundle: ManuallyDrop::new(bundle),
+            held: Positions::ALL,
+        }
+    }
+
+    /// The components that hold a value: all of them until inserted, then
+    /// those that replaced one.
+    pub const fn held(&self) -> Positions {
+        self.held
+    }
+}
+
+impl<B: Bundle> Drop for Incoming<B> {
+    fn drop(&mut self) {
+        /// Drops the fields of a bundle that hold a value.
+        struct Dropper {
+            position: usize,
+            held: Positions,
+        }
+        impl Visitor for Dropper {
+            unsafe fn field<T: Component>(&mut self, value: *mut T) {
+                if self.held.contains(self.position) {
+                    // SAFETY: it holds a value, which is dropped only here.
+                    unsafe { value.drop_in_place() };
+                }
+                self.position += 1;
+            }
+        }
+
+        if std::mem::needs_drop::<B>() && self.held.0 != 0 {
+            let mut dropper = Dropper {
+                position: 0,
+                held: self.held,
+            };
+            // SAFETY: the bundle is ours and not used again.
+            unsafe { B::visit(&raw mut *self.bundle, &mut dropper) };
+        }
     }
 }
 
@@ -130,10 +187,23 @@ impl Structure {
     }
 
     /// `B`'s id, with the storage its components need in place.
+    ///
+    /// # Panics
+    ///
+    /// If `B` contains a component twice, or too many.
+    #[inline]
     pub(crate) fn register_bundle<B: Bundle>(&mut self) -> BundleId {
-        let id = self.bundles.register::<B>(&mut self.components);
+        let known = self.bundles.get::<B>();
+        known.unwrap_or_else(|| self.register_new_bundle::<B>())
+    }
+
+    #[cold]
+    fn register_new_bundle<B: Bundle>(&mut self) -> BundleId {
+        let mut ids = Vec::new();
+        B::register(&mut self.components, &mut ids);
+        // Even if the bundle is rejected, its components are known now.
         self.prepare_storage();
-        id
+        self.bundles.add::<B>(ids, &self.components)
     }
 
     #[inline]
@@ -161,6 +231,7 @@ impl Structure {
             self.sparse
                 .push(is_sparse.then(|| SparseSet::new(Table::new([id].into(), &self.components))));
         }
+        self.update_reacting_sparse();
     }
 
     pub(crate) fn shrink_to_fit(&mut self) {
@@ -176,7 +247,7 @@ impl Structure {
 
     /// The sparse components that `entity` has.
     pub(crate) fn sparse_of(&self, entity: Entity) -> impl Iterator<Item = ComponentId> {
-        let has_any = self.entities.is_alive(entity) && self.entities.ties(entity).sparse;
+        let has_any = self.entities.is_alive(entity) && self.entities.ties(entity).has(Tie::Sparse);
         let candidates = if has_any { &*self.sparse_ids } else { &[] };
         candidates
             .iter()
@@ -184,23 +255,26 @@ impl Structure {
             .filter(move |&id| self.sparse(id).is_some_and(|set| set.row(entity).is_some()))
     }
 
-    /// The components of `entity` that something reacts to when they leave.
+    /// Whether there may be more to despawning `entity` than taking it out of
+    /// storage.
     #[inline]
     #[must_use]
+    pub(crate) fn may_react_to_despawn(&self, entity: Entity) -> bool {
+        let ties = self.entities.ties(entity);
+        ties.has(Tie::Target)
+            || ties.has(Tie::Observed)
+            || (ties.has(Tie::Sparse) && self.has_reacting_sparse)
+            || self.entities.location(entity).is_some_and(|at| {
+                let table = self.tables.get(at.table);
+                !table.reacting_to_leaving().is_empty()
+            })
+    }
+
+    /// The components of `entity` that something reacts to when they leave.
+    #[must_use]
     pub(crate) fn reacting_to_despawn(&self, entity: Entity) -> Vec<ComponentId> {
-        let Some(at) = self.entities.location(entity) else {
-            return Vec::new();
-        };
-        let in_table = self.tables.get(at.table).reacting_to_leaving();
-        if in_table.is_empty() && !self.entities.ties(entity).sparse {
-            return Vec::new();
-        }
         let reacts = |id: &ComponentId| self.components.info(*id).reactions.on_leaving();
-        in_table
-            .iter()
-            .copied()
-            .chain(self.sparse_of(entity).filter(reacts))
-            .collect()
+        self.components_of(entity).filter(reacts).collect()
     }
 
     /// Records that `lifecycle` of component `id` is observed from now on.
@@ -208,6 +282,13 @@ impl Structure {
         self.components.info_mut(id).reactions.add(lifecycle);
         self.bundles.update_reactions(&self.components);
         self.tables.update_reactions(&self.components);
+        self.update_reacting_sparse();
+    }
+
+    fn update_reacting_sparse(&mut self) {
+        let mut sparse = self.sparse_ids.iter();
+        self.has_reacting_sparse =
+            sparse.any(|&id| self.components.info(id).reactions.on_leaving());
     }
 
     #[must_use]
@@ -309,21 +390,21 @@ impl Structure {
         }
     }
 
-    /// Inserts `bundle`, whose id is `id`, into `entity`, which is alive. An
-    /// entity without a location gets one. Replaced values are dropped last.
+    /// Swaps `incoming`, whose id is `id`, into `entity`, which is alive. An
+    /// entity without a location gets one.
     pub(crate) fn insert<B: Bundle>(
         &mut self,
         entity: Entity,
         id: BundleId,
-        bundle: B,
+        incoming: &mut Incoming<B>,
         tick: Tick,
-    ) -> Replaced {
-        let mut bundle = ManuallyDrop::new(bundle);
+    ) {
         let location = self.entities.location(entity);
         let from = location.map_or(TableId::EMPTY, |location| location.table);
         let plan = self.insert_plan(from, id);
         let plan = &self.inserts.list[plan];
 
+        let guard = AbortOnUnwind::arm();
         let row = match location {
             Some(location) if plan.to == from => location.row as usize,
             Some(location) => {
@@ -360,27 +441,18 @@ impl Structure {
             sparse: &mut self.sparse,
             fields: &plan.fields,
             position: 0,
-            replaced: Replaced::default(),
+            replaced: Positions::NONE,
         };
-        // SAFETY: the bundle is ours, and is not dropped as a whole. After
-        // this, its replaced fields hold the old values and the others have
-        // been moved out of.
-        unsafe { B::visit(&raw mut *bundle, &mut writer) };
-        let replaced = writer.replaced;
+        // SAFETY: the bundle holds all its values. After this, its replaced
+        // fields hold the old values and the others have been moved out of,
+        // which is what gets recorded.
+        unsafe { B::visit(&raw mut *incoming.bundle, &mut writer) };
+        incoming.held = writer.replaced;
+        guard.disarm();
         if plan.has_sparse {
-            self.entities.tie(entity, |ties| ties.sparse = true);
+            self.entities.tie(entity, Tie::Sparse);
         }
         self.link(entity, id);
-
-        if replaced.0 != 0 {
-            let mut dropper = ReplacedDropper {
-                position: 0,
-                replaced,
-            };
-            // SAFETY: as above; the replaced values are dropped once, here.
-            unsafe { B::visit(&raw mut *bundle, &mut dropper) };
-        }
-        replaced
     }
 
     /// The entity that `entity`'s relation `id` points at.
@@ -402,9 +474,9 @@ impl Structure {
             let index = self.relations.iter_mut().find(|index| index.id == relation);
             let links = &mut index.expect("registered as a relation").links;
             links.link(entity, target);
-            self.entities.tie(entity, |ties| ties.source = true);
+            self.entities.tie(entity, Tie::Source);
             if self.entities.is_alive(target) {
-                self.entities.tie(target, |ties| ties.target = true);
+                self.entities.tie(target, Tie::Target);
             }
         }
     }
@@ -467,17 +539,20 @@ impl Structure {
         id: ComponentId,
         bundle: BundleId,
     ) -> Option<T> {
+        let location = self.entities.location(entity)?;
+        let plan = self.remove_plan(location.table, bundle);
         let (table, column, row) = self.find(entity, id)?;
+        // Until the row is gone, the value exists twice.
+        let guard = AbortOnUnwind::arm();
         // SAFETY: the row exists and the column holds `T`s. The value left
         // behind is overwritten below, or wrapped so it is never dropped.
         let value = unsafe { table.column(column).ptr(row).cast::<T>().read() };
         unlink(&mut self.relations, id, entity);
         if let Some(set) = &mut self.sparse[id.index()] {
             set.detach(entity);
+            guard.disarm();
             return Some(value);
         }
-        let location = self.entities.location(entity).expect("found above");
-        let plan = self.remove_plan(location.table, bundle);
         let plan = &self.removals.list[plan];
         let (source, target) = self.tables.get_two(location.table, plan.to);
         // SAFETY: as in `remove`; `T`'s value was moved out above and is not
@@ -492,14 +567,15 @@ impl Structure {
                 &plan.kept,
             );
         }
+        guard.disarm();
         Some(value)
     }
 
-    /// Ends the life of `entity`, which is alive, and drops its values last. Its links are gone
-    /// afterwards; links *to* it are the caller's business.
+    /// Ends the life of `entity`, which is alive, and drops its values last.
+    /// Its links are gone afterwards; links *to* it are the caller's business.
     pub(crate) fn despawn(&mut self, entity: Entity) {
         let (location, ties) = self.entities.free(entity);
-        if ties.source {
+        if ties.has(Tie::Source) {
             for index in &mut self.relations {
                 index.links.unlink(entity);
             }
@@ -514,7 +590,7 @@ impl Structure {
             self.entities.place(moved, location);
         }
         let mut left_sparse = Vec::new();
-        for id in self.sparse_ids.iter().filter(|_| ties.sparse) {
+        for id in self.sparse_ids.iter().filter(|_| ties.has(Tie::Sparse)) {
             let set = self.sparse[id.index()]
                 .as_mut()
                 .expect("a sparse component");
@@ -558,6 +634,7 @@ impl Spawner<'_> {
         let mut bundle = ManuallyDrop::new(bundle);
         self.table.reserve(1);
         let row = self.table.len();
+        let guard = AbortOnUnwind::arm();
         let entity = self.entities.alloc_at(location_of(self.plan.to, row));
         let mut writer = Writer {
             entity,
@@ -567,7 +644,7 @@ impl Spawner<'_> {
             sparse: self.sparse,
             fields: &self.plan.fields,
             position: 0,
-            replaced: Replaced::default(),
+            replaced: Positions::NONE,
         };
         // SAFETY: a table reached from the empty one has only columns that
         // the bundle fills. The bundle is not dropped, and as the entity is
@@ -576,8 +653,9 @@ impl Spawner<'_> {
             writer.table.push(entity);
             B::visit(&raw mut *bundle, &mut writer);
         }
+        guard.disarm();
         if self.plan.has_sparse {
-            self.entities.tie(entity, |ties| ties.sparse = true);
+            self.entities.tie(entity, Tie::Sparse);
         }
         entity
     }
@@ -626,6 +704,7 @@ unsafe fn move_row(
 ) -> usize {
     let entity = source.entities()[row];
     let from = entities.location(entity).expect("has a row");
+    let guard = AbortOnUnwind::arm();
     // SAFETY: every column of the new row is written here or by the caller.
     let new_row = unsafe { target.push(entity) };
     for &(column, new_column) in kept {
@@ -639,6 +718,7 @@ unsafe fn move_row(
         entities.place(moved, from);
     }
     entities.place(entity, location_of(to, new_row));
+    guard.disarm();
     new_row
 }
 
@@ -651,7 +731,7 @@ struct Writer<'a> {
     sparse: &'a mut [Option<SparseSet>],
     fields: &'a [Field],
     position: usize,
-    replaced: Replaced,
+    replaced: Positions,
 }
 
 impl Visitor for Writer<'_> {
@@ -687,22 +767,6 @@ impl Visitor for Writer<'_> {
                 column.set_changed(row, self.tick);
                 self.replaced.insert(self.position);
             }
-        }
-        self.position += 1;
-    }
-}
-
-/// Drops the old values that a [`Writer`] left in a bundle.
-struct ReplacedDropper {
-    position: usize,
-    replaced: Replaced,
-}
-
-impl Visitor for ReplacedDropper {
-    unsafe fn field<T: Component>(&mut self, value: *mut T) {
-        if self.replaced.contains(self.position) {
-            // SAFETY: the writer swapped an initialised `T` in here.
-            unsafe { value.drop_in_place() };
         }
         self.position += 1;
     }

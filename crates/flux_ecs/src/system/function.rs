@@ -49,6 +49,10 @@ pub unsafe trait System: Send + Sync + 'static {
     note = "a system is a function whose arguments are all system parameters, such as `Query<..>`, `Res<..>`, `ResMut<..>`, `Commands` or `EventReader<..>`, or just `&mut World`"
 )]
 pub trait IntoSystem<Marker, Out>: 'static {
+    /// How many [`On`](crate::On) parameters it has.
+    #[doc(hidden)]
+    const OBSERVES: usize;
+
     /// The system.
     type System: System<Out = Out>;
 
@@ -77,6 +81,33 @@ impl SystemOutput for () {
 impl<E: Into<BoxError> + 'static> SystemOutput for Result<(), E> {
     fn into_result(self) -> Result<(), BoxError> {
         self.map_err(Into::into)
+    }
+}
+
+/// Turns what a system returns into whether it failed.
+pub struct Fallible<S>(pub S);
+
+// SAFETY: everything but the result is the inner system's.
+unsafe impl<S: System<Out: SystemOutput>> System for Fallible<S> {
+    type Out = ();
+
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn init(&mut self, world: &mut World, access: &mut SystemAccess) {
+        self.0.init(world, access);
+    }
+
+    unsafe fn run(
+        &mut self,
+        host: Host<'_>,
+        run: Run,
+        first_lane: Lane,
+        deferred: &mut [Deferred],
+    ) -> Result<(), BoxError> {
+        // SAFETY: passed on from the caller.
+        unsafe { self.0.run(host, run, first_lane, deferred) }?.into_result()
     }
 }
 
@@ -119,7 +150,7 @@ where
         let Host::Shared {
             world,
             non_send,
-            triggered_by,
+            cause,
         } = host
         else {
             unreachable!("only exclusive systems get an exclusive world");
@@ -127,7 +158,7 @@ where
         let cx = SystemCx {
             world,
             non_send,
-            triggered_by,
+            cause,
             run,
             first_lane,
             // SAFETY: `UnsafeCell<T>` has the layout of `T`, and the slice
@@ -184,6 +215,7 @@ impl<Out: 'static, F> IntoSystem<Exclusive, Out> for F
 where
     F: FnMut(&mut World) -> Out + Send + Sync + 'static,
 {
+    const OBSERVES: usize = 0;
     type System = ExclusiveSystem<Out, F>;
 
     fn into_system(self) -> Self::System {
@@ -217,6 +249,7 @@ macro_rules! function_system {
         where
             Func: SystemFunction<($($p,)*), Out>,
         {
+            const OBSERVES: usize = <($($p,)*) as SystemParam>::OBSERVES;
             type System = FunctionSystem<($($p,)*), Out, Func>;
 
             fn into_system(self) -> Self::System {

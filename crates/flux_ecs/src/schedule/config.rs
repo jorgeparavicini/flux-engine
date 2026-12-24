@@ -3,7 +3,7 @@ use crate::World;
 use crate::access::SystemAccess;
 use crate::command::Deferred;
 use crate::entity::Lane;
-use crate::system::{BoxError, Host, IntoSystem, System, SystemOutput};
+use crate::system::{BoxError, Fallible, Host, IntoSystem, ONLY_OBSERVERS, System, SystemOutput};
 use crate::tick::Run;
 use std::any::{Any, TypeId, type_name};
 use std::fmt;
@@ -126,6 +126,8 @@ pub struct Systems {
     pub(super) chained: Vec<(usize, usize)>,
     /// The nodes of each element of the tuple this was made from.
     parts: Vec<Range<usize>>,
+    /// The nodes that are conditions for all of this.
+    conditions: Vec<usize>,
 }
 
 /// A system or a tuple of them, with constraints that apply to all.
@@ -173,27 +175,30 @@ pub trait IntoSystems<Marker>: Sized {
 
     /// Runs only if `condition` returns true. The condition is a system that
     /// changes nothing. It is asked once, before the first of these systems,
-    /// and sees everything done by those they go after.
-    fn run_if<M>(self, condition: impl IntoSystem<M, bool>) -> Systems {
+    /// and sees everything done by those that any of these is told to go
+    /// after, unless that comes after another of these itself.
+    ///
+    /// Given several conditions, a later one is only asked if the earlier ones
+    /// said yes. One that cannot be asked, for lack of its
+    /// [`Single`](crate::Single) entity, says no.
+    fn run_if<M, C: IntoSystem<M, bool>>(self, condition: C) -> Systems {
         let mut systems = self.into_systems();
         let (mut gate, is_open) = Node::gate(condition);
-        // It sees what its systems would see: whatever they go after, except
-        // each other, comes before it too.
-        let is_member = |label: &&Label| {
-            let mut nodes = systems.nodes.iter();
-            nodes.any(|node| node.labels.contains(label))
-        };
-        let after = systems.nodes.iter().flat_map(|node| &node.after);
-        gate.after = after.filter(|label| !is_member(label)).cloned().collect();
-        let members = 0..systems.nodes.len();
-        for node in &mut systems.nodes {
-            node.gates.push(Arc::clone(&is_open));
+        let position = systems.nodes.len();
+        for (at, node) in systems.nodes.iter_mut().enumerate() {
+            match &node.opens {
+                Some(earlier) if systems.conditions.contains(&at) => {
+                    gate.gates.push(Arc::clone(earlier));
+                    systems.chained.push((at, position));
+                }
+                _ => {
+                    node.gates.push(Arc::clone(&is_open));
+                    systems.chained.push((position, at));
+                }
+            }
         }
-        let gate_position = members.end;
-        systems
-            .chained
-            .extend(members.map(|member| (gate_position, member)));
         systems.nodes.push(gate);
+        systems.conditions.push(position);
         systems
     }
 }
@@ -230,6 +235,7 @@ where
     Out: SystemOutput,
 {
     fn into_systems(self) -> Systems {
+        const { assert!(F::OBSERVES == 0, "{}", ONLY_OBSERVERS) };
         Systems {
             nodes: vec![Node {
                 labels: vec![Label::of_function::<F>()],
@@ -237,34 +243,8 @@ where
             }],
             chained: Vec::new(),
             parts: vec![Range { start: 0, end: 1 }],
+            conditions: Vec::new(),
         }
-    }
-}
-
-/// Turns what a system returns into whether it failed.
-struct Fallible<S>(S);
-
-// SAFETY: everything but the result is the inner system's.
-unsafe impl<S: System<Out: SystemOutput>> System for Fallible<S> {
-    type Out = ();
-
-    fn name(&self) -> &'static str {
-        self.0.name()
-    }
-
-    fn init(&mut self, world: &mut World, access: &mut SystemAccess) {
-        self.0.init(world, access);
-    }
-
-    unsafe fn run(
-        &mut self,
-        host: Host<'_>,
-        run: Run,
-        first_lane: Lane,
-        deferred: &mut [Deferred],
-    ) -> Result<(), BoxError> {
-        // SAFETY: passed on from the caller.
-        unsafe { self.0.run(host, run, first_lane, deferred) }?.into_result()
     }
 }
 
@@ -310,20 +290,21 @@ impl Node {
             before: Vec::new(),
             after: Vec::new(),
             system: Bound::No(Box::new(system)),
-            is_condition: false,
+            opens: None,
             gates: Vec::new(),
         }
     }
 
     /// A node that asks `condition`, and where to find its latest answer.
-    pub fn gate<M>(condition: impl IntoSystem<M, bool>) -> (Self, Arc<AtomicBool>) {
+    pub fn gate<M, C: IntoSystem<M, bool>>(condition: C) -> (Self, Arc<AtomicBool>) {
+        const { assert!(C::OBSERVES == 0, "{}", ONLY_OBSERVERS) };
         let is_open = Arc::new(AtomicBool::new(false));
         let gate = Gate {
             condition: condition.into_system(),
             is_open: Arc::clone(&is_open),
         };
         let node = Self {
-            is_condition: true,
+            opens: Some(Arc::clone(&is_open)),
             ..Self::new(gate)
         };
         (node, is_open)
@@ -344,6 +325,7 @@ macro_rules! tuple_systems {
                     nodes: Vec::new(),
                     chained: Vec::new(),
                     parts: Vec::new(),
+                    conditions: Vec::new(),
                 };
                 $(all.push(self.$i.into_systems());)*
                 all

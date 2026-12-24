@@ -156,7 +156,7 @@ pub struct SystemAccess {
     whole: Whole,
     non_send: bool,
     commands: usize,
-    triggers: Vec<Trigger>,
+    trigger: Option<Trigger>,
 }
 
 impl SystemAccess {
@@ -170,7 +170,7 @@ impl SystemAccess {
             whole: Whole::None,
             non_send: false,
             commands: 0,
-            triggers: Vec::new(),
+            trigger: None,
         }
     }
 
@@ -219,12 +219,13 @@ impl SystemAccess {
     }
 
     /// Makes the system an observer.
-    pub(crate) fn react_to(&mut self, trigger: Trigger) {
-        self.triggers.push(trigger);
+    pub(crate) const fn react_to(&mut self, trigger: Trigger) {
+        self.trigger = Some(trigger);
     }
 
-    pub(crate) fn triggers(&self) -> &[Trigger] {
-        &self.triggers
+    /// What sets it off, if it is an observer.
+    pub(crate) const fn trigger(&self) -> Option<Trigger> {
+        self.trigger
     }
 
     pub(crate) const fn uses_non_send(&self) -> bool {
@@ -280,7 +281,7 @@ impl SystemAccess {
         }
         self.whole = self.whole.max(other.whole);
         self.non_send |= other.non_send;
-        self.triggers.extend(&other.triggers);
+        self.trigger = self.trigger.or(other.trigger);
         // A nested access counts on from this one.
         self.commands = self.commands.max(other.commands);
     }

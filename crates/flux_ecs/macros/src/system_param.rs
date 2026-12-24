@@ -30,6 +30,7 @@ pub fn derive(input: DeriveInput) -> syn::Result<TokenStream> {
     Ok(quote! {
         // SAFETY: every field declares for itself.
         unsafe impl #impl_generics ::flux_ecs::SystemParam for #name<#(#erased),*> #where_clause {
+            const OBSERVES: usize = 0 #(+ <#params as ::flux_ecs::SystemParam>::OBSERVES)*;
             type State = (#(<#params as ::flux_ecs::SystemParam>::State,)*);
             type Item<'w, 's> = #name<#(#fetched),*>;
 

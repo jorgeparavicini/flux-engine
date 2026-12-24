@@ -4,7 +4,7 @@ use flux_ecs::{
     Added, BoxError, Changed, ChildOf, Commands, Component, Entity, EventReader, EventWriter,
     IntoSystems, Local, MaybeChanged, NonSend, NonSendMut, NonSendResources, ParamSet, Query, Res,
     ResMut, Resource, Schedule, Single, Sources, SystemParam, SystemSet, With, Without, World,
-    propagate,
+    condition, propagate,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
@@ -810,4 +810,99 @@ fn a_reader_in_a_param_set_reads_every_event_once() {
     world.send_event(3_u8);
     schedule(relay).run(&mut world).unwrap();
     assert_eq!(world.resource(), Some(&Counter(4)));
+}
+
+/// Order that is stated from the other side, or through sets, counts too.
+#[test]
+fn a_condition_sees_what_goes_before_its_systems() {
+    #[derive(Debug, PartialEq)]
+    enum Phase {
+        Load,
+        Play,
+    }
+    impl SystemSet for Phase {}
+    fn insert(mut commands: Commands) {
+        commands.insert_resource(Counter(0));
+    }
+    fn count(mut counter: ResMut<Counter>) {
+        counter.0 += 1;
+    }
+    let count_once = |schedule: &mut Schedule| {
+        let mut world = World::new();
+        schedule.run(&mut world).unwrap();
+        assert_eq!(world.resource(), Some(&Counter(1)));
+    };
+    let exists = || condition::resource_exists::<Counter>;
+
+    count_once(schedule(count.run_if(exists())).add(insert.before(count)));
+    let mut sets = schedule(count.in_set(Phase::Play).run_if(exists()));
+    count_once(
+        sets.order_sets(Phase::Load, Phase::Play)
+            .add(insert.in_set(Phase::Load)),
+    );
+    let mut sets = schedule(count.in_set(Phase::Play));
+    count_once(
+        sets.run_set_if(Phase::Play, exists())
+            .order_sets(Phase::Load, Phase::Play)
+            .add(insert.in_set(Phase::Load)),
+    );
+}
+
+#[test]
+fn a_condition_does_not_wait_for_what_comes_after_its_own_systems() {
+    fn yes(counter: Res<Counter>) -> bool {
+        counter.0 == 0
+    }
+    let mut world = World::new();
+    world.insert_resource(Log::default());
+    world.insert_resource(Counter(0));
+    let ends = (one.before(two), three.after(two)).run_if(yes);
+    schedule((ends, two)).run(&mut world).unwrap();
+    let log = world.remove_resource::<Log>().unwrap().0;
+    assert_eq!(log, ["one", "two", "three"]);
+}
+
+#[test]
+fn conditions_are_asked_in_the_order_given() {
+    fn needs_counter(counter: Res<Counter>) -> bool {
+        counter.0 == 0
+    }
+    let guarded = one
+        .run_if(condition::resource_exists::<Counter>)
+        .run_if(needs_counter);
+    let mut schedule = schedule(guarded);
+    let mut world = World::new();
+    world.insert_resource(Log::default());
+    schedule.run(&mut world).unwrap();
+    assert!(world.resource::<Log>().unwrap().0.is_empty());
+    world.insert_resource(Counter(0));
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.resource::<Log>().unwrap().0, ["one"]);
+}
+
+/// The first system stored the id it reserved. If dropping its commands kept
+/// the ids of the stage from being used up, that id would name another entity.
+#[test]
+fn ids_are_used_up_even_if_discarded_commands_panic() {
+    #[derive(Resource, Default)]
+    struct Leaked(Option<Entity>);
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("boom");
+        }
+    }
+    fn fail(mut commands: Commands, mut leaked: ResMut<Leaked>) -> Result<(), &'static str> {
+        leaked.0 = Some(commands.spawn(A(0)).id());
+        let bomb = Bomb;
+        commands.queue(move |_| std::mem::forget(bomb));
+        Err("as planned")
+    }
+    let mut world = World::new();
+    world.insert_resource(Leaked::default());
+    panic_message(|| schedule(fail).run(&mut world).unwrap());
+    let leaked = world.resource::<Leaked>().unwrap().0.unwrap();
+    for _ in 0..3 {
+        assert_ne!(world.spawn(()), leaked);
+    }
 }

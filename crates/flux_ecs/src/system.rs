@@ -3,15 +3,16 @@
 mod function;
 mod param;
 
-pub use function::{IntoSystem, System, SystemOutput};
+pub use function::{Fallible, IntoSystem, System, SystemOutput};
 pub use param::{
     Local, NonSend, NonSendMut, ParamError, ParamSet, Single, Sources, SystemCx, SystemParam,
 };
 
-use crate::access::SystemAccess;
+use crate::access::{Contested, SystemAccess};
 use crate::command::{CommandQueue, Deferred};
 use crate::component::Components;
 use crate::entity::Lane;
+use crate::reaction::Cause;
 use crate::resource::NonSendResources;
 use crate::tick::{Run, Tick};
 use crate::{Entity, World};
@@ -58,8 +59,8 @@ pub enum Host<'w> {
         world: &'w World,
         /// Only present on the thread they belong to.
         non_send: Option<&'w NonSendResources>,
-        /// For observers: the entities concerned.
-        triggered_by: &'w [Entity],
+        /// For observers: what set them off.
+        cause: Cause<'w>,
     },
     Exclusive(&'w mut World),
 }
@@ -86,17 +87,6 @@ impl<Out: 'static> SystemRunner<Out> {
             access,
             last: Tick::ZERO,
         }
-    }
-
-    /// # Panics
-    ///
-    /// If the system has a parameter that only an observer can have.
-    pub fn assert_not_observer(&self) {
-        assert!(
-            self.access.triggers().is_empty(),
-            "system `{}` has an `On` parameter, which only observers can have; add it with `World::observe`",
-            self.name()
-        );
     }
 
     /// The system without what it kept, to prepare it for another world.
@@ -151,6 +141,10 @@ impl<Out: 'static> SystemRunner<Out> {
     }
 }
 
+/// What to say when an observer is used as an ordinary system.
+pub const ONLY_OBSERVERS: &str =
+    "only observers can have an `On` parameter; add this system with `World::observe`";
+
 impl World {
     /// Runs a system once, with fresh state, and applies its commands.
     ///
@@ -173,17 +167,17 @@ impl World {
     /// # Panics
     ///
     /// If parameters of the system conflict, or it uses non-send values.
-    pub fn run_system<M, Out: 'static>(
+    pub fn run_system<M, Out: 'static, S: IntoSystem<M, Out>>(
         &mut self,
-        system: impl IntoSystem<M, Out>,
+        system: S,
     ) -> Result<Out, SystemError> {
+        const { assert!(S::OBSERVES == 0, "{}", ONLY_OBSERVERS) };
         let mut runner = SystemRunner::new(Box::new(system.into_system()), self);
         assert!(
             !runner.access.uses_non_send(),
             "system `{}` uses non-send values, which only a schedule can provide",
             runner.name()
         );
-        runner.assert_not_observer();
         let tick = self.advance(1);
         let lane = Lane {
             index: 0,
@@ -195,7 +189,7 @@ impl World {
             Host::Shared {
                 world: self,
                 non_send: None,
-                triggered_by: &[],
+                cause: Cause::NONE,
             }
         };
         // SAFETY: the world is borrowed mutably, and the host fits.
@@ -209,69 +203,72 @@ impl World {
     /// Applies the commands of systems that ran, in the given order, after
     /// bringing the entities they reserved to life. The commands of those
     /// that failed are thrown away.
+    ///
+    /// Should a command panic, those after it are thrown away too, and the
+    /// entities they were to fill go with them.
     pub(crate) fn settle(&mut self, systems: &mut [(&mut [Deferred], bool)]) {
-        /// Should a command panic, those after it are dropped with this, and
-        /// the entities they were to fill go with them.
-        struct Settling<'w> {
-            world: &'w mut World,
-            queues: std::vec::IntoIter<CommandQueue>,
-            reserved: Vec<Entity>,
-        }
-        impl Drop for Settling<'_> {
-            fn drop(&mut self) {
-                if std::thread::panicking() {
-                    let entities = &mut self.world.structure.entities;
-                    for &entity in &self.reserved {
-                        if entities.is_alive(entity) && entities.location(entity).is_none() {
-                            entities.free(entity);
-                        }
-                    }
-                }
-            }
-        }
-
-        let (queues, reserved) = self.adopt(systems);
-        let mut settling = Settling {
-            world: self,
-            queues: queues.into_iter(),
+        let Adopted {
+            mut queues,
             reserved,
-        };
-        for mut queue in settling.queues.by_ref() {
-            while queue.apply_next(settling.world) {}
-        }
+            discarded,
+        } = self.adopt(systems);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            drop(discarded);
+            for queue in &mut queues {
+                while queue.apply_next(self) {}
+            }
+        }));
+        result.unwrap_or_else(|panic| {
+            self.despawn_unplaced(&reserved);
+            drop(queues);
+            resume_unwind(panic)
+        });
     }
 
-    /// Takes over what systems recorded: brings the entities they reserved to
-    /// life, and returns their commands and those entities. Of systems that
-    /// failed, nothing remains.
-    pub(crate) fn adopt(
-        &mut self,
-        systems: &mut [(&mut [Deferred], bool)],
-    ) -> (Vec<CommandQueue>, Vec<Entity>) {
+    /// Takes over what systems recorded, and brings the entities they reserved
+    /// to life, except those of systems that failed.
+    pub(crate) fn adopt(&mut self, systems: &mut [(&mut [Deferred], bool)]) -> Adopted {
         let lanes = systems
             .iter_mut()
             .flat_map(|(deferred, succeeded)| deferred.iter_mut().map(|lane| (lane, *succeeded)));
-        let (mut taken, mut queues, mut discarded) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut taken, mut failed) = (Vec::new(), Vec::new());
+        let (mut queues, mut discarded) = (Vec::new(), Vec::new());
         for (lane, succeeded) in lanes {
             let first = taken.iter().sum::<usize>();
             taken.push(std::mem::take(&mut lane.reserved));
-            let mut queue = std::mem::take(&mut lane.queue);
+            let queue = std::mem::take(&mut lane.queue);
             if succeeded {
                 queues.push(queue);
             } else {
-                discarded.push(first..first + taken.last().copied().unwrap_or(0));
-                queue.clear();
+                discarded.push(queue);
+                failed.push(first..taken.iter().sum());
             }
         }
         let entities = &mut self.structure.entities;
         let reserved = entities.commit(&taken);
         // A failed system may have stored an id somewhere, so none of its ids
         // may ever name another entity.
-        for &entity in discarded.into_iter().flat_map(|lane| &reserved[lane]) {
+        for &entity in failed.into_iter().flat_map(|lane| &reserved[lane]) {
             entities.free(entity);
         }
-        (queues, reserved)
+        Adopted {
+            queues,
+            reserved,
+            discarded,
+        }
     }
+}
+
+/// What systems recorded, once the world has taken it over.
+pub struct Adopted {
+    /// The commands still to be applied.
+    pub queues: Vec<CommandQueue>,
+    /// The entities those spawned, alive but without components, and dead ones
+    /// of failed systems.
+    pub reserved: Vec<Entity>,
+    /// The commands of failed systems. Dropping them runs user code, so it is
+    /// left to whoever is ready for that.
+    pub discarded: Vec<CommandQueue>,
 }
 
 /// Reports parameters of one system that would alias.
@@ -285,9 +282,13 @@ fn reject_conflicts(
     if let Some(contested) = access.conflict(added) {
         panic!(
             "two parameters of system `{system}` use `{}`, and one of them writes it; \
-             tell them apart with `With` and `Without` of a component that is not `sparse`, \
-             or put them in a `ParamSet`",
-            contested.name(components, resources)
+             {}put them in a `ParamSet`",
+            contested.name(components, resources),
+            match contested {
+                Contested::Component(_) =>
+                    "tell them apart with `With` and `Without` of a component that is not `sparse`, or ",
+                Contested::Resource(_) | Contested::World => "",
+            }
         );
     }
 }

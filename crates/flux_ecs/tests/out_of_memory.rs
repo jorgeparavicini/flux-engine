@@ -1,0 +1,108 @@
+//! Running out of memory in the middle of a structural change, in a program
+//! that turns that into a panic. Storage must not be used half changed, so the
+//! process has to end or the change has to be complete.
+#![feature(alloc_error_hook)]
+#![cfg(all(unix, not(miri)))]
+
+use flux_ecs::{Component, World};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::process::Command;
+
+thread_local! {
+    /// How many allocations succeed before one fails.
+    static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+struct Failing;
+
+// SAFETY: passes everything on to the system's allocator, or fails.
+unsafe impl GlobalAlloc for Failing {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let left = LEFT.get();
+        if left != usize::MAX {
+            // Fails once, so that reporting it works.
+            LEFT.set(left.checked_sub(1).unwrap_or(usize::MAX));
+        }
+        if left == 0 {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: passed on from the caller.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        // SAFETY: passed on from the caller.
+        unsafe { System.dealloc(at, layout) };
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Failing = Failing;
+
+#[derive(Component, PartialEq, Debug)]
+struct Name(String);
+#[derive(Component, PartialEq, Debug)]
+struct Label(String);
+#[derive(Component, PartialEq, Debug)]
+#[component(sparse)]
+struct Mark(String);
+
+const CHILD: &str = "FLUX_ECS_FAIL_AFTER";
+
+/// Changes a world, with one allocation failing, and then uses all of it.
+fn change(fail_after: usize) {
+    std::alloc::set_alloc_error_hook(|_| panic!("out of memory"));
+    let text = || String::from("some text on the heap");
+    let mut world = World::new();
+    let entities: Vec<_> = (0..4)
+        .map(|_| world.spawn((Name(text()), Label(text()))))
+        .collect();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        LEFT.set(fail_after);
+        world.spawn((Name(text()), Label(text())));
+        world.insert(entities[0], Mark(text()));
+        world.take::<Name>(entities[1]);
+        world.remove::<Label>(entities[2]);
+        world.shrink_to_fit();
+        world.spawn((Name(text()), Label(text()), Mark(text())));
+    }));
+    LEFT.set(usize::MAX);
+
+    let mut names = world.query::<&Name>();
+    assert!(names.on(&mut world).iter().all(|name| name.0 == text()));
+    for entity in entities {
+        assert!(
+            world
+                .get::<Label>(entity)
+                .is_none_or(|label| label.0 == text())
+        );
+        world.insert(entity, (Name(text()), Label(text()), Mark(text())));
+    }
+}
+
+#[test]
+fn running_out_of_memory_never_leaves_storage_half_changed() {
+    if let Ok(fail_after) = std::env::var(CHILD) {
+        change(fail_after.parse().unwrap());
+        return;
+    }
+    let mut aborted = 0;
+    for fail_after in 0..60 {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, fail_after.to_string())
+            .output()
+            .unwrap();
+        // A failed check would exit with a code of its own; freeing the wrong
+        // memory ends in `SIGSEGV` or a message from the allocator.
+        let ended_by_us = std::os::unix::process::ExitStatusExt::signal(&output.status) == Some(6)
+            && !String::from_utf8_lossy(&output.stderr).contains("free()");
+        assert!(
+            output.status.success() || ended_by_us,
+            "allocation {fail_after}: {output:?}"
+        );
+        aborted += usize::from(ended_by_us);
+    }
+    assert!(aborted > 0, "some failure hits the middle of a change");
+}

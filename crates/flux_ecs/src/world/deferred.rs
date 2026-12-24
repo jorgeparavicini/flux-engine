@@ -38,7 +38,16 @@ impl<'w> DeferredWorld<'w> {
 
     /// Records changes that apply once the current one is complete.
     pub const fn commands(&mut self) -> Commands<'_, '_> {
-        Commands::allocating(&mut self.0.observers.queue, &mut self.0.structure.entities)
+        let World {
+            observers,
+            structure,
+            ..
+        } = &mut *self.0;
+        Commands::allocating(
+            &mut observers.queue,
+            &mut structure.entities,
+            &mut observers.spawned,
+        )
     }
 }
 

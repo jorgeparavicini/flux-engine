@@ -5,18 +5,20 @@ mod deferred;
 mod reactions;
 
 pub use deferred::DeferredWorld;
+pub use reactions::ObserverId;
 
 use reactions::Observers;
 
 use crate::bundle::{Bundle, BundleId};
 use crate::component::{Component, ComponentId, WritesInPlace};
 use crate::entity::Entity;
+use crate::entity::Tie;
 use crate::event::Events;
 use crate::hash::FastSet;
 use crate::query::{QueryData, QueryFilter, QueryState};
 use crate::relation::{OnTargetDespawn, Relation};
 use crate::resource::{Resource, Resources};
-use crate::structure::{Replaced, Structure};
+use crate::structure::{Incoming, Positions, Structure};
 use crate::tick::{Mut, Run, Stamp, Tick};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -94,8 +96,10 @@ impl World {
     pub fn spawn<B: Bundle>(&mut self, bundle: B) -> Entity {
         let id = self.structure.register_bundle::<B>();
         let entity = self.structure.spawner(id, self.tick).spawn(bundle);
-        self.structure.link(entity, id);
-        self.arrived(id, &[entity], Replaced::default());
+        if self.structure.bundles.info(id).is_reactive {
+            self.structure.link(entity, id);
+            self.reacting(|world| world.arrived(id, &[entity], Positions::NONE));
+        }
         entity
     }
 
@@ -112,7 +116,9 @@ impl World {
             for &entity in &entities {
                 self.structure.link(entity, id);
             }
-            self.arrived(id, &entities, Replaced::default());
+            if !entities.is_empty() {
+                self.reacting(|world| world.arrived(id, &entities, Positions::NONE));
+            }
             entities
         } else {
             self.spawn_all(id, bundles.into_iter())
@@ -158,12 +164,17 @@ impl World {
         if !self.is_alive(entity) {
             return false;
         }
-        if self.structure.entities.ties(entity).target {
-            self.despawn_with_sources(entity);
+        if self.structure.may_react_to_despawn(entity) {
+            self.reacting(|world| {
+                if world.structure.entities.ties(entity).has(Tie::Target) {
+                    world.despawn_with_sources(entity);
+                } else {
+                    world.despawn_one(entity);
+                }
+            });
         } else {
-            self.despawn_one(entity);
+            self.structure.despawn(entity);
         }
-        self.react();
         true
     }
 
@@ -200,6 +211,9 @@ impl World {
     fn despawn_one(&mut self, entity: Entity) {
         for id in self.structure.reacting_to_despawn(entity) {
             self.notify_leaving(id, entity, true);
+        }
+        if self.structure.entities.ties(entity).has(Tie::Observed) {
+            self.forget_observers_of(entity);
         }
         self.structure.despawn(entity);
     }
@@ -239,9 +253,18 @@ impl World {
             return false;
         }
         let id = self.structure.register_bundle::<B>();
-        self.leaving(entity, id, false);
-        let replaced = self.structure.insert(entity, id, bundle, self.tick);
-        self.arrived(id, &[entity], replaced);
+        // Replaced values are dropped with this, at the very end.
+        let mut incoming = Incoming::new(bundle);
+        if self.structure.bundles.info(id).is_reactive {
+            self.reacting(|world| {
+                world.leaving(entity, id, false);
+                let tick = world.tick;
+                world.structure.insert(entity, id, &mut incoming, tick);
+                world.arrived(id, &[entity], incoming.held());
+            });
+        } else {
+            self.structure.insert(entity, id, &mut incoming, self.tick);
+        }
         true
     }
 
@@ -261,9 +284,7 @@ impl World {
             return false;
         }
         let id = self.structure.register_bundle::<B>();
-        self.leaving(entity, id, true);
-        self.structure.remove(entity, id);
-        self.react();
+        self.remove_bundle(entity, id);
         true
     }
 
@@ -272,17 +293,31 @@ impl World {
         let id = self.structure.register::<T>();
         self.structure.find(entity, id)?;
         let bundle = self.structure.register_bundle::<T>();
-        self.leaving(entity, bundle, true);
-        let value = self.structure.take(entity, id, bundle);
-        self.react();
-        value
+        if self.structure.bundles.info(bundle).is_reactive {
+            self.reacting(|world| {
+                world.leaving(entity, bundle, true);
+                world.structure.take(entity, id, bundle)
+            })
+        } else {
+            self.structure.take(entity, id, bundle)
+        }
+    }
+
+    fn remove_bundle(&mut self, entity: Entity, id: BundleId) {
+        if self.structure.bundles.info(id).is_reactive {
+            self.reacting(|world| {
+                world.leaving(entity, id, true);
+                world.structure.remove(entity, id);
+            });
+        } else {
+            self.structure.remove(entity, id);
+        }
     }
 
     fn remove_component(&mut self, entity: Entity, id: ComponentId) {
         let structure = &mut self.structure;
         let bundle = structure.bundles.register_single(id, &structure.components);
-        self.leaving(entity, bundle, true);
-        self.structure.remove(entity, bundle);
+        self.remove_bundle(entity, bundle);
     }
 
     /// `entity`'s `T`, if it has one.

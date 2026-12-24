@@ -3,6 +3,7 @@ use super::{Node, ScheduleError, pool};
 use crate::World;
 use crate::command::Deferred;
 use crate::entity::Lane;
+use crate::reaction::Cause;
 use crate::resource::NonSendResources;
 use crate::system::{Host, SystemError};
 use crate::tick::Tick;
@@ -28,6 +29,23 @@ pub fn run(
     non_send: &NonSendResources,
     single_threaded: bool,
 ) -> Result<(), ScheduleError> {
+    let (mut failures, of_observers) = world
+        .collecting_failures(|world| run_stages(nodes, plan, world, non_send, single_threaded));
+    failures.extend(of_observers);
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(ScheduleError { failures })
+    }
+}
+
+fn run_stages(
+    nodes: &mut [Node],
+    plan: &Plan,
+    world: &mut World,
+    non_send: &NonSendResources,
+    single_threaded: bool,
+) -> Vec<SystemError> {
     let id = world.id();
     let cancelled: Vec<AtomicBool> = nodes.iter().map(|_| AtomicBool::new(false)).collect();
     // SAFETY: `UnsafeCell<T>` has the layout of `T`, and the nodes stay
@@ -63,11 +81,7 @@ pub fn run(
             "a system or command replaced the world under a running schedule"
         );
     }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(ScheduleError { failures })
-    }
+    failures
 }
 
 /// Waiting for the pool on one of its own threads could starve it.
@@ -118,7 +132,7 @@ impl Running<'_> {
         let host = Host::Shared {
             world,
             non_send,
-            triggered_by: &[],
+            cause: Cause::NONE,
         };
         // SAFETY: passed on from the caller; exclusive steps have stages of
         // their own.

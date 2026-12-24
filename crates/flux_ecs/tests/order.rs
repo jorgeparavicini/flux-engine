@@ -31,18 +31,34 @@ struct Behaviour {
     /// Whether it takes `Commands`, and spawns something.
     spawns: bool,
     fails: bool,
+    condition: Option<Condition>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Condition {
+    /// Whether it is given for the system's set rather than the system.
+    for_set: bool,
+    answer: bool,
 }
 
 fn plan() -> impl Strategy<Value = Plan> {
     let cell = || prop::option::of(0..CELLS);
-    let behaviour = (cell(), cell(), any::<bool>(), prop::bool::weighted(0.15)).prop_map(
-        |(writes, reads, spawns, fails)| Behaviour {
+    let condition = (any::<bool>(), prop::bool::weighted(0.7))
+        .prop_map(|(for_set, answer)| Condition { for_set, answer });
+    let behaviour = (
+        cell(),
+        cell(),
+        any::<bool>(),
+        prop::bool::weighted(0.15),
+        prop::option::weighted(0.4, condition),
+    )
+        .prop_map(|(writes, reads, spawns, fails, condition)| Behaviour {
             writes,
             reads,
             spawns,
             fails,
-        },
-    );
+            condition,
+        });
     (
         prop::collection::vec(behaviour, SYSTEMS),
         prop::collection::vec((0..SYSTEMS, 0..SYSTEMS), 0..5),
@@ -76,6 +92,7 @@ struct SpawnedBy(usize);
 struct Nth(usize);
 impl SystemSet for Nth {}
 
+/// By system, and after those by system for their conditions.
 type Reports = std::sync::Arc<Mutex<Vec<Option<Report>>>>;
 
 /// Adds system `n` to the schedule. What it touches has to be in its type, so
@@ -86,8 +103,18 @@ fn add(schedule: &mut Schedule, n: usize, plan: &Plan, reports: &Reports) {
         reads,
         spawns,
         fails,
+        condition,
     } = plan.systems[n].clone();
     let reports = Reports::clone(reports);
+    let asked = Reports::clone(&reports);
+    let answer = condition.is_none_or(|condition| condition.answer);
+    let ask = move |entities: Query<&SpawnedBy>| {
+        asked.lock().unwrap()[SYSTEMS + n] = Some(Report {
+            read: Vec::new(),
+            seen: entities.iter().map(|spawned| spawned.0).collect(),
+        });
+        answer
+    };
     let note = move |read: &[usize], entities: &Query<&SpawnedBy>| -> Result<(), BoxError> {
         reports.lock().unwrap()[n] = Some(Report {
             read: read.to_vec(),
@@ -108,6 +135,10 @@ fn add(schedule: &mut Schedule, n: usize, plan: &Plan, reports: &Reports) {
         }
         systems
     };
+    let is_for_set = condition.map(|condition| condition.for_set);
+    if is_for_set == Some(true) {
+        schedule.run_set_if(Nth(n), ask.clone());
+    }
 
     macro_rules! with_cells {
         ($(($w:tt, $r:tt))*) => {
@@ -135,7 +166,12 @@ fn add(schedule: &mut Schedule, n: usize, plan: &Plan, reports: &Reports) {
             }
         };
     }
-    schedule.add(with_cells!((0, 1)(0, 2)(1, 0)(1, 2)(2, 0)(2, 1)));
+    let systems = with_cells!((0, 1)(0, 2)(1, 0)(1, 2)(2, 0)(2, 1));
+    schedule.add(if is_for_set == Some(false) {
+        systems.run_if(ask)
+    } else {
+        systems
+    });
 }
 
 /// What a system touches once the combinations without a closure of their own
@@ -174,16 +210,42 @@ fn check(plan: &Plan, reports: &[Option<Report>], left: &BTreeSet<usize>) {
     let position = |n: usize| sequence.iter().position(|&at| at == n).unwrap();
     let is_ordered = |a: usize, b: usize| plan.order.contains(&(a, b));
 
-    // Whatever was told to go after a failure does not run; all else does.
+    // Whatever was told to go after a failure does not run, nor does a system
+    // whose condition says no; all else does.
     let mut cancelled = [false; SYSTEMS];
     let mut ran = [false; SYSTEMS];
     for &n in &sequence {
-        ran[n] = !(0..SYSTEMS).any(|first| is_ordered(first, n) && cancelled[first]);
-        cancelled[n] = !ran[n] || plan.systems[n].fails;
+        let condition = plan.systems[n].condition;
+        assert_eq!(
+            reports[SYSTEMS + n].is_some(),
+            condition.is_some(),
+            "whether {n} was asked"
+        );
+        cancelled[n] = (0..SYSTEMS).any(|first| is_ordered(first, n) && cancelled[first]);
+        ran[n] = !cancelled[n] && condition.is_none_or(|condition| condition.answer);
+        cancelled[n] |= ran[n] && plan.systems[n].fails;
         assert_eq!(reports[n].is_some(), ran[n], "whether {n} ran");
     }
 
-    for (n, report) in reports.iter().enumerate() {
+    // A condition sees what its system was told to go after, and nothing that
+    // comes later than the system.
+    for (n, report) in reports[SYSTEMS..].iter().enumerate() {
+        let Some(report) = report else { continue };
+        for spawner in (0..SYSTEMS).filter(|&s| plan.systems[s].spawns) {
+            let took_effect = ran[spawner] && !plan.systems[spawner].fails;
+            let sees = report.seen.contains(&spawner);
+            assert!(
+                !is_ordered(spawner, n) || sees == took_effect,
+                "asked {n} too early"
+            );
+            assert!(
+                !sees || position(spawner) < position(n),
+                "asked {n} too late"
+            );
+        }
+    }
+
+    for (n, report) in reports[..SYSTEMS].iter().enumerate() {
         let Some(report) = report else { continue };
         // Of systems that conflict, the earlier goes first: a reader finds
         // exactly what earlier writers wrote.
@@ -227,7 +289,7 @@ proptest! {
             world.insert_resource(Cell::<0>(Vec::new()));
             world.insert_resource(Cell::<1>(Vec::new()));
             world.insert_resource(Cell::<2>(Vec::new()));
-            let reports = Reports::new(Mutex::new(vec![None; SYSTEMS]));
+            let reports = Reports::new(Mutex::new(vec![None; 2 * SYSTEMS]));
             let mut schedule = Schedule::new();
             schedule.single_threaded(single_threaded);
             for n in 0..SYSTEMS {

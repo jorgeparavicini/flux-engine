@@ -1,8 +1,8 @@
 //! What happens around structural changes: destructors, hooks, relations.
 
 use flux_ecs::{
-    Add, Bundle, ChildOf, Commands, Component, DeferredWorld, Entity, On, Query, Remove, ResMut,
-    Resource, World,
+    Add, Bundle, ChildOf, Commands, Component, DeferredWorld, Discard, Entity, Insert, On, Query,
+    Remove, Res, ResMut, Resource, Schedule, Signal, World,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -120,12 +120,12 @@ fn a_rejected_bundle_leaves_no_trace() {
     struct A(#[expect(dead_code, reason = "only stored")] u8);
 
     let mut world = World::new();
-    let victim = world.spawn(A(1));
+    let victim = world.spawn(());
     let result = catch_unwind(AssertUnwindSafe(|| world.spawn((A(1), A(2)))));
     let message = *result.unwrap_err().downcast::<String>().unwrap();
     assert!(message.contains("twice"), "{message}");
     assert_eq!(world.len(), 1);
-    assert!(world.has::<A>(victim));
+    assert!(!world.has::<A>(victim) && world.insert(victim, A(1)));
 }
 
 #[test]
@@ -359,6 +359,191 @@ fn observers_react_to_components_that_know_nothing_of_them() {
     assert_eq!(draught.on(&mut world).count(), 2);
 }
 
+#[derive(PartialEq, Debug)]
+struct Hit(u32);
+impl Signal for Hit {}
+#[derive(Component, PartialEq, Debug)]
+struct Health(u32);
+
+#[test]
+fn signals_reach_those_who_observe_them() {
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Heard(Vec<(Option<Entity>, u32)>);
+    let mut world = World::new();
+    world.insert_resource(Heard::default());
+    let (tree, stone) = (world.spawn(Health(10)), world.spawn(Health(10)));
+
+    let everywhere = world.observe(|on: On<Hit>, mut heard: ResMut<Heard>| {
+        heard.0.push((on.target(), on.signal().0));
+    });
+    let at_tree = world
+        .observe_at(
+            tree,
+            |on: On<Hit>, mut healths: Query<&mut Health>, mut commands: Commands| {
+                let health = healths.get_mut(on.entities()[0]).unwrap();
+                health.0 = health.0.saturating_sub(on.signal().0);
+                if health.0 == 0 {
+                    commands.entity(on.entities()[0]).despawn();
+                }
+            },
+        )
+        .unwrap();
+
+    assert!(world.signal_at(tree, Hit(3)) && world.signal_at(stone, Hit(4)));
+    world.signal(Hit(5));
+    assert_eq!(world.get(tree), Some(&Health(7)));
+    assert_eq!(world.get(stone), Some(&Health(10)), "nobody watches it");
+    let heard = [(Some(tree), 3), (Some(stone), 4), (None, 5)];
+    assert_eq!(world.resource::<Heard>().unwrap().0, heard);
+
+    assert!(world.unobserve(everywhere) && !world.unobserve(everywhere));
+    world
+        .run_system(move |mut commands: Commands| commands.entity(tree).signal(Hit(7)).id())
+        .unwrap();
+    assert!(!world.is_alive(tree) && !world.signal_at(tree, Hit(1)));
+    assert!(!world.unobserve(at_tree), "it went with the tree");
+    assert_eq!(world.resource::<Heard>().unwrap().0.len(), 3);
+    assert_eq!(world.observe_at(tree, |_: On<Hit>| {}), None);
+}
+
+#[test]
+fn an_entity_can_be_observed_by_itself() {
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Lost(u32);
+    let mut world = World::new();
+    world.insert_resource(Lost::default());
+    let entities = world.spawn_batch((0..3).map(Health));
+    let on_loss = |_: On<Remove, Health>, mut lost: ResMut<Lost>| lost.0 += 1;
+    world.observe_at(entities[1], on_loss).unwrap();
+    world.remove::<Health>(entities[0]);
+    assert_eq!(world.resource(), Some(&Lost(0)));
+    world.despawn(entities[1]);
+    // Whoever gets its place in storage is somebody else.
+    let next = world.spawn(Health(0));
+    world.despawn(next);
+    assert_eq!(world.resource(), Some(&Lost(1)));
+}
+
+#[test]
+fn a_failing_observer_is_reported_by_the_schedule_and_stays() {
+    let mut world = World::new();
+    world.observe(|_: On<Add, Health>, _: Res<Missing>| {});
+    world.observe(|on: On<Add, Health>| -> Result<(), &str> {
+        if on.entities().len() > 1 {
+            Err("too many")
+        } else {
+            Ok(())
+        }
+    });
+    #[derive(Resource)]
+    struct Missing;
+
+    let mut schedule = Schedule::new();
+    schedule.add(|world: &mut World| {
+        world.spawn_batch((0..2).map(Health));
+    });
+    for _ in 0..2 {
+        let error = schedule.run(&mut world).unwrap_err();
+        assert_eq!(error.failures.len(), 2, "{error}");
+        assert!(error.failures[1].to_string().contains("too many"));
+    }
+    // Without a schedule there is nobody to tell.
+    let spawn = AssertUnwindSafe(|| world.spawn(Health(0)));
+    assert!(catch_unwind(spawn).is_err());
+    world.insert_resource(Missing);
+    world.spawn(Health(0));
+}
+
+#[test]
+fn a_panicking_reaction_leaves_nothing_behind() {
+    #[derive(Resource, Default)]
+    struct Leaked(Option<Entity>);
+    #[derive(Component)]
+    #[component(on_add = spawn_more)]
+    struct Fragile;
+    fn spawn_more(world: &mut DeferredWorld<'_>, _: &[Entity]) {
+        let mut commands = world.commands();
+        commands.queue(|_| panic!("boom"));
+        commands.spawn(Health(1));
+    }
+
+    let mut world = World::new();
+    world.insert_resource(Leaked::default());
+    let result = catch_unwind(AssertUnwindSafe(|| world.spawn(Fragile)));
+    assert!(result.is_err());
+    assert_eq!(
+        world.len(),
+        1,
+        "only what was asked for, not what the hook spawned"
+    );
+
+    world.observe(
+        |_: On<Add, Health>, mut commands: Commands, mut leaked: ResMut<Leaked>| {
+            if leaked.0.is_none() {
+                leaked.0 = Some(commands.spawn(()).id());
+                panic!("boom");
+            }
+        },
+    );
+    let result = catch_unwind(AssertUnwindSafe(|| world.spawn(Health(1))));
+    assert!(result.is_err());
+    let leaked = world.resource::<Leaked>().unwrap().0.unwrap();
+    assert!(!world.is_alive(leaked));
+    for _ in 0..3 {
+        assert_ne!(world.spawn(()), leaked, "the id is used up");
+    }
+    let count = world.len();
+    world.spawn(Health(1));
+    assert_eq!(
+        world.len(),
+        count + 1,
+        "the observer is still there, and content"
+    );
+}
+
+#[test]
+fn a_replaced_value_that_panics_does_not_keep_others_from_hearing() {
+    #[derive(Component)]
+    struct Bomb(bool);
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            assert!(!self.0, "boom");
+        }
+    }
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Heard(i32);
+
+    let mut world = World::new();
+    world.insert_resource(Heard::default());
+    world.observe(|_: On<Insert, Bomb>, mut heard: ResMut<Heard>| heard.0 += 1);
+    world.observe(|_: On<Discard, Bomb>, mut heard: ResMut<Heard>| heard.0 -= 1);
+    let entity = world.spawn(Bomb(true));
+    let result = catch_unwind(AssertUnwindSafe(|| world.insert(entity, Bomb(false))));
+    assert!(result.is_err());
+    assert_eq!(
+        world.resource(),
+        Some(&Heard(1)),
+        "one value, one insertion"
+    );
+}
+
+#[test]
+fn many_short_reactions_are_no_endless_loop() {
+    #[derive(Component)]
+    #[component(on_add = add_health)]
+    struct Unit;
+    fn add_health(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
+        for &entity in entities {
+            world.commands().entity(entity).insert(Health(1));
+        }
+    }
+    let count = if cfg!(miri) { 100 } else { 1_100_000 };
+    let mut world = World::new();
+    world.spawn_batch((0..count).map(|_| Unit));
+    let mut healths = world.query::<&Health>();
+    assert_eq!(healths.on(&mut world).count(), count);
+}
+
 #[test]
 fn long_chains_of_reactions_are_fine() {
     /// Despawning a segment despawns the next.
@@ -385,8 +570,6 @@ fn what_follows_from_a_command_comes_before_the_next_command() {
     #[derive(Component)]
     #[component(on_add = default_health)]
     struct Unit;
-    #[derive(Component, PartialEq, Debug)]
-    struct Health(u32);
     fn default_health(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
         world.commands().entity(entities[0]).insert(Health(100));
     }

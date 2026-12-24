@@ -5,6 +5,7 @@ use crate::command::{Commands, Deferred};
 use crate::component::ComponentId;
 use crate::entity::{Entity, Lane};
 use crate::query::{PreparedQuery, Query, QueryData, QueryFilter, SingleError, prepare};
+use crate::reaction::Cause;
 use crate::relation::{Links, Relation};
 use crate::resource::{NonSendResources, Res, ResMut, Resource, ResourceId};
 use crate::tick::{Mut, Run, Stamp};
@@ -27,6 +28,9 @@ use std::ops::{Deref, DerefMut};
     note = "parameters are `Query`, `Single`, `Res`, `ResMut`, `Commands`, `EventReader`, `EventWriter`, `Local`, `Sources`, `NonSend`, `NonSendMut`, `ParamSet`, `Option`s of those that may be missing, tuples, and structs with `#[derive(SystemParam)]`"
 )]
 pub unsafe trait SystemParam: Sized {
+    /// How many [`On`](crate::On)s this contains. A system with one is an
+    /// observer.
+    const OBSERVES: usize = 0;
     /// Kept by the system between runs.
     type State: Send + Sync + 'static;
     /// What the system receives.
@@ -54,7 +58,7 @@ pub unsafe trait SystemParam: Sized {
 pub struct SystemCx<'w, 's> {
     pub(crate) world: &'w World,
     pub(super) non_send: Option<&'w NonSendResources>,
-    pub(crate) triggered_by: &'w [Entity],
+    pub(crate) cause: Cause<'w>,
     pub(crate) run: Run,
     pub(super) first_lane: Lane,
     /// One per `Commands`; each is only borrowed by its own.
@@ -462,6 +466,7 @@ macro_rules! tuple_param {
         // SAFETY: every element declares for itself.
         #[allow(unused_variables, clippy::unused_unit, reason = "the empty tuple")]
         unsafe impl<$($p: SystemParam),*> SystemParam for ($($p,)*) {
+            const OBSERVES: usize = 0 $(+ $p::OBSERVES)*;
             type State = ($($p::State,)*);
             type Item<'w, 's> = ($($p::Item<'w, 's>,)*);
 
@@ -507,6 +512,7 @@ macro_rules! param_set {
         // SAFETY: every element declares for itself. They are not checked
         // against each other, because only one is fetched at a time.
         unsafe impl<$($p: SystemParam),*> SystemParam for ParamSet<'_, '_, ($($p,)*)> {
+            const OBSERVES: usize = 0 $(+ $p::OBSERVES)*;
             type State = ($($p::State,)*);
             type Item<'w, 's> = ParamSet<'w, 's, ($($p,)*)>;
 
