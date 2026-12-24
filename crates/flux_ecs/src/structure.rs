@@ -10,13 +10,12 @@ use crate::Entity;
 use crate::bundle::{Bundle, BundleId, BundleInfo, Bundles, Visitor};
 use crate::component::{Component, ComponentId, Components, Home};
 use crate::entity::{Entities, Location, TableId, Ties};
-use crate::hash::FastMap;
+use crate::hash::RecentMap;
 use crate::reaction::Lifecycle;
 use crate::relation::{Links, RelationKind};
 use crate::requirement::Value;
-use crate::storage::{AbortOnUnwind, Column, Flags, SparseSet, Table, Tables};
+use crate::storage::{AbortOnUnwind, Column, Flags, Place, SparseSet, Table, Tables};
 use crate::tick::Tick;
-use std::alloc::Layout;
 use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::ptr::NonNull;
@@ -28,43 +27,30 @@ pub struct Structure {
     pub(crate) entities: Entities,
     pub(crate) tables: Tables,
     /// By component id; `None` for components kept elsewhere.
-    sparse: Vec<Option<SparseSet>>,
+    sets: Vec<Option<SparseSet>>,
     /// The components kept in sparse sets.
-    sparse_ids: Vec<ComponentId>,
+    set_ids: Vec<ComponentId>,
     /// Those of them where something reacts when a component leaves.
     reacting_sets: Ties,
     /// Whether something reacts when a flag leaves.
     has_reacting_flags: bool,
-    /// Stands in for the column of a flag that nobody in a table has.
-    no_flags: NoFlags,
     relations: Vec<RelationIndex>,
     pub(crate) bundles: Bundles,
     inserts: Plans<InsertPlan>,
     removals: Plans<RemovePlan>,
 }
 
-struct NoFlags(Column);
-
-impl Default for NoFlags {
-    fn default() -> Self {
-        Self(Column::without_values(Layout::new::<()>()))
-    }
-}
-
 /// One plan per table and bundle, made when first needed.
 struct Plans<P> {
     list: Vec<P>,
-    by_key: FastMap<(TableId, BundleId), usize>,
-    /// The last answer: structural changes tend to come in rows of the same.
-    recent: Option<((TableId, BundleId), usize)>,
+    by_key: RecentMap<(TableId, BundleId), usize>,
 }
 
 impl<P> Default for Plans<P> {
     fn default() -> Self {
         Self {
             list: Vec::new(),
-            by_key: FastMap::default(),
-            recent: None,
+            by_key: RecentMap::default(),
         }
     }
 }
@@ -72,15 +58,7 @@ impl<P> Default for Plans<P> {
 impl<P> Plans<P> {
     #[inline]
     fn find(&mut self, table: TableId, bundle: BundleId) -> Option<usize> {
-        let key = (table, bundle);
-        match self.recent {
-            Some((recent, plan)) if recent == key => Some(plan),
-            _ => {
-                let plan = *self.by_key.get(&key)?;
-                self.recent = Some((key, plan));
-                Some(plan)
-            }
-        }
+        self.by_key.get((table, bundle))
     }
 
     fn add(&mut self, table: TableId, bundle: BundleId, plan: P) -> usize {
@@ -121,7 +99,7 @@ enum Field {
     /// A column that already holds a value.
     Replace(usize),
     /// A sparse set, where only the entity itself tells if it had a value.
-    Sparse(ComponentId),
+    Set(ComponentId),
     /// A flag of the table, with the same reservation.
     Flag(ComponentId),
 }
@@ -205,6 +183,26 @@ impl<B: Bundle> Drop for Incoming<B> {
     }
 }
 
+/// A bundle on its way to an entity that exists.
+///
+/// It knows where the entity is. That stays true until it is
+/// [inserted](Structure::insert), because all that may run in between are hooks
+/// and observers, which cannot move anything.
+pub struct Insertion<B: Bundle> {
+    incoming: Incoming<B>,
+    bundle: BundleId,
+    entity: Entity,
+    location: Option<Location>,
+    ties: Ties,
+}
+
+impl<B: Bundle> Insertion<B> {
+    /// See [`Incoming::held`].
+    pub const fn held(&self) -> Positions {
+        self.incoming.held()
+    }
+}
+
 impl Structure {
     /// `T`'s id, with the storage it needs in place.
     pub(crate) fn register<T: Component>(&mut self) -> ComponentId {
@@ -235,24 +233,24 @@ impl Structure {
 
     #[inline]
     fn prepare_storage(&mut self) {
-        if self.sparse.len() < self.components.len() {
+        if self.sets.len() < self.components.len() {
             self.prepare_new_storage();
         }
     }
 
     #[cold]
     fn prepare_new_storage(&mut self) {
-        for id in self.components.ids().skip(self.sparse.len()) {
+        for id in self.components.ids().skip(self.sets.len()) {
             let info = self.components.info(id);
-            let is_sparse = info.home == Home::Set;
-            let set = is_sparse.then(|| SparseSet::new(Table::new([id].into(), &self.components)));
+            let has_set = info.home == Home::Set;
+            let set = has_set.then(|| SparseSet::new(Table::new([id].into(), &self.components)));
             // Running out of memory must not leave anything listed twice.
-            self.sparse.reserve(1);
-            self.sparse_ids.reserve(1);
+            self.sets.reserve(1);
+            self.set_ids.reserve(1);
             self.relations.reserve(1);
-            self.sparse.push(set);
-            if is_sparse {
-                self.sparse_ids.push(id);
+            self.sets.push(set);
+            if has_set {
+                self.set_ids.push(id);
             }
             if let Some(kind) = info.relation {
                 self.relations.push(RelationIndex {
@@ -267,26 +265,21 @@ impl Structure {
 
     pub(crate) fn shrink_to_fit(&mut self) {
         self.tables.iter_mut().for_each(Table::shrink_to_fit);
-        let sets = self.sparse.iter_mut().flatten();
+        let sets = self.sets.iter_mut().flatten();
         sets.for_each(SparseSet::shrink_to_fit);
     }
 
     #[must_use]
-    pub(crate) fn sparse(&self, id: ComponentId) -> Option<&SparseSet> {
-        self.sparse[id.index()].as_ref()
-    }
-
-    /// The column to use for a flag that nobody in a table has.
-    pub(crate) const fn no_flags(&self) -> &Column {
-        &self.no_flags.0
+    pub(crate) fn set(&self, id: ComponentId) -> Option<&SparseSet> {
+        self.sets[id.index()].as_ref()
     }
 
     /// The components in sparse sets that `entity` has.
-    pub(crate) fn sparse_of(&self, entity: Entity) -> impl Iterator<Item = ComponentId> {
+    pub(crate) fn sets_of(&self, entity: Entity) -> impl Iterator<Item = ComponentId> {
         let is_alive = self.entities.is_alive(entity);
         let ties = is_alive.then(|| self.entities.ties(entity));
-        sets_among(&self.sparse_ids, ties.unwrap_or_default())
-            .filter(move |&id| self.sparse(id).is_some_and(|set| set.row(entity).is_some()))
+        sets_among(&self.set_ids, ties.unwrap_or_default())
+            .filter(move |&id| self.set(id).is_some_and(|set| set.row(entity).is_some()))
     }
 
     /// Whether there may be more to despawning an entity than taking it out of
@@ -294,11 +287,11 @@ impl Structure {
     #[inline]
     #[must_use]
     pub(crate) fn may_react_to_despawn(&self, location: Option<Location>, ties: Ties) -> bool {
-        ties.meet(Ties::TARGET.and(Ties::OBSERVED).and(self.reacting_sets))
+        ties.intersects(Ties::TARGET.union(Ties::OBSERVED).union(self.reacting_sets))
             || location.is_some_and(|at| {
                 let table = self.tables.get(at.table);
                 !table.reacting_to_leaving().is_empty()
-                    || (self.has_reacting_flags && !table.flags.is_empty())
+                    || (self.has_reacting_flags && !table.flags().is_empty())
             })
     }
 
@@ -323,10 +316,10 @@ impl Structure {
         let reacts = |id: ComponentId| self.components.info(id).reactions.on_leaving();
         let is_flag = |&id: &ComponentId| self.components.info(id).home == Home::Flag;
         self.has_reacting_flags = self.components.ids().filter(is_flag).any(reacts);
-        let sets = self.sparse_ids.iter().enumerate();
+        let sets = self.set_ids.iter().enumerate();
         self.reacting_sets = sets
             .filter(|(_, id)| reacts(**id))
-            .fold(Ties::NONE, |ties, (n, _)| ties.and(Ties::set(n)));
+            .fold(Ties::NONE, |ties, (n, _)| ties.union(Ties::of_set(n)));
     }
 
     #[must_use]
@@ -341,20 +334,29 @@ impl Structure {
         Some(&index.links)
     }
 
-    /// The column and row that hold `entity`'s value of component `id`.
+    /// Where `entity`'s value of component `id` is.
     #[inline]
     #[must_use]
-    pub(crate) fn find(&self, entity: Entity, id: ComponentId) -> Option<(&Column, usize)> {
+    pub(crate) fn find(&self, entity: Entity, id: ComponentId) -> Option<Place<'_>> {
         let location = self.entities.location(entity)?;
         let (table, row) = (self.tables.get(location.table), location.row as usize);
-        if let Some(column) = table.column_index(id) {
-            return Some((table.column(column), row));
-        }
-        if let Some(Some(set)) = self.sparse.get(id.index()) {
-            return Some((set.table().column(0), set.row(entity)?));
-        }
-        let flags = table.flags.get(id).filter(|flags| flags.has(row))?;
-        Some((flags.column(), row))
+        let (column, row) = match self.components.info(id).home {
+            Home::Table => (table.column(table.column_index(id)?), row),
+            Home::Set => {
+                let set = self.set(id)?;
+                (set.table().column(0), set.row(entity)?)
+            }
+            Home::Flag => {
+                let flags = table.flags().get(id).filter(|flags| flags.has(row))?;
+                return Some(Place {
+                    value: self.components.info(id).layout.dangling_ptr().as_ptr(),
+                    row,
+                    changes: flags.history().changes(),
+                });
+            }
+        };
+        // SAFETY: the row exists.
+        Some(unsafe { column.place(row) })
     }
 
     /// The components of a live entity.
@@ -362,12 +364,14 @@ impl Structure {
         let location = self.entities.location(entity);
         let at = location.map(|at| (self.tables.get(at.table), at.row as usize));
         let in_table = at.map_or(&[][..], |(table, _)| table.components());
-        let flags = at.into_iter().flat_map(|(table, row)| table.flags.of(row));
+        let flags = at
+            .into_iter()
+            .flat_map(|(table, row)| table.flags().of(row));
         let flags = flags.map(Flags::id);
         in_table
             .iter()
             .copied()
-            .chain(self.sparse_of(entity))
+            .chain(self.sets_of(entity))
             .chain(flags)
     }
 
@@ -390,16 +394,16 @@ impl Structure {
 
         let (before, after) = (self.tables.get(from), self.tables.get(to));
         let field = |id| match (home(id), after.column_index(id)) {
-            (Home::Set, _) => Field::Sparse(id),
+            (Home::Set, _) => Field::Set(id),
             (Home::Flag, _) => Field::Flag(id),
             (Home::Table, Some(column)) if before.has(id) => Field::Replace(column),
             (Home::Table, Some(column)) => Field::New(column),
             (Home::Table, None) => unreachable!("it is among the target's components"),
         };
         let defaults = required.clone().map(field).enumerate();
-        let sets = self.sparse_ids.iter().enumerate();
+        let sets = self.set_ids.iter().enumerate();
         let sets = sets.filter(|(_, set)| all().any(|id| id == **set));
-        let sets = sets.fold(Ties::NONE, |ties, (n, _)| ties.and(Ties::set(n)));
+        let sets = sets.fold(Ties::NONE, |ties, (n, _)| ties.union(Ties::of_set(n)));
         let plan = InsertPlan {
             to,
             kept: shared_columns(before, after),
@@ -443,7 +447,7 @@ impl Structure {
         Spawner {
             entities: &mut self.entities,
             table: self.tables.get_mut(plan.to),
-            sparse: &mut self.sparse,
+            sets: &mut self.sets,
             components: &self.components,
             info: self.bundles.info(id),
             plan,
@@ -451,15 +455,16 @@ impl Structure {
         }
     }
 
-    /// Adds the components to `bundle`, whose id is `id`, that it requires and
-    /// `entity` lacks. This runs user code, so it comes before anything else.
-    pub(crate) fn complete<B: Bundle>(
+    /// Prepares to insert `bundle`, whose id is `id`, into `entity`, along with
+    /// the components that it requires and the entity lacks. `None` if the
+    /// entity is dead. This runs user code, so it comes before anything else.
+    pub(crate) fn prepare<B: Bundle>(
         &mut self,
         entity: Entity,
-        location: Option<Location>,
         id: BundleId,
         bundle: B,
-    ) -> Incoming<B> {
+    ) -> Option<Insertion<B>> {
+        let (location, ties) = self.entities.whereabouts(entity)?;
         let mut incoming = Incoming::new(bundle);
         if !self.bundles.info(id).required.is_empty() {
             let from = location.map_or(TableId::EMPTY, |location| location.table);
@@ -470,20 +475,29 @@ impl Structure {
                     self.find(entity, id).is_some()
                 });
         }
-        incoming
+        Some(Insertion {
+            incoming,
+            bundle: id,
+            entity,
+            location,
+            ties,
+        })
     }
 
-    /// Swaps `incoming`, whose id is `id`, into `entity`, which is alive and has
-    /// this location and these ties. An entity without a location gets one. Returns the components it received
-    /// because others require them.
+    /// Swaps a bundle into its entity. One without a location gets one. Returns
+    /// the components it received because others require them.
     pub(crate) fn insert<B: Bundle>(
         &mut self,
-        entity: Entity,
-        (location, ties): (Option<Location>, Ties),
-        id: BundleId,
-        incoming: &mut Incoming<B>,
+        insertion: &mut Insertion<B>,
         tick: Tick,
     ) -> Vec<ComponentId> {
+        let Insertion {
+            ref mut incoming,
+            bundle: id,
+            entity,
+            location,
+            ties,
+        } = *insertion;
         debug_assert_eq!(location, self.entities.location(entity), "it has moved");
         let from = location.map_or(TableId::EMPTY, |location| location.table);
         let plan = self.insert_plan(from, id);
@@ -522,7 +536,7 @@ impl Structure {
             row,
             tick,
             table: self.tables.get_mut(plan.to),
-            sparse: &mut self.sparse,
+            sets: &mut self.sets,
             fields: &plan.fields,
             position: 0,
             replaced: Positions::NONE,
@@ -538,7 +552,7 @@ impl Structure {
             None => Vec::new(),
         };
         guard.disarm();
-        if ties.and(plan.sets) != ties {
+        if ties.union(plan.sets) != ties {
             self.entities.tie(entity, plan.sets);
         }
         self.link(entity, id);
@@ -569,10 +583,9 @@ impl Structure {
     #[must_use]
     pub(crate) fn target_of(&self, entity: Entity, id: ComponentId) -> Option<Entity> {
         let kind = self.components.info(id).relation?;
-        let (column, row) = self.find(entity, id)?;
-        // SAFETY: the row exists and the column holds the relation `kind`
-        // describes.
-        Some(unsafe { kind.target(column.ptr(row)) })
+        let place = self.find(entity, id)?;
+        // SAFETY: it holds the relation that `kind` describes.
+        Some(unsafe { kind.target(place.value) })
     }
 
     /// Brings the links of `entity` up to date with the relations in bundle
@@ -591,15 +604,20 @@ impl Structure {
         }
     }
 
-    /// Removes the components of bundle `id` that `entity`, at `location`, has, and drops
-    /// their values last.
-    pub(crate) fn remove(&mut self, entity: Entity, location: Location, id: BundleId, now: Tick) {
-        debug_assert_eq!(Some(location), self.entities.location(entity), "it moved");
+    /// Removes the components of bundle `id` that `entity` has, and drops
+    /// their values last. Returns false if the entity is dead.
+    pub(crate) fn remove(&mut self, entity: Entity, id: BundleId, now: Tick) -> bool {
+        let Some((location, _)) = self.entities.whereabouts(entity) else {
+            return false;
+        };
+        let Some(location) = location else {
+            return true;
+        };
         let from = location.table;
-        let table = self.tables.get_mut(from);
-        for &id in &self.bundles.info(id).components {
+        let flags = self.tables.get_mut(from).flags_mut();
+        for &id in &self.bundles.info(id).flags {
             // First, so that they are not taken along.
-            table.flags.clear(id, location.row as usize);
+            flags.clear(id, location.row as usize);
         }
         let plan = self.bundles.info(id).is_in_tables;
         let plan = plan.then(|| self.remove_plan(from, id));
@@ -620,16 +638,15 @@ impl Structure {
                 );
             }
         }
-        for &relation in &self.bundles.info(id).relations {
+        let info = self.bundles.info(id);
+        for &relation in &info.relations {
             unlink(&mut self.relations, relation, entity, now);
         }
-        let ids = &self.bundles.info(id).components;
-        let mut left_sparse = 0_u128;
-        for (position, id) in ids.iter().enumerate() {
-            if let Some(set) = &mut self.sparse[id.index()]
-                && set.detach(entity)
-            {
-                left_sparse |= 1 << position;
+        let mut left = Positions::NONE;
+        for (position, id) in info.sets.iter().enumerate() {
+            let set = self.sets[id.index()].as_mut();
+            if set.expect("it is kept in a set").detach(entity) {
+                left.insert(position);
             }
         }
 
@@ -640,13 +657,14 @@ impl Structure {
                 unsafe { self.tables.get(from).drop_detached(column) };
             }
         }
-        for (position, id) in ids.iter().enumerate() {
-            if left_sparse & (1 << position) != 0 {
-                let set = self.sparse[id.index()].as_ref().expect("detached above");
+        for (position, id) in info.sets.iter().enumerate() {
+            if left.contains(position) {
+                let set = self.set(*id).expect("detached above");
                 // SAFETY: a row was detached from this set above.
                 unsafe { set.table().drop_detached(0) };
             }
         }
+        true
     }
 
     /// Takes `T`, whose id is `id` and whose bundle is `bundle`, off `entity`.
@@ -658,36 +676,40 @@ impl Structure {
         now: Tick,
     ) -> Option<T> {
         let location = self.entities.location(entity)?;
-        let plan =
-            (Home::of::<T>() == Home::Table).then(|| self.remove_plan(location.table, bundle));
-        let (column, row) = self.find(entity, id)?;
+        let home = Home::of::<T>();
+        let plan = (home == Home::Table).then(|| self.remove_plan(location.table, bundle));
+        let place = self.find(entity, id)?;
         // Until the row is gone, the value exists twice.
         let guard = AbortOnUnwind::arm();
-        // SAFETY: the row exists and the column holds `T`s. The value left
+        // SAFETY: it holds a `T`. If there is anything to the value, the one left
         // behind ends up past the last row, where nobody drops it.
-        let value = unsafe { column.ptr(row).cast::<T>().read() };
+        let value = unsafe { place.value.cast::<T>().read() };
         unlink(&mut self.relations, id, entity, now);
-        let Some(plan) = plan else {
-            match &mut self.sparse[id.index()] {
-                Some(set) => set.detach(entity),
-                None => self.tables.get_mut(location.table).flags.clear(id, row),
-            };
-            guard.disarm();
-            return Some(value);
-        };
-        let plan = &self.removals.list[plan];
-        let (source, target) = self.tables.get_two(location.table, plan.to);
-        // SAFETY: as in `remove`; `T`'s value was moved out above and is not
-        // dropped.
-        unsafe {
-            move_row(
-                &mut self.entities,
-                source,
-                location,
-                target,
-                plan.to,
-                &plan.kept,
-            );
+        match home {
+            Home::Table => {
+                let plan = &self.removals.list[plan.expect("made above")];
+                let (source, target) = self.tables.get_two(location.table, plan.to);
+                // SAFETY: as in `remove`; `T`'s value was moved out above and is
+                // not dropped.
+                unsafe {
+                    move_row(
+                        &mut self.entities,
+                        source,
+                        location,
+                        target,
+                        plan.to,
+                        &plan.kept,
+                    );
+                }
+            }
+            Home::Set => {
+                let set = self.sets[id.index()].as_mut();
+                set.expect("it is kept in a set").detach(entity);
+            }
+            Home::Flag => {
+                let flags = self.tables.get_mut(location.table).flags_mut();
+                flags.clear(id, location.row as usize);
+            }
         }
         guard.disarm();
         Some(value)
@@ -696,11 +718,11 @@ impl Structure {
     /// Ends the life of `entity`, which is alive, and drops its values last.
     /// Its links are gone afterwards; links *to* it are the caller's business.
     pub(crate) fn despawn(&mut self, entity: Entity) {
-        let mut left_sparse = Vec::new();
+        let mut left = Vec::new();
         // Links and rows must not outlive the entity they belong to.
         let guard = AbortOnUnwind::arm();
         let (location, ties) = self.entities.free(entity);
-        if ties.meet(Ties::SOURCE) {
+        if ties.intersects(Ties::SOURCE) {
             for index in &mut self.relations {
                 index.links.forget(entity);
             }
@@ -715,12 +737,10 @@ impl Structure {
         if let Some(moved) = moved {
             self.entities.place(moved, location);
         }
-        for id in sets_among(&self.sparse_ids, ties) {
-            let set = self.sparse[id.index()]
-                .as_mut()
-                .expect("a sparse component");
+        for id in sets_among(&self.set_ids, ties) {
+            let set = self.sets[id.index()].as_mut().expect("it is kept in a set");
             if set.detach(entity) && !set.table().drops().is_empty() {
-                left_sparse.push(id.index());
+                left.push(id.index());
             }
         }
         guard.disarm();
@@ -730,8 +750,8 @@ impl Structure {
             // SAFETY: the row was detached above with all its values.
             unsafe { table.drop_detached(column) };
         }
-        for index in left_sparse {
-            let set = self.sparse[index].as_ref().expect("detached above");
+        for index in left {
+            let set = self.sets[index].as_ref().expect("detached above");
             // SAFETY: a row was detached from this set above.
             unsafe { set.table().drop_detached(0) };
         }
@@ -742,7 +762,7 @@ impl Structure {
 pub struct Spawner<'a> {
     entities: &'a mut Entities,
     table: &'a mut Table,
-    sparse: &'a mut [Option<SparseSet>],
+    sets: &'a mut [Option<SparseSet>],
     components: &'a Components,
     info: &'a BundleInfo,
     plan: &'a InsertPlan,
@@ -776,7 +796,7 @@ impl Spawner<'_> {
             row,
             tick: self.tick,
             table: self.table,
-            sparse: self.sparse,
+            sets: self.sets,
             fields: &self.plan.fields,
             position: 0,
             replaced: Positions::NONE,
@@ -907,9 +927,13 @@ impl Drop for NewRows<'_> {
 
 /// Those of all `sets` that an entity with these ties may be in.
 fn sets_among(sets: &[ComponentId], ties: Ties) -> impl Iterator<Item = ComponentId> {
-    let sets = if ties.meet(Ties::ANY_SET) { sets } else { &[] };
+    let sets = if ties.intersects(Ties::ANY_SET) {
+        sets
+    } else {
+        &[]
+    };
     let sets = sets.iter().copied().enumerate();
-    let sets = sets.filter(move |&(position, _)| ties.meet(Ties::set(position)));
+    let sets = sets.filter(move |&(position, _)| ties.intersects(Ties::of_set(position)));
     sets.map(|(_, id)| id)
 }
 
@@ -965,8 +989,8 @@ unsafe fn move_row(
         // this value of it is never dropped.
         unsafe { target.column_mut(new_column).move_from(new_row, value, row) };
     }
-    if !source.flags.is_empty() {
-        target.flags.copy_from(new_row, &source.flags, row);
+    if !source.flags().is_empty() {
+        target.flags_mut().copy_from(new_row, source.flags(), row);
     }
     // SAFETY: `row` exists.
     if let Some(moved) = unsafe { source.detach(row) } {
@@ -1002,7 +1026,7 @@ fn make_defaults(
         has: impl Fn(ComponentId) -> bool,
     ) -> Vec<Missing> {
         let missing = plan.defaults.iter().filter(|(_, field)| match field {
-            Field::Sparse(id) | Field::Flag(id) => !has(*id),
+            Field::Set(id) | Field::Flag(id) => !has(*id),
             Field::New(_) | Field::Replace(_) => true,
         });
         missing
@@ -1026,7 +1050,7 @@ struct Writer<'a> {
     row: usize,
     tick: Tick,
     table: &'a mut Table,
-    sparse: &'a mut [Option<SparseSet>],
+    sets: &'a mut [Option<SparseSet>],
     fields: &'a [Field],
     position: usize,
     replaced: Positions,
@@ -1049,9 +1073,9 @@ impl Writer<'_> {
         match field {
             Field::New(column) => (self.table.column_mut(column), self.row, true),
             Field::Replace(column) => (self.table.column_mut(column), self.row, false),
-            Field::Sparse(id) => {
-                let set = self.sparse[id.index()].as_mut();
-                let set = set.expect("a sparse component");
+            Field::Set(id) => {
+                let set = self.sets[id.index()].as_mut();
+                let set = set.expect("it is kept in a set");
                 let (row, is_new) = match set.row(self.entity) {
                     Some(row) => (row, false),
                     // SAFETY: passed on to the caller.
@@ -1076,8 +1100,7 @@ impl Writer<'_> {
             .into_iter()
             .map(|missing| {
                 if let Field::Flag(id) = missing.field {
-                    let layout = missing.value.layout();
-                    self.table.flags.set(id, layout, self.row, tick);
+                    self.table.flags_mut().set(id, self.row, tick);
                     return info.required[missing.position].id;
                 }
                 // SAFETY: the value is written right below, and is of the type
@@ -1085,7 +1108,7 @@ impl Writer<'_> {
                 unsafe {
                     let (column, row, _) = self.slot(missing.field);
                     missing.value.move_to(column.ptr(row));
-                    column.enter_new(row, tick);
+                    column.history.enter_new(row, tick);
                 }
                 info.required[missing.position].id
             })
@@ -1104,8 +1127,7 @@ impl Visitor for Writer<'_> {
         if let Field::Flag(id) = field {
             // The value has neither data nor a destructor: it is moved by not
             // looking at it again.
-            let layout = Layout::new::<T>();
-            if !self.table.flags.set(id, layout, self.row, tick) {
+            if !self.table.flags_mut().set(id, self.row, tick) {
                 self.replaced.insert(self.position);
             }
             self.position += 1;
@@ -1119,10 +1141,10 @@ impl Visitor for Writer<'_> {
             let slot = column.ptr(row).cast::<T>();
             if is_new {
                 slot.copy_from_nonoverlapping(value, 1);
-                column.enter_new(row, tick);
+                column.history.enter_new(row, tick);
             } else {
                 slot.swap(value);
-                column.set_changed(row, tick);
+                column.history.changes().write(row, tick);
                 self.replaced.insert(self.position);
             }
         }

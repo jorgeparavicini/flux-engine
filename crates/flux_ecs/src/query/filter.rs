@@ -1,6 +1,6 @@
 use super::term::{Row, TableView, Term, Values};
 use crate::access::QueryAccess;
-use crate::component::{Component, ComponentId, Home, Storage, Writes};
+use crate::component::{Component, ComponentId, Home, Writes};
 use crate::storage::Table;
 use crate::structure::Structure;
 use crate::tick::AtomicTick;
@@ -60,9 +60,7 @@ unsafe impl<T: Component> Term for With<T> {
     fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
         let id = structure.register::<T>();
         access.mention(id);
-        if T::STORAGE == Storage::Table {
-            access.require(id);
-        }
+        access.require(id, Home::of::<T>());
         id
     }
 
@@ -87,8 +85,8 @@ unsafe impl<T: Component> Term for With<T> {
         unsafe { <&T>::selects(values, row) }
     }
 
-    fn sparse(id: &ComponentId, out: &mut Vec<ComponentId>) {
-        <&T>::sparse(id, out);
+    fn sets(id: &ComponentId, out: &mut Vec<ComponentId>) {
+        <&T>::sets(id, out);
     }
 }
 
@@ -103,15 +101,13 @@ unsafe impl<T: Component> Term for Without<T> {
     const SELECTS_BITS: bool = <&T as Term>::SELECTS_BITS;
     type State = ComponentId;
     type Plan = ();
-    /// Set for components that are not kept in tables.
+    /// Set for components that are not kept in columns.
     type Columns<'w> = Option<Values<'w, T>>;
 
     fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
         let id = structure.register::<T>();
         access.mention(id);
-        if T::STORAGE == Storage::Table {
-            access.exclude(id);
-        }
+        access.exclude(id, Home::of::<T>());
         id
     }
 
@@ -121,10 +117,10 @@ unsafe impl<T: Component> Term for Without<T> {
 
     #[inline]
     unsafe fn bind<'w>(&id: &ComponentId, (): (), view: TableView<'w>) -> Self::Columns<'w> {
-        match T::STORAGE {
-            Storage::Table => None,
-            // SAFETY: 0 is the plan of every sparse component.
-            Storage::Sparse => Some(unsafe { Values::bind(id, 0, view) }),
+        match Home::of::<T>() {
+            Home::Table => None,
+            // SAFETY: 0 is the plan of everything not kept in columns.
+            Home::Set | Home::Flag => Some(unsafe { Values::bind(id, 0, view) }),
         }
     }
 
@@ -182,7 +178,9 @@ macro_rules! tick_filter {
             type Columns<'w> = TickColumn<'w, T>;
 
             fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
-                <&T>::init(structure, access)
+                let id = <&T>::init(structure, access);
+                access.judge_by_block(id);
+                id
             }
 
             fn plan(id: &ComponentId, table: &Table) -> Option<usize> {
@@ -199,7 +197,7 @@ macro_rules! tick_filter {
                 let values: Values<'w, T> = unsafe { <&T>::bind(id, plan, view) };
                 TickColumn {
                     values,
-                    rows: values.column.rows().map_or(&[], |rows| &*rows.$tick),
+                    rows: values.changes().rows.map_or(&[], |rows| &*rows.$tick),
                 }
             }
 
@@ -207,7 +205,7 @@ macro_rules! tick_filter {
             fn selects_block(ticks: &TickColumn<'_, T>, block: usize) -> bool {
                 let values = &ticks.values;
                 // A flag may have no ticks where nobody has it.
-                let ticks = values.column.blocks().get(block);
+                let ticks = values.changes().blocks.get(block);
                 Home::of::<T>() == Home::Set
                     || ticks.is_some_and(|ticks| ticks.$tick.get() > values.run.last)
             }
@@ -230,8 +228,8 @@ macro_rules! tick_filter {
                 !is_precise || tick().get() > ticks.values.run.last
             }
 
-            fn sparse(id: &ComponentId, out: &mut Vec<ComponentId>) {
-                <&T>::sparse(id, out);
+            fn sets(id: &ComponentId, out: &mut Vec<ComponentId>) {
+                <&T>::sets(id, out);
             }
         }
 

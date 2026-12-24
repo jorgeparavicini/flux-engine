@@ -1,9 +1,8 @@
 //! Components that are nothing but a mark, one bit per row.
 
-use super::column::{BLOCK_ROWS, Column};
+use super::history::{BLOCK_ROWS, History};
 use crate::component::ComponentId;
 use crate::tick::{Tick, Ticks, TicksRef};
-use std::alloc::Layout;
 
 /// Rows per word of bits.
 pub const WORD_ROWS: usize = u64::BITS as usize;
@@ -23,17 +22,17 @@ pub struct Flags {
     words: Vec<u64>,
     /// How many rows have it.
     count: usize,
-    /// Without values. Its blocks know when a flag was last set.
-    column: Column,
+    /// By block: when a flag was last set.
+    history: History,
 }
 
 impl Flags {
-    const fn new(id: ComponentId, layout: Layout) -> Self {
+    fn new(id: ComponentId) -> Self {
         Self {
             id,
             words: Vec::new(),
             count: 0,
-            column: Column::without_values(layout),
+            history: History::new(true, false),
         }
     }
 
@@ -45,8 +44,8 @@ impl Flags {
         &self.words
     }
 
-    pub const fn column(&self) -> &Column {
-        &self.column
+    pub const fn history(&self) -> &History {
+        &self.history
     }
 
     #[inline]
@@ -64,7 +63,7 @@ impl Flags {
         let was_clear = self.words[word] & bit == 0;
         self.words[word] |= bit;
         self.count += usize::from(was_clear);
-        self.column.note(row, ticks);
+        self.history.enter(row, ticks);
         was_clear
     }
 
@@ -83,7 +82,7 @@ impl Flags {
     #[inline]
     fn swap_remove(&mut self, row: usize, last: usize) {
         if self.clear(last) && row != last {
-            let ticks = Ticks::copy_of(self.column.ticks(last));
+            let ticks = Ticks::copy_of(self.history.changes().ticks(last));
             self.set(row, ticks.by_ref());
         } else {
             self.clear(row);
@@ -119,18 +118,16 @@ impl FlagSet {
         self.0.is_empty()
     }
 
-    /// Sets flag `id`, a component of the given layout, for `row` at `now`.
-    /// Returns false if it was set already.
+    /// Sets flag `id` for `row` at `now`. Returns false if it was set already.
     #[inline]
-    pub fn set(&mut self, id: ComponentId, layout: Layout, row: usize, now: Tick) -> bool {
-        self.entry(id, layout)
-            .set(row, Ticks::added_at(now).by_ref())
+    pub fn set(&mut self, id: ComponentId, row: usize, now: Tick) -> bool {
+        self.entry(id).set(row, Ticks::added_at(now).by_ref())
     }
 
-    fn entry(&mut self, id: ComponentId, layout: Layout) -> &mut Flags {
+    fn entry(&mut self, id: ComponentId) -> &mut Flags {
         let known = self.0.iter().position(|flags| flags.id == id);
         let position = known.unwrap_or_else(|| {
-            self.0.push(Flags::new(id, layout));
+            self.0.push(Flags::new(id));
             self.0.len() - 1
         });
         &mut self.0[position]
@@ -147,8 +144,8 @@ impl FlagSet {
     #[inline]
     pub fn copy_from(&mut self, row: usize, source: &Self, source_row: usize) {
         for flags in source.of(source_row) {
-            let ticks = flags.column.ticks(source_row);
-            self.entry(flags.id, flags.column.layout()).set(row, ticks);
+            let ticks = flags.history.changes().ticks(source_row);
+            self.entry(flags.id).set(row, ticks);
         }
     }
 
@@ -162,10 +159,10 @@ impl FlagSet {
 
     pub fn shrink_to_fit(&mut self) {
         self.0.retain(|flags| flags.count > 0);
-        for Flags { words, column, .. } in &mut self.0 {
+        for Flags { words, history, .. } in &mut self.0 {
             while words.pop_if(|word| *word == 0).is_some() {}
             words.shrink_to_fit();
-            column.forget_rows_from(words.len() * WORD_ROWS);
+            history.shrink_to(words.len() * WORD_ROWS);
         }
     }
 }

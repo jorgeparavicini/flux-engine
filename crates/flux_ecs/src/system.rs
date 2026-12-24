@@ -260,7 +260,7 @@ fn reject_conflicts(
             contested.name(components, resources),
             match contested {
                 Contested::Component(_) =>
-                    "tell them apart with `With` and `Without` of a component that is not `sparse`, \
+                    "tell them apart with `With` and `Without` of some component, \
                      or put them in a `ParamSet`",
                 Contested::Resource(_) => "put them in a `ParamSet`",
                 Contested::World =>

@@ -1,6 +1,6 @@
 //! What a system may touch, and when two of them may not run together.
 
-use crate::component::{ComponentId, Components};
+use crate::component::{ComponentId, Components, Home};
 use crate::observer::Trigger;
 use crate::resource::{ResourceId, Resources};
 
@@ -78,15 +78,30 @@ impl Uses {
     }
 }
 
+/// Components that every entity in question has, and some that none has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Limits {
+    with: IdSet,
+    without: IdSet,
+}
+
+impl Limits {
+    fn exclude_each_other(&self, other: &Self) -> bool {
+        self.with.intersects(&other.without) || other.with.intersects(&self.without)
+    }
+}
+
 /// What one query touches, and which entities it is limited to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueryAccess {
     components: Uses,
-    /// Table components that every matched entity has. Sparse components are
-    /// left out: they tell entities apart, but not the memory they share.
-    with: IdSet,
-    /// Table components that no matched entity has.
-    without: IdSet,
+    /// Limits by what tables have.
+    tables: Limits,
+    /// Limits by what single entities have, in sparse sets or as flags. Entities
+    /// told apart like this may still share a block of change ticks.
+    rows: Limits,
+    /// The components whose changes it looks at by block.
+    judged_by_block: IdSet,
     /// Every component it says anything about.
     mentioned: IdSet,
 }
@@ -100,12 +115,25 @@ impl QueryAccess {
         self.components.add(id.index(), true);
     }
 
-    pub(crate) fn require(&mut self, id: ComponentId) {
-        self.with.insert(id.index());
+    /// Limits the query to entities that have component `id`.
+    pub(crate) fn require(&mut self, id: ComponentId, home: Home) {
+        self.limits(home).with.insert(id.index());
     }
 
-    pub(crate) fn exclude(&mut self, id: ComponentId) {
-        self.without.insert(id.index());
+    /// Limits the query to entities that do not have component `id`.
+    pub(crate) fn exclude(&mut self, id: ComponentId, home: Home) {
+        self.limits(home).without.insert(id.index());
+    }
+
+    const fn limits(&mut self, home: Home) -> &mut Limits {
+        match home {
+            Home::Table => &mut self.tables,
+            Home::Set | Home::Flag => &mut self.rows,
+        }
+    }
+
+    pub(crate) fn judge_by_block(&mut self, id: ComponentId) {
+        self.judged_by_block.insert(id.index());
     }
 
     pub(crate) fn mention(&mut self, id: ComponentId) {
@@ -119,15 +147,25 @@ impl QueryAccess {
     /// Takes over what `other` touches, but not its limits.
     pub(crate) fn touch_like(&mut self, other: &Self) {
         self.components.merge(&other.components);
+        self.judged_by_block.extend(&other.judged_by_block);
         self.mentioned.extend(&other.mentioned);
     }
 
+    /// A component that one writes and the other uses, too.
+    ///
+    /// Writers of different entities may run at the same time even if these
+    /// share a block, whose tick may then go back to that of the earlier one.
+    /// Only who judges by block could notice, and only by running between the
+    /// two, so it conflicts with every writer.
     fn conflict(&self, other: &Self) -> Option<usize> {
-        let disjoint = self.with.intersects(&other.without) || other.with.intersects(&self.without);
-        if disjoint {
+        let (ours, theirs) = (&self.components, &other.components);
+        if self.tables.exclude_each_other(&other.tables) {
             None
+        } else if self.rows.exclude_each_other(&other.rows) {
+            let judged = ours.writes.common(&other.judged_by_block);
+            judged.or_else(|| theirs.writes.common(&self.judged_by_block))
         } else {
-            self.components.conflict(&other.components)
+            ours.conflict(theirs)
         }
     }
 }

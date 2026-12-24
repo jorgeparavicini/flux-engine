@@ -130,7 +130,7 @@ mod world;
 
 pub use bundle::Bundle;
 pub use command::{Commands, EntityCommands};
-pub use component::{Component, Immutable, Storage, Tracked, Untracked};
+pub use component::{Component, ComponentRef, Immutable, Storage, Tracked, Untracked};
 pub use entity::Entity;
 pub use event::{EventReader, EventWriter};
 pub use flux_ecs_macros::{Bundle, Component, QueryData, Resource, SystemParam};

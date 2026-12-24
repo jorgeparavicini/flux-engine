@@ -10,16 +10,16 @@ pub use reactions::{ObserverId, WORLD_REPLACED};
 use reactions::{Observers, UnderWay};
 
 use crate::bundle::{Bundle, BundleId};
-use crate::component::{Component, ComponentId, ComponentInfo, WritesInPlace};
-use crate::entity::{Entity, Location, Ties};
+use crate::component::{Component, ComponentId, ComponentRef, WritesInPlace};
+use crate::entity::{Entity, Ties};
 use crate::event::Events;
 use crate::hash::FastSet;
 use crate::query::{QueryData, QueryFilter, QueryState};
 use crate::relation::{OnTargetDespawn, Relation};
 use crate::resource::{Resource, Resources};
+use crate::storage::Place;
 use crate::structure::Structure;
 use crate::tick::{Mut, Run, Stamp, Tick};
-use std::any::Any;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -169,7 +169,7 @@ impl World {
         };
         if self.structure.may_react_to_despawn(location, ties) {
             self.reacting(|world| {
-                if ties.meet(Ties::TARGET) {
+                if ties.intersects(Ties::TARGET) {
                     world.despawn_with_sources(entity);
                 } else {
                     world.despawn_one(entity);
@@ -220,7 +220,12 @@ impl World {
         for id in self.structure.reacting_to_despawn(entity) {
             self.notify_leaving(id, entity, true);
         }
-        if self.structure.entities.ties(entity).meet(Ties::OBSERVED) {
+        if self
+            .structure
+            .entities
+            .ties(entity)
+            .intersects(Ties::OBSERVED)
+        {
             self.forget_observers_of(entity);
         }
         self.structure.despawn(entity);
@@ -287,26 +292,12 @@ impl World {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 let Self { world, entity } = self;
                 write!(f, "{entity:?} ")?;
-                if !world.is_alive(*entity) {
-                    return f.write_str("(dead)");
+                if world.is_alive(*entity) {
+                    let components = world.components(*entity);
+                    f.debug_set().entries(components).finish()
+                } else {
+                    f.write_str("(dead)")
                 }
-                let mut set = f.debug_set();
-                for (info, value) in world.values(*entity) {
-                    // SAFETY: `values` yields values of what `info` describes,
-                    // and the world stays borrowed.
-                    let (printed, target) = unsafe {
-                        let printed = (info.debug)(value).map(|value| &*value);
-                        (printed, info.relation.map(|kind| kind.target(value)))
-                    };
-                    match (printed, target) {
-                        (Some(value), _) => set.entry(value),
-                        (None, Some(target)) => {
-                            set.entry(&format_args!("{}({target:?})", info.name))
-                        }
-                        (None, None) => set.entry(&format_args!("{}", info.name)),
-                    };
-                }
-                set.finish()
             }
         }
         Inspected {
@@ -315,19 +306,8 @@ impl World {
         }
     }
 
-    /// `entity`'s components, and where their values are.
-    fn values(&self, entity: Entity) -> impl Iterator<Item = (&ComponentInfo, *const u8)> {
-        let ids = self.structure.components_of(entity);
-        ids.filter_map(move |id| {
-            let (column, row) = self.structure.find(entity, id)?;
-            // SAFETY: the row exists.
-            let value = unsafe { column.ptr(row) };
-            Some((self.structure.components.info(id), value.cast_const()))
-        })
-    }
-
-    /// The names and values of `entity`'s components, whatever they are: for
-    /// inspectors, save files and debugging.
+    /// `entity`'s components, whatever they are: for inspectors, save files and
+    /// debugging.
     ///
     /// ```
     /// use flux_ecs::{Component, World};
@@ -337,17 +317,18 @@ impl World {
     ///
     /// let mut world = World::new();
     /// let entity = world.spawn(Name("Ada"));
-    /// for (type_name, value) in world.components(entity) {
-    ///     let name: &Name = value.downcast_ref().unwrap();
-    ///     println!("{type_name}: {}", name.0);
+    /// for component in world.components(entity) {
+    ///     let name: &Name = component.value().downcast_ref().unwrap();
+    ///     println!("{}: {}", component.type_name(), name.0);
     /// }
     /// ```
-    pub fn components(&self, entity: Entity) -> impl Iterator<Item = (&'static str, &dyn Any)> {
-        let values = self.values(entity);
-        values.map(|(info, value)| {
-            // SAFETY: `values` yields values of what `info` describes, and
-            // every writer needs the world mutably.
-            (info.name, unsafe { &*(info.as_any)(value) })
+    pub fn components(&self, entity: Entity) -> impl Iterator<Item = ComponentRef<'_>> {
+        let ids = self.structure.components_of(entity);
+        ids.filter_map(move |id| {
+            let place = self.structure.find(entity, id)?;
+            // SAFETY: it is a value of what the info describes, and every writer
+            // needs the world mutably.
+            Some(unsafe { ComponentRef::new(self.structure.components.info(id), place.value) })
         })
     }
 }
@@ -358,25 +339,19 @@ impl World {
     ///
     /// Returns false, and drops the bundle, if the entity is dead.
     pub fn insert<B: Bundle>(&mut self, entity: Entity, bundle: B) -> bool {
-        let Some(whereabouts) = self.structure.entities.whereabouts(entity) else {
-            return false;
-        };
         let id = self.structure.register_bundle::<B>();
         // Replaced values are dropped with this, at the very end.
-        let mut incoming = self.structure.complete(entity, whereabouts.0, id, bundle);
+        let Some(mut insertion) = self.structure.prepare(entity, id, bundle) else {
+            return false;
+        };
         if self.structure.bundles.info(id).is_reactive {
             self.reacting(|world| {
                 world.leaving(entity, id, false);
-                let tick = world.tick;
-                let defaults = world
-                    .structure
-                    .insert(entity, whereabouts, id, &mut incoming, tick);
-                world.arrived(id, &[entity], incoming.held(), &defaults);
+                let defaults = world.structure.insert(&mut insertion, world.tick);
+                world.arrived(id, &[entity], insertion.held(), &defaults);
             });
         } else {
-            let tick = self.tick;
-            self.structure
-                .insert(entity, whereabouts, id, &mut incoming, tick);
+            self.structure.insert(&mut insertion, self.tick);
         }
         true
     }
@@ -385,20 +360,13 @@ impl World {
     ///
     /// Returns false if the entity is dead.
     pub fn remove<B: Bundle>(&mut self, entity: Entity) -> bool {
-        let Some((location, _)) = self.structure.entities.whereabouts(entity) else {
-            return false;
-        };
         let id = self.structure.register_bundle::<B>();
-        if let Some(location) = location {
-            self.remove_bundle(entity, location, id);
-        }
-        true
+        self.remove_bundle(entity, id)
     }
 
     /// Removes `entity`'s `T` and returns it.
     pub fn take<T: Component>(&mut self, entity: Entity) -> Option<T> {
         let id = self.structure.register::<T>();
-        self.structure.find(entity, id)?;
         let bundle = self.structure.register_bundle::<T>();
         if self.structure.bundles.info(bundle).is_reactive {
             self.reacting(|world| {
@@ -410,33 +378,31 @@ impl World {
         }
     }
 
-    fn remove_bundle(&mut self, entity: Entity, location: Location, id: BundleId) {
+    /// Returns false if the entity is dead.
+    fn remove_bundle(&mut self, entity: Entity, id: BundleId) -> bool {
         if self.structure.bundles.info(id).is_reactive {
             self.reacting(|world| {
                 world.leaving(entity, id, true);
-                world.structure.remove(entity, location, id, world.tick);
-            });
+                world.structure.remove(entity, id, world.tick)
+            })
         } else {
-            self.structure.remove(entity, location, id, self.tick);
+            self.structure.remove(entity, id, self.tick)
         }
     }
 
     fn remove_component(&mut self, entity: Entity, id: ComponentId) {
         let structure = &mut self.structure;
         let bundle = structure.bundles.register_single(id, &structure.components);
-        if let Some(location) = structure.entities.location(entity) {
-            self.remove_bundle(entity, location, bundle);
-        }
+        self.remove_bundle(entity, bundle);
     }
 
     /// `entity`'s `T`, if it has one.
     #[must_use]
     pub fn get<T: Component>(&self, entity: Entity) -> Option<&T> {
         let id = self.structure.components.get::<T>()?;
-        let (column, row) = self.structure.find(entity, id)?;
-        // SAFETY: the row exists, the column holds `T`s, and every writer
-        // needs the world mutably.
-        Some(unsafe { &*column.ptr(row).cast::<T>() })
+        let place = self.structure.find(entity, id)?;
+        // SAFETY: it holds a `T`, and every writer needs the world mutably.
+        Some(unsafe { &*place.value.cast::<T>() })
     }
 
     /// Mutable access to `entity`'s `T`: a `&mut T`, or a [`Mut`] if `T` is
@@ -446,18 +412,21 @@ impl World {
         entity: Entity,
     ) -> Option<<T::Writes as WritesInPlace>::Mut<'_, T>> {
         let id = self.structure.components.get::<T>()?;
-        let (column, row) = self.structure.find(entity, id)?;
+        let Place {
+            value,
+            row,
+            changes,
+        } = self.structure.find(entity, id)?;
         if !<T::Writes as crate::component::Writes>::TRACKS_ROWS {
-            column.set_changed(row, self.tick);
+            changes.write(row, self.tick);
         }
-        // SAFETY: the row exists, the column holds `T`s, and the world is
-        // borrowed mutably.
-        let value = unsafe { &mut *column.ptr(row).cast::<T>() };
+        // SAFETY: it holds a `T`, and the world is borrowed mutably.
+        let value = unsafe { &mut *value.cast::<T>() };
         let run = Run {
             last: Tick::ZERO,
             this: self.tick,
         };
-        Some(T::Writes::wrap(value, || column.stamp(row, run)))
+        Some(T::Writes::wrap(value, || changes.stamp(row, run)))
     }
 
     /// Whether `entity` has a `T`.

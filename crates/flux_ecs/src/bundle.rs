@@ -1,7 +1,7 @@
 //! Sets of components handled together.
 
 use crate::component::{Component, ComponentId, Components, Home};
-use crate::hash::FastMap;
+use crate::hash::{FastMap, RecentMap};
 use crate::requirement::Requirement;
 use std::any::{TypeId, type_name};
 
@@ -84,11 +84,15 @@ pub struct BundleInfo {
     pub required: Box<[Requirement]>,
     /// Those of the components that are relations.
     pub relations: Box<[ComponentId]>,
+    /// Those that are kept in sparse sets.
+    pub sets: Box<[ComponentId]>,
+    /// Those that are kept as flags.
+    pub flags: Box<[ComponentId]>,
     /// Whether anything besides storage has to happen when the bundle arrives
     /// or leaves.
     pub is_reactive: bool,
-    /// Whether any of its own components are kept in tables, so that removing it
-    /// may move an entity.
+    /// Whether the others, if any, are kept in tables, so that removing the
+    /// bundle may move an entity.
     pub is_in_tables: bool,
 }
 
@@ -103,16 +107,19 @@ impl BundleInfo {
             add_required(requirement.id, &ids, components, &mut required);
             next += 1;
         }
-        let is_in_tables = ids
-            .iter()
-            .any(|id| components.info(*id).home == Home::Table);
+        let kept = |home| {
+            let ids = ids.iter().copied();
+            ids.filter(move |id| components.info(*id).home == home)
+        };
         let is_relation = |id: &ComponentId| components.info(*id).relation.is_some();
         let mut info = Self {
+            sets: kept(Home::Set).collect(),
+            flags: kept(Home::Flag).collect(),
+            is_in_tables: kept(Home::Table).next().is_some(),
             relations: ids.iter().copied().filter(is_relation).collect(),
             components: ids,
             required: required.into(),
             is_reactive: false,
-            is_in_tables,
         };
         info.update_reactions(components);
         info
@@ -150,9 +157,7 @@ const MAX_FIELDS: usize = 128;
 #[derive(Default)]
 pub struct Bundles {
     infos: Vec<BundleInfo>,
-    by_type: FastMap<TypeId, BundleId>,
-    /// The last answer: calls for the same bundle tend to come in rows.
-    recent: Option<(TypeId, BundleId)>,
+    by_type: RecentMap<TypeId, BundleId>,
     singles: FastMap<ComponentId, BundleId>,
 }
 
@@ -160,15 +165,7 @@ impl Bundles {
     /// `B`'s id, if it has one.
     #[inline]
     pub fn get<B: Bundle>(&mut self) -> Option<BundleId> {
-        let key = TypeId::of::<B>();
-        match self.recent {
-            Some((recent, id)) if recent == key => Some(id),
-            _ => {
-                let id = *self.by_type.get(&key)?;
-                self.recent = Some((key, id));
-                Some(id)
-            }
-        }
+        self.by_type.get(TypeId::of::<B>())
     }
 
     /// Gives `B`, which consists of `ids`, an id.

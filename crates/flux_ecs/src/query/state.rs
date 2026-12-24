@@ -1,7 +1,7 @@
 use super::{Disabled, Query, QueryData, QueryFilter, ReadOnlyQueryData, Term};
 use crate::World;
 use crate::access::QueryAccess;
-use crate::component::ComponentId;
+use crate::component::{ComponentId, Home};
 use crate::entity::TableId;
 use crate::tick::{Run, Tick};
 use crate::world::WorldId;
@@ -56,8 +56,8 @@ pub struct Prepared<DataState, FilterState, DataPlan, FilterPlan> {
     pub matched: Vec<(TableId, (DataPlan, FilterPlan))>,
     /// The same plans again, by table; `None` for tables that do not match.
     pub by_table: Vec<Option<(DataPlan, FilterPlan)>>,
-    /// Sparse components every matched entity has.
-    pub sparse: Vec<ComponentId>,
+    /// Components in sparse sets that every matched entity has.
+    pub sets: Vec<ComponentId>,
     /// [`Disabled`], unless the query mentions it.
     hidden: Option<ComponentId>,
 }
@@ -133,18 +133,18 @@ pub fn prepare<D: QueryData, F: QueryFilter>(
     let disabled = world.structure.register::<Disabled>();
     let hidden = (!access.mentions(disabled)).then_some(disabled);
     if hidden.is_some() {
-        access.exclude(disabled);
+        access.exclude(disabled, Home::Table);
     }
-    let mut sparse = Vec::new();
-    D::sparse(&data, &mut sparse);
-    F::sparse(&filter, &mut sparse);
+    let mut sets = Vec::new();
+    D::sets(&data, &mut sets);
+    F::sets(&filter, &mut sets);
     Prepared {
         world: world.id(),
         data,
         filter,
         matched: Vec::new(),
         by_table: Vec::new(),
-        sparse,
+        sets,
         hidden,
     }
 }

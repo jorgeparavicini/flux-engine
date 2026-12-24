@@ -3,11 +3,13 @@
 
 mod column;
 mod flags;
+mod history;
 mod sparse;
 mod table;
 
-pub use column::{BLOCK_ROWS, Column};
+pub use column::Column;
 pub use flags::{Flags, WORD_ROWS, is_set};
+pub use history::{BLOCK_ROWS, Changes, History, Place};
 pub use sparse::SparseSet;
 pub use table::Table;
 

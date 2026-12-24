@@ -1,7 +1,7 @@
 use crate::Entity;
 use crate::access::QueryAccess;
 use crate::component::{Component, ComponentId, Home};
-use crate::storage::{Column, Flags, SparseSet, Table, is_set};
+use crate::storage::{Changes, Column, History, SparseSet, Table, is_set};
 use crate::structure::Structure;
 use crate::tick::Run;
 use std::marker::PhantomData;
@@ -17,8 +17,9 @@ use std::ptr::NonNull;
 /// # Safety
 ///
 /// `init` declares everything the other methods, and the items or slices made
-/// from the columns, touch. `selects_block` and `selects` never reject less
-/// than they should for `item` to be valid.
+/// from the columns, touch. Together, `selects_block`, `bits` and, if
+/// `SELECTS_ROWS`, `selects` never reject less than they should for `item` to be
+/// valid.
 pub unsafe trait Term {
     /// Whether some entities of a matching table may still be rejected one by
     /// one, by [`selects`](Self::selects), after everything below.
@@ -81,7 +82,7 @@ pub unsafe trait Term {
     /// The components a match must have that are kept in sparse sets, any of
     /// which can lead the way to all matches. A term that lists any selects
     /// rows.
-    fn sparse(_state: &Self::State, _out: &mut Vec<ComponentId>) {}
+    fn sets(_state: &Self::State, _out: &mut Vec<ComponentId>) {}
 }
 
 /// One table as a running query sees it.
@@ -116,10 +117,11 @@ impl Driver {
     }
 }
 
-/// `T`'s column as seen from one table: its own, or the sparse set's.
+/// The `T`s of one table's entities, wherever they are kept.
 pub struct Values<'w, T> {
     base: NonNull<T>,
-    pub column: &'w Column,
+    /// None for flags that nobody in the table has.
+    history: Option<&'w History>,
     /// Set for components in sparse sets, unless nobody has one.
     set: Option<&'w SparseSet>,
     /// For flags: a bit per row.
@@ -157,35 +159,37 @@ impl<'w, T: Component> Values<'w, T> {
     /// `id` is `T`'s and `plan` was made for this table.
     #[inline]
     pub unsafe fn bind(id: ComponentId, plan: usize, view: TableView<'w>) -> Self {
-        let (mut set, mut words) = (None, &[][..]);
-        let column = match Home::of::<T>() {
-            Home::Table => view.table.column(plan),
-            Home::Set => {
-                let found = view.structure.sparse(id).expect("it is kept in a set");
-                // Nobody needs to be looked up in an empty one.
-                set = (found.table().len() > 0).then_some(found);
-                found.table().column(0)
-            }
-            Home::Flag => {
-                let flags = view.table.flags.get(id);
-                words = flags.map_or(&[], Flags::words);
-                flags.map_or_else(|| view.structure.no_flags(), Flags::column)
-            }
-        };
-        Self {
-            base: match Home::of::<T>() {
-                Home::Table | Home::Set => column.base().cast(),
-                Home::Flag => NonNull::dangling(),
-            },
-            column,
-            set,
-            words,
+        let mut values = Self {
+            base: NonNull::dangling(),
+            history: None,
+            set: None,
+            words: &[],
             run: view.run,
             _borrow: PhantomData,
+        };
+        let mut of_column = |column: &'w Column| {
+            values.base = column.base().cast();
+            values.history = Some(&column.history);
+        };
+        match Home::of::<T>() {
+            Home::Table => of_column(view.table.column(plan)),
+            Home::Set => {
+                let set = view.structure.set(id).expect("it is kept in a set");
+                of_column(set.table().column(0));
+                // Nobody needs to be looked up in an empty one.
+                values.set = (set.table().len() > 0).then_some(set);
+            }
+            Home::Flag => {
+                if let Some(flags) = view.table.flags().get(id) {
+                    values.words = flags.words();
+                    values.history = Some(flags.history());
+                }
+            }
         }
+        values
     }
 
-    /// The row of `T`'s value in its column; `None` if the entity has none.
+    /// The row that `T`'s value is kept at; `None` if the entity has none.
     #[inline]
     pub fn row(&self, row: Row) -> Option<usize> {
         match Home::of::<T>() {
@@ -203,6 +207,12 @@ impl<'w, T: Component> Values<'w, T> {
         }
     }
 
+    /// When they changed, by the rows that [`row`](Self::row) finds.
+    #[inline]
+    pub fn changes(&self) -> Changes<'w> {
+        self.history.map(History::changes).unwrap_or_default()
+    }
+
     /// Which of 64 rows have a `T`, if it is a flag; see [`Term::bits`].
     #[inline]
     pub fn bits(&self, word: usize) -> u64 {
@@ -214,10 +224,11 @@ impl<'w, T: Component> Values<'w, T> {
 
     /// # Safety
     ///
-    /// `row` is a row of the column.
+    /// `row` is what [`row`](Self::row) found.
     #[inline]
     pub const unsafe fn ptr(&self, row: usize) -> NonNull<T> {
-        // SAFETY: the column holds that many `T`s.
+        // SAFETY: there is a `T` for that row, or `T` has no size and the
+        // offset is zero.
         unsafe { self.base.add(row) }
     }
 
@@ -225,7 +236,7 @@ impl<'w, T: Component> Values<'w, T> {
     #[inline]
     pub fn touch(&self, rows: Range<usize>) {
         if Home::of::<T>() == Home::Table {
-            self.column.set_blocks_changed(rows, self.run.this);
+            self.changes().touch(rows, self.run.this);
         }
     }
 }

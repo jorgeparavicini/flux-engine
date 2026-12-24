@@ -90,10 +90,6 @@ impl Value {
         value
     }
 
-    pub const fn layout(&self) -> Layout {
-        self.layout
-    }
-
     fn heap_layout(layout: Layout) -> Layout {
         let size = layout.size().max(1);
         Layout::from_size_align(size, layout.align()).expect("as valid as the original")

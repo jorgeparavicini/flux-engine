@@ -452,7 +452,12 @@ impl World {
             result.unwrap_or_else(|panic| resume_unwind(panic));
         }
         for entity in cause.entities {
-            if !self.structure.entities.ties(*entity).meet(Ties::OBSERVED) {
+            if !self
+                .structure
+                .entities
+                .ties(*entity)
+                .intersects(Ties::OBSERVED)
+            {
                 continue;
             }
             let Some(mut observers) = self.observers.by_entity.remove(entity) else {

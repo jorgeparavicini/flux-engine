@@ -283,3 +283,53 @@ unsafe fn drop_values<T>(values: *mut u8, count: usize) {
         std::ptr::slice_from_raw_parts_mut(values.cast::<T>(), count).drop_in_place();
     }
 }
+
+/// A component of some entity, whatever its type; see
+/// [`World::components`](crate::World::components).
+///
+/// Its `Debug` output is that of the value if the component is declared
+/// `#[component(debug)]`, and otherwise the name of the type. Relations show
+/// their target in any case.
+#[derive(Copy, Clone)]
+pub struct ComponentRef<'w> {
+    info: &'w ComponentInfo,
+    value: *const u8,
+}
+
+impl<'w> ComponentRef<'w> {
+    /// # Safety
+    ///
+    /// For `'w`, `value` points at a value of the type that `info` describes,
+    /// and nobody writes it.
+    pub(crate) const unsafe fn new(info: &'w ComponentInfo, value: *const u8) -> Self {
+        Self { info, value }
+    }
+
+    /// The name of the component's type, with its path.
+    #[must_use]
+    pub const fn type_name(&self) -> &'static str {
+        self.info.name
+    }
+
+    /// The value, to be downcast.
+    #[must_use]
+    pub fn value(&self) -> &'w dyn Any {
+        // SAFETY: guaranteed by whoever made this.
+        unsafe { &*(self.info.as_any)(self.value) }
+    }
+}
+
+impl fmt::Debug for ComponentRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SAFETY: guaranteed by whoever made this.
+        if let Some(value) = unsafe { (self.info.debug)(self.value).map(|value| &*value) } {
+            return value.fmt(f);
+        }
+        f.write_str(self.info.name)?;
+        if let Some(kind) = self.info.relation {
+            // SAFETY: as above.
+            write!(f, "({:?})", unsafe { kind.target(self.value) })?;
+        }
+        Ok(())
+    }
+}

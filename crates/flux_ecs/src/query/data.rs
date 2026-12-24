@@ -3,7 +3,7 @@ use super::shape::Shape;
 use super::term::{Row, TableView, Term, Values};
 use crate::Entity;
 use crate::access::QueryAccess;
-use crate::component::{Component, ComponentId, Home, Storage, Untracked, Writes, WritesInPlace};
+use crate::component::{Component, ComponentId, Home, Untracked, Writes, WritesInPlace};
 use crate::storage::Table;
 use crate::structure::Structure;
 use crate::tick::Ref;
@@ -85,9 +85,7 @@ fn init_component<T: Component>(
     let id = structure.register::<T>();
     declare(access, id);
     access.mention(id);
-    if T::STORAGE == Storage::Table {
-        access.require(id);
-    }
+    access.require(id, Home::of::<T>());
     id
 }
 
@@ -124,7 +122,7 @@ unsafe impl<T: Component> Term for &T {
         values.row(row).is_some()
     }
 
-    fn sparse(&id: &ComponentId, out: &mut Vec<ComponentId>) {
+    fn sets(&id: &ComponentId, out: &mut Vec<ComponentId>) {
         if Home::of::<T>() == Home::Set {
             out.push(id);
         }
@@ -193,8 +191,8 @@ unsafe impl<T: Component<Writes: TracksRows>> Term for Ref<'_, T> {
         unsafe { <&T>::selects(values, row) }
     }
 
-    fn sparse(id: &ComponentId, out: &mut Vec<ComponentId>) {
-        <&T>::sparse(id, out);
+    fn sets(id: &ComponentId, out: &mut Vec<ComponentId>) {
+        <&T>::sets(id, out);
     }
 }
 
@@ -209,7 +207,7 @@ unsafe impl<T: Component<Writes: TracksRows>> QueryData for Ref<'_, T> {
         let row = values.row(row).expect("the row was selected");
         // SAFETY: as for `&T`.
         let value = unsafe { values.ptr(row).as_ref() };
-        Ref::new(value, values.column.ticks(row), values.run)
+        Ref::new(value, values.changes().ticks(row), values.run)
     }
 }
 
@@ -249,8 +247,8 @@ unsafe impl<T: Component<Writes: WritesInPlace>> Term for &mut T {
         unsafe { <&T>::selects(values, row) }
     }
 
-    fn sparse(id: &ComponentId, out: &mut Vec<ComponentId>) {
-        <&T>::sparse(id, out);
+    fn sets(id: &ComponentId, out: &mut Vec<ComponentId>) {
+        <&T>::sets(id, out);
     }
 }
 
@@ -271,12 +269,12 @@ unsafe impl<T: Component<Writes: WritesInPlace>> QueryData for &mut T {
     unsafe fn item<'w>(values: &Self::Columns<'w>, row: Row) -> Self::Item<'w> {
         let row = values.row(row).expect("the row was selected");
         if !T::Writes::TRACKS_ROWS && Home::of::<T>() != Home::Table {
-            values.column.set_changed(row, values.run.this);
+            values.changes().write(row, values.run.this);
         }
         // SAFETY: the row exists; the declared write and the caller exclude
         // every other use of it.
         let value = unsafe { values.ptr(row).as_mut() };
-        T::Writes::wrap(value, || values.column.stamp(row, values.run))
+        T::Writes::wrap(value, || values.changes().stamp(row, values.run))
     }
 }
 
@@ -522,8 +520,8 @@ macro_rules! tuple_term {
                 true $(&& unsafe { $t::selects(&columns.$i, row) })*
             }
 
-            fn sparse(state: &Self::State, out: &mut Vec<ComponentId>) {
-                $($t::sparse(&state.$i, out);)*
+            fn sets(state: &Self::State, out: &mut Vec<ComponentId>) {
+                $($t::sets(&state.$i, out);)*
             }
         }
     };

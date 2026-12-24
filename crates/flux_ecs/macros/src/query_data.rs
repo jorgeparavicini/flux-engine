@@ -156,11 +156,11 @@ impl Query<'_> {
                     unsafe { <#fields as ::flux_ecs::__private::Term>::selects(columns, row) }
                 }
 
-                fn sparse(
+                fn sets(
                     state: &Self::State,
                     out: &mut ::std::vec::Vec<::flux_ecs::__private::ComponentId>,
                 ) {
-                    <#fields as ::flux_ecs::__private::Term>::sparse(state, out);
+                    <#fields as ::flux_ecs::__private::Term>::sets(state, out);
                 }
             }
 

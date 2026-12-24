@@ -30,7 +30,7 @@ pub struct Table {
     reacting_to_leaving: Box<[ComponentId]>,
     entities: Vec<Entity>,
     /// Components without data that some of the entities have.
-    pub(crate) flags: FlagSet,
+    flags: FlagSet,
     /// Rows every column has room for.
     capacity: usize,
 }
@@ -147,7 +147,9 @@ impl Table {
         if self.len() < self.capacity {
             self.resize(self.len());
             self.entities.shrink_to_fit();
-            self.columns.iter_mut().for_each(Column::shrink_ticks);
+            for column in &mut self.columns {
+                column.history.shrink_to(self.entities.len());
+            }
         }
     }
 
@@ -177,6 +179,14 @@ impl Table {
         }
         self.capacity = capacity;
         guard.disarm();
+    }
+
+    pub(crate) const fn flags(&self) -> &FlagSet {
+        &self.flags
+    }
+
+    pub(crate) const fn flags_mut(&mut self) -> &mut FlagSet {
+        &mut self.flags
     }
 
     /// Appends a row for `entity` and returns it.
@@ -213,7 +223,7 @@ impl Table {
         name(rows.clone(), &mut self.entities);
         assert!(self.len() == end, "every row has an entity");
         for column in &mut self.columns {
-            column.enter_all_new(rows.clone(), now);
+            column.history.enter_all_new(rows.clone(), now);
         }
     }
 

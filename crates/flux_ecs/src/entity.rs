@@ -122,19 +122,19 @@ impl Ties {
 
     /// It was in the sparse set at this position in the list of all, or in
     /// one of the few that share its bit.
-    pub const fn set(position: usize) -> Self {
+    pub const fn of_set(position: usize) -> Self {
         let bits = (u32::BITS - Self::OTHERS) as usize;
         Self(1 << Self::OTHERS << (position % bits))
     }
 
     /// Whether the two have any in common.
     #[inline]
-    pub const fn meet(self, others: Self) -> bool {
+    pub const fn intersects(self, others: Self) -> bool {
         self.0 & others.0 != 0
     }
 
     #[must_use]
-    pub const fn and(self, others: Self) -> Self {
+    pub const fn union(self, others: Self) -> Self {
         Self(self.0 | others.0)
     }
 }
@@ -289,7 +289,7 @@ impl Entities {
     pub fn tie(&mut self, entity: Entity, ties: Ties) {
         debug_assert!(self.is_alive(entity), "tied a dead entity");
         let slot = self.slots.get_mut(entity.index());
-        slot.ties = slot.ties.and(ties);
+        slot.ties = slot.ties.union(ties);
     }
 
     /// Ends the life of `entity`, which is alive, and returns where it was and

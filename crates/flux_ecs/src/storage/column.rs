@@ -1,13 +1,9 @@
 //! One component's values for the rows of a table, type-erased.
 
+use super::history::{History, Place};
 use crate::component::{ComponentInfo, Home};
-use crate::tick::{RowTicks, Run, Stamp, Tick, Ticks, TicksRef};
 use std::alloc::{Layout, handle_alloc_error};
-use std::ops::Range;
 use std::ptr::NonNull;
-
-/// Rows that share a pair of change ticks.
-pub const BLOCK_ROWS: usize = 256;
 
 /// A growable array of values of one erased type, with their change ticks.
 ///
@@ -17,13 +13,7 @@ pub struct Column {
     data: NonNull<u8>,
     item: Layout,
     drop: Option<unsafe fn(*mut u8, usize)>,
-    /// One entry per started block: the newest ticks of its rows.
-    blocks: Vec<Ticks>,
-    /// False in sparse sets, where neighbours have nothing in common and
-    /// everyone goes by the ticks of rows.
-    has_blocks: bool,
-    /// One entry per row, for components that track rows.
-    rows: Option<RowTicks>,
+    pub history: History,
 }
 
 // SAFETY: the values are `Send + Sync`, which `Component` requires, and a
@@ -38,46 +28,9 @@ impl Column {
             data: info.layout.dangling_ptr(),
             item: info.layout,
             drop: info.drop,
-            blocks: Vec::new(),
-            has_blocks: info.home != Home::Set,
-            rows: info.track_rows.then(RowTicks::default),
+            // Neighbours in a sparse set have nothing in common.
+            history: History::new(info.home != Home::Set, info.track_rows),
         }
-    }
-
-    /// A column of a type without data, which only has ticks.
-    pub const fn without_values(layout: Layout) -> Self {
-        assert!(layout.size() == 0, "there would be values");
-        Self {
-            data: layout.dangling_ptr(),
-            item: layout,
-            drop: None,
-            blocks: Vec::new(),
-            has_blocks: true,
-            rows: None,
-        }
-    }
-
-    pub const fn layout(&self) -> Layout {
-        self.item
-    }
-
-    /// Records in the block of `row`, if necessary a new one, that something
-    /// with `ticks` is there. Only for columns
-    /// [`without_values`](Self::without_values).
-    #[inline]
-    pub fn note(&mut self, row: usize, ticks: TicksRef<'_>) {
-        let block = row / BLOCK_ROWS;
-        if block >= self.blocks.len() {
-            self.blocks.resize_with(block + 1, Ticks::default);
-        }
-        self.blocks[block].merge(ticks);
-    }
-
-    /// Gives back the ticks of blocks that start at `row` or later, for columns
-    /// [`without_values`](Self::without_values).
-    pub fn forget_rows_from(&mut self, row: usize) {
-        self.blocks.truncate(row.div_ceil(BLOCK_ROWS));
-        self.shrink_ticks();
     }
 
     /// The memory that `rows` values take, or `None` if that is too much.
@@ -111,14 +64,6 @@ impl Column {
         self.data = data;
     }
 
-    /// Gives back the room for ticks of rows there are not.
-    pub fn shrink_ticks(&mut self) {
-        self.blocks.shrink_to_fit();
-        if let Some(rows) = &mut self.rows {
-            rows.shrink_to_fit();
-        }
-    }
-
     /// Releases the memory without dropping any value.
     ///
     /// # Safety
@@ -143,6 +88,21 @@ impl Column {
         // SAFETY: the offset stays inside the block; for zero-sized values it
         // is 0.
         unsafe { self.data.as_ptr().add(row * self.item.size()) }
+    }
+
+    /// The value at `row`, along with its changes.
+    ///
+    /// # Safety
+    ///
+    /// As for [`ptr`](Self::ptr).
+    #[inline]
+    pub unsafe fn place(&self, row: usize) -> Place<'_> {
+        Place {
+            // SAFETY: passed on from the caller.
+            value: unsafe { self.ptr(row) },
+            row,
+            changes: self.history.changes(),
+        }
     }
 
     /// The first value.
@@ -176,7 +136,7 @@ impl Column {
     /// afterwards.
     #[inline]
     pub unsafe fn swap_with_last(&mut self, row: usize, last: usize) {
-        self.pull_ticks(row, last);
+        self.history.swap_remove(row, last);
         if row == last {
             return;
         }
@@ -204,122 +164,7 @@ impl Column {
         unsafe {
             std::ptr::copy_nonoverlapping(source.ptr(source_row), self.ptr(row), self.item.size());
         }
-        self.enter(row, source.ticks(source_row));
-    }
-
-    /// Records that a value added at `now`, the world's latest tick, occupies
-    /// `row`.
-    #[inline]
-    pub fn enter_new(&mut self, row: usize, now: Tick) {
-        if self.has_blocks {
-            if row.is_multiple_of(BLOCK_ROWS) {
-                self.blocks.push(Ticks::added_at(now));
-            } else {
-                self.blocks[row / BLOCK_ROWS] = Ticks::added_at(now);
-            }
-        }
-        if let Some(rows) = &mut self.rows {
-            rows.push(Ticks::added_at(now).by_ref());
-        }
-    }
-
-    /// [`enter_new`](Self::enter_new) for several rows, the last ones.
-    pub fn enter_all_new(&mut self, rows: Range<usize>, now: Tick) {
-        if rows.is_empty() {
-            return;
-        }
-        // The first may share its block with older rows, whose newest ticks
-        // are now these.
-        self.blocks.truncate(rows.start / BLOCK_ROWS);
-        let blocks = rows.end.div_ceil(BLOCK_ROWS);
-        self.blocks.resize_with(blocks, || Ticks::added_at(now));
-        if let Some(ticks) = &mut self.rows {
-            ticks.extend_to(rows.end, now);
-        }
-    }
-
-    /// Records that a value with `ticks` now occupies `row`.
-    #[inline]
-    fn enter(&mut self, row: usize, ticks: TicksRef<'_>) {
-        let block = row / BLOCK_ROWS;
-        if block == self.blocks.len() {
-            self.blocks.push(Ticks::default());
-        }
-        self.blocks[block].merge(ticks);
-        if let Some(rows) = &mut self.rows {
-            debug_assert_eq!(rows.added.len(), row, "rows are entered in order");
-            rows.push(ticks);
-        }
-    }
-
-    /// Records that the value at `row` was written at `tick`.
-    pub fn set_changed(&self, row: usize, tick: Tick) {
-        if self.has_blocks {
-            self.blocks[row / BLOCK_ROWS].changed.set(tick);
-        }
-        if let Some(rows) = &self.rows {
-            rows.changed[row].set(tick);
-        }
-    }
-
-    /// Records that any of `rows`, of which there are some, may be written at
-    /// `tick`.
-    #[inline]
-    pub fn set_blocks_changed(&self, rows: Range<usize>, tick: Tick) {
-        debug_assert!(!rows.is_empty(), "nothing is not written");
-        if rows.len() == 1 {
-            self.blocks[rows.start / BLOCK_ROWS].changed.set(tick);
-            return;
-        }
-        for block in &self.blocks[rows.start / BLOCK_ROWS..rows.end.div_ceil(BLOCK_ROWS)] {
-            block.changed.set(tick);
-        }
-    }
-
-    /// The most precise ticks known for `row`: its own, or its block's.
-    #[inline]
-    pub fn ticks(&self, row: usize) -> TicksRef<'_> {
-        self.rows.as_ref().map_or_else(
-            || self.blocks[row / BLOCK_ROWS].by_ref(),
-            |rows| rows.get(row),
-        )
-    }
-
-    pub fn blocks(&self) -> &[Ticks] {
-        &self.blocks
-    }
-
-    /// The ticks of every row, if they are tracked.
-    pub const fn rows(&self) -> Option<&RowTicks> {
-        self.rows.as_ref()
-    }
-
-    /// Where a write to `row` is recorded.
-    #[inline]
-    pub fn stamp(&self, row: usize, run: Run) -> Stamp<'_> {
-        Stamp {
-            own: self.ticks(row),
-            block: (self.rows.is_some() && self.has_blocks)
-                .then(|| &self.blocks[row / BLOCK_ROWS].changed),
-            run,
-        }
-    }
-
-    /// Tick side of [`swap_with_last`](Self::swap_with_last): the last row's
-    /// history must not be lost with its block.
-    #[inline]
-    fn pull_ticks(&mut self, row: usize, last: usize) {
-        let (to, from) = (row / BLOCK_ROWS, last / BLOCK_ROWS);
-        if to != from && self.has_blocks {
-            let (head, tail) = self.blocks.split_at_mut(from);
-            let rows = self.rows.as_ref();
-            head[to].merge(rows.map_or_else(|| tail[0].by_ref(), |rows| rows.get(last)));
-        }
-        if last.is_multiple_of(BLOCK_ROWS) {
-            self.blocks.truncate(from);
-        }
-        if let Some(rows) = &mut self.rows {
-            rows.swap_remove(row);
-        }
+        let ticks = source.history.changes().ticks(source_row);
+        self.history.enter(row, ticks);
     }
 }

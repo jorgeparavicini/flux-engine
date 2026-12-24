@@ -2,7 +2,7 @@
 
 use flux_ecs::{
     Added, BoxError, Changed, ChildOf, Commands, Component, Entity, EventReader, EventWriter,
-    IntoSystems, Local, MaybeChanged, NonSend, NonSendMut, NonSendResources, ParamSet, Query,
+    IntoSystems, Local, MaybeChanged, NonSend, NonSendMut, NonSendResources, Or, ParamSet, Query,
     QueryState, Ref, Res, ResMut, Resource, Schedule, Single, Sources, SystemParam, SystemSet,
     With, Without, World, condition, propagate,
 };
@@ -135,16 +135,87 @@ fn faulty_schedules_are_explained() {
 }
 
 #[test]
-fn filters_on_table_components_settle_conflicts_and_sparse_ones_do_not() {
+fn filters_settle_conflicts_wherever_the_component_is_kept() {
     #[derive(Component)]
     #[component(sparse)]
-    struct Loose;
+    struct Marked;
+    #[derive(Component)]
+    #[component(sparse)]
+    struct Weighed(#[expect(dead_code, reason = "keeps it from being a flag")] u8);
 
-    fn apart(_: Query<&mut A, With<Tag>>, _: Query<&A, Without<Tag>>) {}
-    fn entangled(_: Query<&mut A, With<Loose>>, _: Query<&A, Without<Loose>>) {}
+    type Changes<F> = (F, MaybeChanged<A>);
+    type Either = Or<(With<Marked>, With<Tag>)>;
+
+    fn by_table(_: Query<&mut A, With<Tag>>, _: Query<&A, Without<Tag>>) {}
+    fn by_flag(_: Query<&mut A, With<Marked>>, _: Query<&A, Without<Marked>>) {}
+    fn by_set(_: Query<(&mut A, &Weighed)>, _: Query<&mut A, Without<Weighed>>) {}
+    // Blocks are shared by entities that only a flag tells apart, but not by
+    // those of different tables.
+    fn blocks_by_table(_: Query<&mut A, With<Tag>>, _: Query<&A, Changes<Without<Tag>>>) {}
+    fn blocks_by_flag(_: Query<&mut A, With<Marked>>, _: Query<&A, Changes<Without<Marked>>>) {}
+    fn one_of(_: Query<&mut A, Either>, _: Query<&A, Without<Marked>>) {}
+
     let mut world = World::new();
-    world.run_system(apart).unwrap();
-    panic_message(|| world.run_system(entangled).unwrap());
+    world.run_system(by_table).unwrap();
+    world.run_system(by_flag).unwrap();
+    world.run_system(by_set).unwrap();
+
+    world.run_system(blocks_by_table).unwrap();
+    panic_message(|| world.run_system(blocks_by_flag).unwrap());
+    panic_message(|| world.run_system(one_of).unwrap());
+}
+
+/// Entities next to each other, written by two systems at once.
+#[test]
+fn systems_that_a_flag_keeps_apart_share_tables() {
+    #[derive(Component)]
+    #[component(sparse)]
+    struct Odd;
+    #[derive(Component)]
+    #[component(tracked)]
+    struct Watched(usize);
+    fn odd(mut all: Query<(&mut A, &mut Watched), With<Odd>>) {
+        for (a, mut watched) in &mut all {
+            a.0 += 1;
+            watched.0 += 1;
+        }
+    }
+    fn even(mut all: Query<(&mut A, &mut Watched), Without<Odd>>) {
+        for (a, mut watched) in &mut all {
+            a.0 += 2;
+            watched.0 += 2;
+        }
+    }
+    fn look(
+        blocks: Query<&A, MaybeChanged<A>>,
+        rows: Query<&Watched, Changed<Watched>>,
+        mut log: ResMut<Counter>,
+    ) {
+        assert_eq!((blocks.count(), rows.count()), (300, 300));
+        log.0 += 1;
+    }
+    let mut world = World::new();
+    world.insert_resource(Counter(0));
+    let entities = world.spawn_batch((0..300).map(|_| (A(0), Watched(0))));
+    for entity in entities.iter().skip(1).step_by(2) {
+        world.insert(*entity, Odd);
+    }
+    // Looks from before, between and after the two.
+    let mut schedule = schedule((odd, look, even));
+    let runs = if cfg!(miri) { 3 } else { 100 };
+    for _ in 0..runs {
+        schedule.run(&mut world).unwrap();
+    }
+    let mut apart = Schedule::new();
+    apart.add((odd, even));
+    apart.run(&mut world).unwrap();
+    assert_eq!(apart.implicit_order(&mut world), []);
+    assert_eq!(world.resource::<Counter>().unwrap().0, runs);
+    for (n, &entity) in entities.iter().enumerate() {
+        let expected = (runs + 1) * if n % 2 == 1 { 1 } else { 2 };
+        assert_eq!(world.get::<A>(entity).unwrap().0, expected as _);
+        assert_eq!(world.get::<Watched>(entity).unwrap().0, expected as usize);
+    }
 }
 
 /// A resource system groups share, through a derived parameter.

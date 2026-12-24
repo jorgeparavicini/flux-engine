@@ -295,3 +295,62 @@ fn a_tracked_marker_is_noticed_one_by_one() {
     world.insert(entities[8], Fresh);
     assert_eq!(world.run_system(new).unwrap(), 2);
 }
+
+/// There is no value to point at, but there are ticks to record in.
+#[test]
+fn writing_a_marker_itself_is_recorded() {
+    #[derive(Component, Debug, Default)]
+    #[component(sparse)]
+    #[repr(align(64))]
+    struct Aligned;
+    #[derive(Resource, Default)]
+    struct Seen(Vec<usize>);
+    fn look(changed: Query<&Aligned, MaybeChanged<Aligned>>, mut seen: ResMut<Seen>) {
+        assert!(
+            changed
+                .iter()
+                .all(|marker| std::ptr::from_ref(marker).addr() % 64 == 0)
+        );
+        seen.0.push(changed.iter().count());
+    }
+    let mut world = World::new();
+    world.insert_resource(Seen::default());
+    let entities = world.spawn_batch((0..600).map(Number));
+    for at in [0, 255, 256, 599] {
+        world.insert(entities[at], Aligned);
+    }
+    let mut schedule = Schedule::new();
+    schedule.add(look);
+    let mut check = |world: &mut World, expected: usize| {
+        schedule.run(world).unwrap();
+        assert_eq!(world.resource::<Seen>().unwrap().0.last(), Some(&expected));
+    };
+    check(&mut world, 4);
+    check(&mut world, 0);
+    *world.get_mut::<Aligned>(entities[256]).unwrap() = Aligned;
+    check(&mut world, 1);
+    let mut all = world.query::<&mut Aligned>();
+    all.on(&mut world)
+        .get_mut(entities[255])
+        .map(|marker| *marker = Aligned)
+        .unwrap();
+    check(&mut world, 2);
+    let mut optional = world.query::<(Entity, Option<&mut Aligned>)>();
+    for (entity, marker) in &mut optional.on(&mut world) {
+        if let (true, Some(marker)) = (entity == entities[599], marker) {
+            *marker = Aligned;
+        }
+    }
+    check(&mut world, 4);
+    // Moving to another table or a smaller one is no change.
+    world.insert(entities[599], Elsewhere);
+    for &entity in &entities[10..500] {
+        world.despawn(entity);
+    }
+    world.shrink_to_fit();
+    check(&mut world, 0);
+    for marker in &mut all.on(&mut world) {
+        *marker = Aligned;
+    }
+    check(&mut world, 2);
+}

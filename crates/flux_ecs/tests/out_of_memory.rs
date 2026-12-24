@@ -4,7 +4,7 @@
 #![feature(alloc_error_hook)]
 #![cfg(all(unix, not(miri)))]
 
-use flux_ecs::{ChildOf, Commands, Component, Entity, World};
+use flux_ecs::{ChildOf, Commands, Component, Entity, With, World};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -52,6 +52,9 @@ struct Mark(String);
 #[derive(Component, PartialEq, Debug)]
 #[component(sparse)]
 struct Stain(String);
+#[derive(Component)]
+#[component(sparse)]
+struct Seen;
 
 const CHILD: &str = "FLUX_ECS_FAIL_AFTER";
 
@@ -70,6 +73,7 @@ fn change(fail_after: usize) {
         LEFT.set(fail_after);
         world.spawn((Name(text()), Label(text())));
         world.insert(entities[0], Mark(text()));
+        world.insert(entities[1], Seen);
         world.take::<Name>(entities[1]);
         world.remove::<Label>(entities[2]);
         world.shrink_to_fit();
@@ -100,6 +104,10 @@ fn change(fail_after: usize) {
         let new = world.spawn(Label(text()));
         assert!(!seen.contains(&new) && world.components(new).count() == 1);
     }
+    let mut marked = world.query_filtered::<Entity, With<Seen>>();
+    let marked: Vec<Entity> = marked.on(&mut world).iter().collect();
+    assert!(marked.is_empty() || marked == [entities[1]]);
+    assert_eq!(world.has::<Seen>(entities[1]), !marked.is_empty());
     for entity in entities {
         assert!(
             world

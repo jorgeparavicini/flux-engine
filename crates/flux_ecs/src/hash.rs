@@ -1,6 +1,6 @@
 //! Hashing for keys that are already well distributed or densely numbered.
 
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 pub type FastMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
@@ -41,5 +41,41 @@ impl Hasher for FastHasher {
 
     fn write_usize(&mut self, value: usize) {
         self.write_u64(value as u64);
+    }
+}
+
+/// A map whose last answer is at hand, for keys that tend to come in rows of the
+/// same.
+pub struct RecentMap<K, V> {
+    map: FastMap<K, V>,
+    recent: Option<(K, V)>,
+}
+
+impl<K, V> Default for RecentMap<K, V> {
+    fn default() -> Self {
+        Self {
+            map: FastMap::default(),
+            recent: None,
+        }
+    }
+}
+
+impl<K: Copy + Eq + Hash, V: Copy> RecentMap<K, V> {
+    #[inline]
+    pub fn get(&mut self, key: K) -> Option<V> {
+        match self.recent {
+            Some((recent, value)) if recent == key => Some(value),
+            _ => {
+                let value = *self.map.get(&key)?;
+                self.recent = Some((key, value));
+                Some(value)
+            }
+        }
+    }
+
+    /// Adds a key that is not there yet.
+    pub fn insert(&mut self, key: K, value: V) {
+        let previous = self.map.insert(key, value);
+        debug_assert!(previous.is_none(), "answers do not change");
     }
 }

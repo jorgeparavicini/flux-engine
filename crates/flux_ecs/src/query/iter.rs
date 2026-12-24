@@ -78,7 +78,7 @@ impl<'w> Trail<'w> {
     /// The next entity in a matched table: its row there, and its place in the
     /// set. From now on `columns` are of that table.
     ///
-    /// There is nothing to touch yet: queries that look at sparse components
+    /// There is nothing to touch yet: queries that look at a sparse set
     /// judge every row by itself.
     ///
     /// # Safety
@@ -95,7 +95,7 @@ impl<'w> Trail<'w> {
         query: &Query<'w, '_, D, F>,
         columns: &mut Option<Columns<'w, D, F>>,
     ) -> Option<(usize, Driver)> {
-        debug_assert!(Columns::<D, F>::SELECTS_ROWS, "see `Term::sparse`");
+        debug_assert!(Columns::<D, F>::SELECTS_ROWS, "see `Term::sets`");
         let structure = &query.world.structure;
         for row in self.rows.by_ref() {
             let entity = self.set.table().entities()[row];
@@ -126,9 +126,9 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
         let structure = &query.world.structure;
         let sets = query
             .prepared()
-            .sparse
+            .sets
             .iter()
-            .filter_map(|&id| structure.sparse(id));
+            .filter_map(|&id| structure.set(id));
         let smallest = sets.min_by_key(|set| set.table().len()).filter(|set| {
             let mut tables = query.prepared().matched.iter();
             let mut rows = 0;
