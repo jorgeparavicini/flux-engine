@@ -143,7 +143,9 @@ system. Outside of one there is nobody to tell, so it panics.
 
 ## Commands
 
-Recorded as closures in one buffer per `Commands` parameter. Entity ids are real
+Recorded as closures in one buffer per `Commands` parameter, which keeps its
+memory. They are applied as an operation like any other, see above: there is one
+path for whatever changes a world later, and one place that cleans up. Entity ids are real
 at once: the `Commands` of a stage deal out free slots one by one and then whole
 pages, each its own, so they need no synchronisation and ids do not depend on
 timing. Ids of failed systems are never used again, as they may have escaped.
@@ -151,7 +153,7 @@ timing. Ids of failed systems are never used again, as they may have escaped.
 ## Hierarchies
 
 `propagate` marks what changed and the way up from there, and visits only that
-and what is below it. If much changed, it visits everything without asking.
+and everything below it. If much changed, it visits everything without asking.
 
 ## Schedule
 
@@ -163,7 +165,8 @@ first. The plan is a list of *stages*, with commands applied between them:
   after, whether told to or because of a conflict, so it sees what they did;
 - a system with commands is in no earlier stage than any system before it in the
   sequence, so nobody sees the work of a later system;
-- a system with `&mut World` has a stage to itself.
+- a system with `&mut World` has a stage to itself, even next to systems that
+  touch nothing.
 
 Within a stage, a system starts as soon as those it waits for are done, on
 whichever thread finished the last of them.
@@ -187,5 +190,5 @@ misses nothing.
 | stages | a system waiting for commands it does not need |
 | ids that do not depend on timing | commands inside `par_for_each`; use `par_filter_map` |
 | ties per entity, not a list of its sparse sets | despawning an entity with sparse components asks every sparse set |
-| sparse markers, not enable bits in tables | visiting only the enabled of many entities at full speed; `chunks_mut` on them |
+| sparse markers, not enable bits in tables | visiting the marked among many entities costs a test per row, about twice what bevy takes; `chunks_mut` on them |
 | checked handles everywhere | about a nanosecond per lookup |

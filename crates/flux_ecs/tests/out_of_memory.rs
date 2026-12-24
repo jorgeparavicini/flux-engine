@@ -4,9 +4,10 @@
 #![feature(alloc_error_hook)]
 #![cfg(all(unix, not(miri)))]
 
-use flux_ecs::{Component, World};
+use flux_ecs::{ChildOf, Commands, Component, Entity, World};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::Command;
 
@@ -48,6 +49,9 @@ struct Label(String);
 #[derive(Component, PartialEq, Debug)]
 #[component(sparse)]
 struct Mark(String);
+#[derive(Component, PartialEq, Debug)]
+#[component(sparse)]
+struct Stain(String);
 
 const CHILD: &str = "FLUX_ECS_FAIL_AFTER";
 
@@ -57,8 +61,11 @@ fn change(fail_after: usize) {
     let text = || String::from("some text on the heap");
     let mut world = World::new();
     let entities: Vec<_> = (0..4)
-        .map(|_| world.spawn((Name(text()), Label(text()))))
+        .map(|_| world.spawn((Name(text()), Label(text()), Mark(text()), Stain(text()))))
         .collect();
+    // Prepared before, and caught up with new tables during the failure.
+    let mut every_name = world.query::<(Entity, &mut Name)>();
+    assert_eq!(every_name.on(&mut world).count(), 4);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         LEFT.set(fail_after);
         world.spawn((Name(text()), Label(text())));
@@ -67,11 +74,32 @@ fn change(fail_after: usize) {
         world.remove::<Label>(entities[2]);
         world.shrink_to_fit();
         world.spawn((Name(text()), Label(text()), Mark(text())));
+        world.despawn(entities[3]);
+        world.insert(entities[0], ChildOf(entities[1]));
+        let _ = world.run_system(move |mut commands: Commands| {
+            commands.spawn(Name(text()));
+            commands.spawn(Name(text()));
+        });
+        every_name.on(&mut world);
     }));
     LEFT.set(usize::MAX);
 
     let mut names = world.query::<&Name>();
     assert!(names.on(&mut world).iter().all(|name| name.0 == text()));
+    let mut seen = HashSet::new();
+    for (entity, name) in &mut every_name.on(&mut world) {
+        assert!(seen.insert(entity), "{entity:?} is listed twice");
+        name.0 = text();
+    }
+    for entity in &entities[..2] {
+        world.insert(*entity, ChildOf(entities[2]));
+    }
+    let sources = world.sources::<ChildOf>(entities[2]);
+    assert_eq!(sources.iter().collect::<HashSet<_>>().len(), sources.len());
+    for _ in 0..3 {
+        let new = world.spawn(Label(text()));
+        assert!(!seen.contains(&new) && world.components(new).count() == 1);
+    }
     for entity in entities {
         assert!(
             world
@@ -89,7 +117,7 @@ fn running_out_of_memory_never_leaves_storage_half_changed() {
         return;
     }
     let mut aborted = 0;
-    for fail_after in 0..60 {
+    for fail_after in 0..90 {
         let output = Command::new(std::env::current_exe().unwrap())
             .env(CHILD, fail_after.to_string())
             .output()

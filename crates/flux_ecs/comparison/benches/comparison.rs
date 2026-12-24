@@ -94,9 +94,25 @@ fn contest<E: Engine>(c: &mut Criterion) {
         });
     });
 
+    E::make_selectable(&mut world, &entities);
     bench("toggle_10k", &mut |b| {
-        b.iter(|| E::toggle_each(&mut world, &entities));
+        b.iter(|| {
+            E::select(&mut world, &entities);
+            E::deselect(&mut world, &entities);
+        });
     });
+
+    // Every other one, which is the worst case for whoever keeps the marked
+    // apart from the rest.
+    let half: Vec<E::Entity> = entities.iter().copied().step_by(2).collect();
+    E::select(&mut world, &half);
+    let mut query = E::selected(&mut world);
+    assert_eq!(E::integrate_selected(&mut world, &mut query), half.len());
+    bench("iterate_selected_5k", &mut |b| {
+        b.iter(|| E::integrate_selected(&mut world, &mut query));
+    });
+    E::deselect(&mut world, &half);
+    assert_eq!(E::integrate_selected(&mut world, &mut query), 0);
 
     let scattered = shuffled(&entities);
     let mut reading = E::reading(&mut world);

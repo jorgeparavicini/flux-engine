@@ -3,15 +3,16 @@
 use super::{DeferredWorld, World, WorldId};
 use crate::Entity;
 use crate::bundle::BundleId;
-use crate::command::CommandQueue;
+use crate::command::{CommandQueue, Deferred};
 use crate::component::ComponentId;
 use crate::entity::{Lane, Tie};
 use crate::hash::FastMap;
 use crate::observer::{Cause, Signal, Trigger};
 use crate::reaction::Lifecycle;
 use crate::relation::OnTargetDespawn;
+use crate::storage::AbortOnUnwind;
 use crate::structure::Positions;
-use crate::system::{Adopted, Fallible, Host, IntoSystem, SystemError, SystemOutput, SystemRunner};
+use crate::system::{Fallible, Host, IntoSystem, SystemError, SystemOutput, SystemRunner};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 /// How long a chain of commands, each caused by the previous one, may get
@@ -25,15 +26,23 @@ pub struct Observers {
     /// Those that watch a single entity.
     by_entity: FastMap<Entity, Vec<Observer>>,
     next_number: u64,
-    /// What hooks and observers recorded and is not applied yet.
-    pub queue: CommandQueue,
-    /// The entities that commands of the operation under way spawned. Some may
-    /// still be waiting for their components.
-    pub spawned: Vec<Entity>,
-    /// Whether an operation is under way that will see to the queue.
-    is_reacting: bool,
+    /// How many observers of either kind there are.
+    counts: FastMap<Trigger, usize>,
+    pub under_way: UnderWay,
     /// The observers that failed, while someone collects them.
     failures: Option<Vec<SystemError>>,
+}
+
+/// The operation being carried out, if any.
+#[derive(Default)]
+pub struct UnderWay {
+    /// Whether there is one, which will see to the queue.
+    is_reacting: bool,
+    /// Commands not applied yet.
+    pub queue: CommandQueue,
+    /// The entities that those spawned. Some may still be waiting for their
+    /// components.
+    pub spawned: Vec<Entity>,
 }
 
 struct Observer {
@@ -148,8 +157,10 @@ impl World {
             system.name()
         );
         let trigger = access.trigger().expect("counted above");
-        if let Trigger::Component(component, lifecycle) = trigger {
-            self.structure.observe(component, lifecycle);
+        let count = self.observers.counts.entry(trigger).or_default();
+        *count += 1;
+        if let (1, Trigger::Component(component, lifecycle)) = (*count, trigger) {
+            self.structure.observe(component, lifecycle, true);
         }
         let number = self.observers.next_number;
         self.observers.next_number += 1;
@@ -177,12 +188,28 @@ impl World {
             Place::Everywhere(trigger) => self.observers.by_trigger.get_mut(&trigger),
             Place::At(entity) => self.observers.by_entity.get_mut(&entity),
         };
-        observers.is_some_and(|observers| {
-            let position = observers.iter().position(|other| other.number == id.number);
-            position
-                .map(|position| observers.remove(position))
-                .is_some()
-        })
+        let removed = observers.and_then(|observers| {
+            let mut all = observers.iter();
+            let position = all.position(|other| other.number == id.number)?;
+            Some(observers.remove(position))
+        });
+        let found = removed.is_some();
+        self.forget(removed);
+        found
+    }
+
+    /// Accounts for observers that were removed, and drops them. What nobody
+    /// observes any more costs nothing any more.
+    fn forget(&mut self, observers: impl IntoIterator<Item = Observer>) {
+        let observers: Vec<Observer> = observers.into_iter().collect();
+        for Observer { trigger, .. } in &observers {
+            let count = self.observers.counts.get_mut(trigger);
+            let count = count.expect("counted when it was made");
+            *count -= 1;
+            if let (0, Trigger::Component(component, lifecycle)) = (*count, *trigger) {
+                self.structure.observe(component, lifecycle, false);
+            }
+        }
     }
 
     /// Tells the observers of `S` what happened, and applies their commands.
@@ -207,12 +234,13 @@ impl World {
         let cause = Cause {
             entities,
             signal: Some(signal),
+            observer: None,
         };
         self.reacting(|world| world.run_observers(trigger, cause));
     }
 
-    /// Runs `operation`, then applies what hooks and observers recorded
-    /// meanwhile, and what follows from that.
+    /// Runs `operation`, then applies the commands recorded meanwhile, and what
+    /// follows from those. This is the one place where commands are applied.
     ///
     /// Each command's consequences come before the next command. Operations
     /// that are part of another leave their reactions to it, so a chain of
@@ -220,37 +248,36 @@ impl World {
     ///
     /// If anything panics, whatever is not applied yet is given up, along with
     /// the entities it was to fill.
-    pub(super) fn reacting<R>(&mut self, operation: impl FnOnce(&mut Self) -> R) -> R {
-        if self.observers.is_reacting {
+    pub(crate) fn reacting<R>(&mut self, operation: impl FnOnce(&mut Self) -> R) -> R {
+        if self.observers.under_way.is_reacting {
             return operation(self);
         }
-        self.observers.is_reacting = true;
+        self.observers.under_way.is_reacting = true;
         // Kept out here, so that a panic does not drop user values while it
         // unwinds.
         let mut pending = Vec::new();
         let result = catch_unwind(AssertUnwindSafe(|| {
             let result = operation(self);
-            self.apply_reactions(&mut pending);
+            self.apply_commands(&mut pending);
             result
         }));
-        self.observers.is_reacting = false;
-        let spawned = std::mem::take(&mut self.observers.spawned);
+        let UnderWay { queue, spawned, .. } = std::mem::take(&mut self.observers.under_way);
         result.unwrap_or_else(|panic| {
-            pending.push(std::mem::take(&mut self.observers.queue));
+            pending.push(queue);
             self.despawn_unplaced(&spawned);
             drop(pending);
             resume_unwind(panic)
         })
     }
 
-    fn apply_reactions(&mut self, pending: &mut Vec<CommandQueue>) {
+    fn apply_commands(&mut self, pending: &mut Vec<CommandQueue>) {
         loop {
-            if !self.observers.queue.is_empty() {
+            if !self.observers.under_way.queue.is_empty() {
                 assert!(
                     pending.len() < MAX_CHAIN,
                     "component hooks or observers keep triggering each other"
                 );
-                pending.push(std::mem::take(&mut self.observers.queue));
+                pending.push(std::mem::take(&mut self.observers.under_way.queue));
             }
             let Some(queue) = pending.last_mut() else {
                 return;
@@ -261,13 +288,46 @@ impl World {
         }
     }
 
-    /// Despawns those of `entities` that never got their components.
-    pub(crate) fn despawn_unplaced(&mut self, entities: &[Entity]) {
-        for &entity in entities {
-            if self.is_alive(entity) && self.structure.entities.location(entity).is_none() {
-                self.despawn(entity);
+    /// Takes over what systems recorded, to be applied by the operation under
+    /// way. Of systems that failed, nothing remains.
+    pub(crate) fn adopt(&mut self, systems: &mut [(&mut [Deferred], bool)]) {
+        let (mut taken, mut failed, mut discarded) = (Vec::new(), Vec::new(), Vec::new());
+        let mut first = 0;
+        for (deferred, succeeded) in systems {
+            for Deferred { queue, reserved } in &mut **deferred {
+                let count = std::mem::take(reserved);
+                taken.push(count);
+                if *succeeded {
+                    self.observers.under_way.queue.append(queue);
+                } else {
+                    discarded.push(std::mem::take(queue));
+                    failed.push(first..first + count);
+                }
+                first += count;
             }
         }
+        let entities = &mut self.structure.entities;
+        // A slot must not be free and in use at once.
+        let guard = AbortOnUnwind::arm();
+        let reserved = entities.commit(&taken);
+        guard.disarm();
+        // A failed system may have stored an id somewhere, so none of its ids
+        // may ever name another entity.
+        for &entity in failed.into_iter().flat_map(|lane| &reserved[lane]) {
+            entities.free(entity);
+        }
+        self.observers.under_way.spawned.extend(reserved);
+        // Last, because dropping commands runs user code.
+        drop(discarded);
+    }
+
+    /// Runs `run`, which runs systems, as if nothing else was under way: what
+    /// they cause is complete when it returns, even within a command.
+    pub(crate) fn undisturbed<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
+        let under_way = std::mem::take(&mut self.observers.under_way);
+        let result = catch_unwind(AssertUnwindSafe(|| run(self)));
+        self.observers.under_way = under_way;
+        result.unwrap_or_else(|panic| resume_unwind(panic))
     }
 
     /// Runs `run`, and returns the observers that failed meanwhile.
@@ -281,6 +341,15 @@ impl World {
         match result {
             Ok(result) => (result, failures.unwrap_or_default()),
             Err(panic) => resume_unwind(panic),
+        }
+    }
+
+    /// Despawns those of `entities` that never got their components.
+    fn despawn_unplaced(&mut self, entities: &[Entity]) {
+        for &entity in entities {
+            if self.is_alive(entity) && self.structure.entities.location(entity).is_none() {
+                self.despawn(entity);
+            }
         }
     }
 
@@ -331,7 +400,7 @@ impl World {
         }
         let kind = self.structure.components.info(relation).relation;
         let policy = kind.expect("a relation").on_target_despawn;
-        self.observers.queue.push(move |world| {
+        self.observers.under_way.queue.push(move |world| {
             if policy == OnTargetDespawn::Despawn && source != target {
                 world.despawn(source);
             } else if world.is_alive(source) {
@@ -369,7 +438,7 @@ impl World {
         }
         let cause = Cause {
             entities,
-            signal: None,
+            ..Cause::NONE
         };
         self.run_observers(Trigger::Component(component, lifecycle), cause);
     }
@@ -381,7 +450,8 @@ impl World {
     /// anything: whatever they cause happens after all of them are done.
     fn run_observers(&mut self, trigger: Trigger, cause: Cause<'_>) {
         if let Some(mut observers) = self.observers.by_trigger.remove(&trigger) {
-            let run = || self.run_each(&mut observers, trigger, cause);
+            let place = Place::Everywhere(trigger);
+            let run = || self.run_each(&mut observers, place, trigger, cause);
             let result = catch_unwind(AssertUnwindSafe(run));
             self.observers.by_trigger.insert(trigger, observers);
             result.unwrap_or_else(|panic| resume_unwind(panic));
@@ -397,16 +467,28 @@ impl World {
                 entities: std::slice::from_ref(entity),
                 ..cause
             };
-            let run = || self.run_each(&mut observers, trigger, cause);
+            let place = Place::At(*entity);
+            let run = || self.run_each(&mut observers, place, trigger, cause);
             let result = catch_unwind(AssertUnwindSafe(run));
             self.observers.by_entity.insert(*entity, observers);
             result.unwrap_or_else(|panic| resume_unwind(panic));
         }
     }
 
-    fn run_each(&mut self, observers: &mut [Observer], trigger: Trigger, cause: Cause<'_>) {
+    fn run_each(
+        &mut self,
+        observers: &mut [Observer],
+        place: Place,
+        trigger: Trigger,
+        cause: Cause<'_>,
+    ) {
         for observer in observers {
             if observer.trigger == trigger {
+                let id = self.name_observer(observer, place);
+                let cause = Cause {
+                    observer: Some(id),
+                    ..cause
+                };
                 self.run_observer(&mut observer.system, cause);
             }
         }
@@ -427,16 +509,7 @@ impl World {
         let run = || unsafe { observer.run(host, tick, lane) };
         let result = catch_unwind(AssertUnwindSafe(run));
         let succeeded = matches!(result, Ok(Ok(())));
-        let Adopted {
-            queues,
-            reserved,
-            discarded,
-        } = self.adopt(&mut [(observer.deferred_mut(), succeeded)]);
-        for mut queue in queues {
-            self.observers.queue.append(&mut queue);
-        }
-        self.observers.spawned.extend(reserved);
-        drop(discarded);
+        self.adopt(&mut [(observer.deferred_mut(), succeeded)]);
         match result {
             Err(panic) => resume_unwind(panic),
             Ok(Err(error)) if !error.is_benign() => match &mut self.observers.failures {
@@ -449,6 +522,7 @@ impl World {
 
     /// Drops the observers that watched `entity`, which is gone.
     pub(super) fn forget_observers_of(&mut self, entity: Entity) {
-        self.observers.by_entity.remove(&entity);
+        let observers = self.observers.by_entity.remove(&entity);
+        self.forget(observers.into_iter().flatten());
     }
 }

@@ -50,6 +50,12 @@ fn modules_only_use_their_own_layer_and_those_below() {
         for file in files {
             let text = fs::read_to_string(&file).unwrap();
             for other in used(&text) {
+                // Everything else has to be named by the module it is from.
+                assert!(
+                    other.starts_with(char::is_lowercase),
+                    "{} takes `{other}` from the root",
+                    file.display()
+                );
                 let Some(&other_layer) = layer_of.get(other) else {
                     // Macros and re-exports from the root.
                     continue;

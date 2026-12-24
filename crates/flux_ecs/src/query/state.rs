@@ -164,8 +164,10 @@ impl<DataState, FilterState, DataPlan: Copy, FilterPlan: Copy>
     {
         for (id, table) in world.structure.tables.iter_from(self.by_table.len()) {
             let plans = D::plan(&self.data, table).zip(F::plan(&self.filter, table));
-            self.matched.extend(plans.map(|plans| (id, plans)));
+            // In this order, running out of memory leaves nothing listed twice.
+            self.matched.reserve(1);
             self.by_table.push(plans);
+            self.matched.extend(plans.map(|plans| (id, plans)));
         }
     }
 }

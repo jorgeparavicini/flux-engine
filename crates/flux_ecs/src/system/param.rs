@@ -9,7 +9,7 @@ use crate::query::{
     PreparedQuery, Query, QueryData, QueryFilter, QueryState, SingleError, prepare,
 };
 use crate::relation::{Links, Relation};
-use crate::resource::{Res, ResMut, Resource, ResourceId};
+use crate::resource::{Res, Resource, ResourceId};
 use crate::tick::{Mut, Run, Stamp};
 use std::any::type_name;
 use std::cell::UnsafeCell;
@@ -144,6 +144,29 @@ unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Query<'_, '_, D, F> {
 ///
 /// A schedule skips the system while there is none, or more than one; ask for
 /// `Option<Single<..>>` to run without.
+///
+/// ```
+/// use flux_ecs::{Component, Query, Single, With, Without, World};
+///
+/// #[derive(Component)]
+/// struct Position(f32);
+/// #[derive(Component)]
+/// struct Player;
+///
+/// fn chase(
+///     player: Single<&Position, With<Player>>,
+///     mut others: Query<&mut Position, Without<Player>>,
+/// ) {
+///     for position in &mut others {
+///         position.0 += (player.0 - position.0).signum();
+///     }
+/// }
+/// # let mut world = World::new();
+/// # world.spawn((Position(5.0), Player));
+/// # let other = world.spawn(Position(0.0));
+/// # world.run_system(chase).unwrap();
+/// # assert_eq!(world.get::<Position>(other).unwrap().0, 1.0);
+/// ```
 pub struct Single<'w, D: QueryData, F: QueryFilter = ()> {
     item: D::Item<'w>,
     _filter: PhantomData<fn() -> F>,
@@ -269,7 +292,7 @@ resource_param!(Res, Resource, add_resource, false, |id, cx| {
     found.map(|(value, ticks)| Res::new(value, ticks, cx.run))
 });
 
-resource_param!(ResMut, Resource, add_resource, true, |id, cx| {
+resource_param!(Mut, Resource, add_resource, true, |id, cx| {
     // SAFETY: the declared write excludes every other use.
     let found = unsafe { cx.world().resources.get_mut::<T>(id) };
     found.map(|(value, ticks)| Mut::new(value, Stamp::of_resource(ticks, cx.run)))
@@ -356,9 +379,22 @@ unsafe impl SystemParam for Commands<'_, '_> {
 
 /// A value the system keeps between runs, as a system parameter. It starts as
 /// the default.
-pub struct Local<'s, T>(&'s mut T);
+///
+/// ```
+/// use flux_ecs::{Local, Schedule, World};
+///
+/// fn every_other_run(mut runs: Local<u32>) {
+///     *runs += 1;
+///     if runs.is_multiple_of(2) {
+///         println!("run {}", *runs);
+///     }
+/// }
+/// # let mut schedule = Schedule::new();
+/// # schedule.add(every_other_run).run(&mut World::new()).unwrap();
+/// ```
+pub struct Local<'s, T: Default + Send + Sync + 'static>(&'s mut T);
 
-impl<T> Deref for Local<'_, T> {
+impl<T: Default + Send + Sync + 'static> Deref for Local<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
@@ -366,7 +402,7 @@ impl<T> Deref for Local<'_, T> {
     }
 }
 
-impl<T> DerefMut for Local<'_, T> {
+impl<T: Default + Send + Sync + 'static> DerefMut for Local<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         self.0
     }
@@ -391,14 +427,15 @@ unsafe impl<T: Default + Send + Sync + 'static> SystemParam for Local<'_, T> {
 
 /// Finds entities by whom they point at, as a system parameter: the children
 /// of a parent, for `Sources<ChildOf>`.
-pub struct Sources<'w, R> {
+pub struct Sources<'w, R: Relation> {
     links: &'w Links,
+    run: Run,
     _relation: PhantomData<fn() -> R>,
 }
 
-impl<R> Copy for Sources<'_, R> {}
+impl<R: Relation> Copy for Sources<'_, R> {}
 
-impl<R> Clone for Sources<'_, R> {
+impl<R: Relation> Clone for Sources<'_, R> {
     fn clone(&self) -> Self {
         *self
     }
@@ -409,6 +446,12 @@ impl<'w, R: Relation> Sources<'w, R> {
     #[must_use]
     pub fn of(&self, target: Entity) -> &'w [Entity] {
         self.links.sources(target)
+    }
+
+    /// Whether `source` lost its `R`, or had it replaced, since this system
+    /// last ran.
+    pub(crate) fn has_lost_target(&self, source: Entity) -> bool {
+        self.links.unlinked(source) > self.run.last
     }
 }
 
@@ -429,6 +472,7 @@ unsafe impl<R: Relation> SystemParam for Sources<'_, R> {
     ) -> Result<Sources<'w, R>, ParamError> {
         Ok(Sources {
             links: cx.world().structure.links(id).expect("a relation"),
+            run: cx.run,
             _relation: PhantomData,
         })
     }
@@ -549,6 +593,13 @@ macro_rules! param_set {
                 let state = ($({
                     let mut own = all.nested();
                     let state = $p::init(world, &mut own);
+                    assert!(
+                        !all.is_disturbed_by(&own),
+                        "a `ParamSet` of system `{}` has `&mut World` next to a parameter that \
+                         relies on the world staying as it is; use the world for both, with a \
+                         `&mut QueryState<..>` parameter for queries",
+                        all.system()
+                    );
                     all.merge(&own);
                     state
                 },)*);

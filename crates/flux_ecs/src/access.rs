@@ -255,9 +255,10 @@ impl SystemAccess {
 
     /// Whether nothing is written, now or later.
     pub(crate) fn is_read_only(&self) -> bool {
-        self.commands == 0 && !self.writes()
+        self.commands == 0 && !self.writes() && self.non_send.writes.is_empty()
     }
 
+    /// Whether anything of the world is written.
     fn writes(&self) -> bool {
         let mut queries = self.queries.iter();
         self.is_exclusive()
@@ -278,8 +279,7 @@ impl SystemAccess {
     pub(crate) fn conflict(&self, other: &Self) -> Option<Contested> {
         if (self.whole > Whole::None && other.writes())
             || (other.whole > Whole::None && self.writes())
-            || (self.is_exclusive() && other.uses_world())
-            || (other.is_exclusive() && self.uses_world())
+            || self.is_disturbed_by(other)
         {
             return Some(Contested::World);
         }
@@ -293,6 +293,22 @@ impl SystemAccess {
             let mut others = other.queries.iter();
             others.find_map(|other| query.conflict(other).map(Contested::Component))
         })
+    }
+
+    /// Whether one could change the world under what the other prepared, even
+    /// if they take turns.
+    pub(crate) fn is_disturbed_by(&self, other: &Self) -> bool {
+        (self.is_exclusive() && other.uses_world()) || (other.is_exclusive() && self.uses_world())
+    }
+
+    /// What keeps the two from being in the same stage of a schedule, if
+    /// anything. A system with the whole world runs by itself, even next to
+    /// those that touch nothing of it.
+    pub(crate) fn rules_out(&self, other: &Self) -> Option<Contested> {
+        if self.is_exclusive() || other.is_exclusive() {
+            return Some(Contested::World);
+        }
+        self.conflict(other)
     }
 
     /// Adds everything `other` touches, which was [`nested`](Self::nested) in

@@ -5,8 +5,8 @@
 //! an order derived from the documentation rather than from the planner.
 
 use flux_ecs::{
-    BoxError, Commands, Component, Entity, IntoSystems, Query, ResMut, Resource, Schedule,
-    SystemSet, World,
+    BoxError, Commands, Component, Entity, IntoSystems, Query, QueryState, ResMut, Resource,
+    Schedule, SystemSet, World,
 };
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -25,6 +25,7 @@ struct Plan {
 
 #[derive(Debug, Clone)]
 struct Behaviour {
+    reach: Reach,
     /// The cell it appends its number to.
     writes: Option<usize>,
     reads: Option<usize>,
@@ -34,8 +35,31 @@ struct Behaviour {
     condition: Option<Condition>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Reach {
+    /// What the other fields say.
+    Some,
+    /// `&mut World`. It spawns directly, so that lasts even if it fails.
+    World,
+    /// No parameters at all.
+    Nothing,
+}
+
+impl Behaviour {
+    fn spawns(&self) -> bool {
+        self.spawns && self.reach != Reach::Nothing
+    }
+
+    /// Whether what it spawns is there afterwards, given that it ran.
+    fn takes_effect(&self) -> bool {
+        self.spawns() && (!self.fails || self.reach == Reach::World)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Condition {
+    /// Whether it is given after the system was added, if it is for the set.
+    is_late: bool,
     /// Whether it is given for the system's set rather than the system.
     for_set: bool,
     answer: bool,
@@ -43,22 +67,36 @@ struct Condition {
 
 fn plan() -> impl Strategy<Value = Plan> {
     let cell = || prop::option::of(0..CELLS);
-    let condition = (any::<bool>(), prop::bool::weighted(0.7))
-        .prop_map(|(for_set, answer)| Condition { for_set, answer });
+    let condition = (any::<bool>(), any::<bool>(), prop::bool::weighted(0.7)).prop_map(
+        |(is_late, for_set, answer)| Condition {
+            is_late,
+            for_set,
+            answer,
+        },
+    );
+    let reach = prop_oneof![
+        4 => Just(Reach::Some),
+        1 => Just(Reach::World),
+        1 => Just(Reach::Nothing),
+    ];
     let behaviour = (
+        reach,
         cell(),
         cell(),
         any::<bool>(),
         prop::bool::weighted(0.15),
         prop::option::weighted(0.4, condition),
     )
-        .prop_map(|(writes, reads, spawns, fails, condition)| Behaviour {
-            writes,
-            reads,
-            spawns,
-            fails,
-            condition,
-        });
+        .prop_map(
+            |(reach, writes, reads, spawns, fails, condition)| Behaviour {
+                reach,
+                writes,
+                reads,
+                spawns,
+                fails,
+                condition,
+            },
+        );
     (
         prop::collection::vec(behaviour, SYSTEMS),
         prop::collection::vec((0..SYSTEMS, 0..SYSTEMS), 0..5),
@@ -95,10 +133,15 @@ impl SystemSet for Nth {}
 /// By system, and after those by system for their conditions.
 type Reports = std::sync::Arc<Mutex<Vec<Option<Report>>>>;
 
+fn seen(entities: &Query<&SpawnedBy>) -> BTreeSet<usize> {
+    entities.iter().map(|spawned| spawned.0).collect()
+}
+
 /// Adds system `n` to the schedule. What it touches has to be in its type, so
 /// there is one closure per combination.
 fn add(schedule: &mut Schedule, n: usize, plan: &Plan, reports: &Reports) {
     let Behaviour {
+        reach,
         writes,
         reads,
         spawns,
@@ -111,14 +154,14 @@ fn add(schedule: &mut Schedule, n: usize, plan: &Plan, reports: &Reports) {
     let ask = move |entities: Query<&SpawnedBy>| {
         asked.lock().unwrap()[SYSTEMS + n] = Some(Report {
             read: Vec::new(),
-            seen: entities.iter().map(|spawned| spawned.0).collect(),
+            seen: seen(&entities),
         });
         answer
     };
-    let note = move |read: &[usize], entities: &Query<&SpawnedBy>| -> Result<(), BoxError> {
+    let note = move |read: &[usize], seen: BTreeSet<usize>| -> Result<(), BoxError> {
         reports.lock().unwrap()[n] = Some(Report {
             read: read.to_vec(),
-            seen: entities.iter().map(|spawned| spawned.0).collect(),
+            seen,
         });
         if fails {
             Err("as planned".into())
@@ -135,8 +178,9 @@ fn add(schedule: &mut Schedule, n: usize, plan: &Plan, reports: &Reports) {
         }
         systems
     };
-    let is_for_set = condition.map(|condition| condition.for_set);
-    if is_for_set == Some(true) {
+    let for_set = condition.filter(|condition| condition.for_set);
+    let is_for_system = condition.is_some() && for_set.is_none();
+    if for_set.is_some_and(|condition| !condition.is_late) {
         schedule.run_set_if(Nth(n), ask.clone());
     }
 
@@ -148,40 +192,64 @@ fn add(schedule: &mut Schedule, n: usize, plan: &Plan, reports: &Reports) {
                         move |mut w: ResMut<Cell<$w>>, r: flux_ecs::Res<Cell<$r>>, e: Query<&SpawnedBy>, mut c: Commands| {
                             w.0.push(n);
                             c.spawn(SpawnedBy(n));
-                            note(&r.0, &e)
+                            note(&r.0, seen(&e))
                         },
                     ).in_set(Nth(n))),
                     (Some($w), Some($r), false) => constrain((
                         move |mut w: ResMut<Cell<$w>>, r: flux_ecs::Res<Cell<$r>>, e: Query<&SpawnedBy>| {
                             w.0.push(n);
-                            note(&r.0, &e)
+                            note(&r.0, seen(&e))
                         },
                     ).in_set(Nth(n))),
                 )*
                 (_, _, true) => constrain((move |e: Query<&SpawnedBy>, mut c: Commands| {
                     c.spawn(SpawnedBy(n));
-                    note(&[], &e)
+                    note(&[], seen(&e))
                 },).in_set(Nth(n))),
-                _ => constrain((move |e: Query<&SpawnedBy>| note(&[], &e),).in_set(Nth(n))),
+                _ => constrain((move |e: Query<&SpawnedBy>| note(&[], seen(&e)),).in_set(Nth(n))),
             }
         };
     }
-    let systems = with_cells!((0, 1)(0, 2)(1, 0)(1, 2)(2, 0)(2, 1));
-    schedule.add(if is_for_set == Some(false) {
-        systems.run_if(ask)
+    let systems = match reach {
+        Reach::Some => with_cells!((0, 1)(0, 2)(1, 0)(1, 2)(2, 0)(2, 1)),
+        Reach::Nothing => constrain((move || note(&[], BTreeSet::new()),).in_set(Nth(n))),
+        Reach::World => constrain(
+            (
+                move |world: &mut World, e: &mut QueryState<&'static SpawnedBy>| {
+                    let seen = seen(&e.on(world));
+                    if spawns {
+                        world.spawn(SpawnedBy(n));
+                    }
+                    note(&[], seen)
+                },
+            )
+                .in_set(Nth(n)),
+        ),
+    };
+    schedule.add(if is_for_system {
+        systems.run_if(ask.clone())
     } else {
         systems
     });
+    if for_set.is_some_and(|condition| condition.is_late) {
+        schedule.run_set_if(Nth(n), ask);
+    }
 }
 
 /// What a system touches once the combinations without a closure of their own
 /// are mapped to those that have one.
 fn cells(behaviour: &Behaviour) -> Option<(usize, usize)> {
     let (writes, reads) = (behaviour.writes?, behaviour.reads?);
-    (writes != reads).then_some((writes, reads))
+    (behaviour.reach == Reach::Some && writes != reads).then_some((writes, reads))
 }
 
 fn conflict(a: &Behaviour, b: &Behaviour) -> bool {
+    if a.reach == Reach::Nothing || b.reach == Reach::Nothing {
+        return false;
+    }
+    if a.reach == Reach::World || b.reach == Reach::World {
+        return true;
+    }
     match (cells(a), cells(b)) {
         (Some((w1, r1)), Some((w2, r2))) => w1 == w2 || w1 == r2 || w2 == r1,
         _ => false,
@@ -231,8 +299,8 @@ fn check(plan: &Plan, reports: &[Option<Report>], left: &BTreeSet<usize>) {
     // comes later than the system.
     for (n, report) in reports[SYSTEMS..].iter().enumerate() {
         let Some(report) = report else { continue };
-        for spawner in (0..SYSTEMS).filter(|&s| plan.systems[s].spawns) {
-            let took_effect = ran[spawner] && !plan.systems[spawner].fails;
+        for spawner in (0..SYSTEMS).filter(|&s| plan.systems[s].spawns()) {
+            let took_effect = ran[spawner] && plan.systems[spawner].takes_effect();
             let sees = report.seen.contains(&spawner);
             assert!(
                 !is_ordered(spawner, n) || sees == took_effect,
@@ -258,8 +326,11 @@ fn check(plan: &Plan, reports: &[Option<Report>], left: &BTreeSet<usize>) {
                 .collect();
             assert_eq!(report.read, expected, "what {n} read");
         }
-        for spawner in (0..SYSTEMS).filter(|&s| plan.systems[s].spawns && s != n) {
-            let took_effect = ran[spawner] && !plan.systems[spawner].fails;
+        if plan.systems[n].reach == Reach::Nothing {
+            continue;
+        }
+        for spawner in (0..SYSTEMS).filter(|&s| plan.systems[s].spawns() && s != n) {
+            let took_effect = ran[spawner] && plan.systems[spawner].takes_effect();
             let sees = report.seen.contains(&spawner);
             // It sees all commands of those it goes after, and none of those
             // that failed or are later in the sequence.
@@ -275,7 +346,7 @@ fn check(plan: &Plan, reports: &[Option<Report>], left: &BTreeSet<usize>) {
         }
     }
     let expected = (0..SYSTEMS)
-        .filter(|&n| plan.systems[n].spawns && ran[n] && !plan.systems[n].fails)
+        .filter(|&n| ran[n] && plan.systems[n].takes_effect())
         .collect();
     assert_eq!(*left, expected);
 }

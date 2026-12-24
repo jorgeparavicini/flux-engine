@@ -1,0 +1,16 @@
+error[E0277]: the trait bound `State: Default` is not satisfied
+ --> tests/compile_fail/local_without_default.rs:5:13
+  |
+5 | fn count(_: Local<State>) {}
+  |             ^^^^^^^^^^^^ the trait `Default` is not implemented for `State`
+  |
+note: required by a bound in `Local`
+ --> src/system/param.rs
+  |
+  | pub struct Local<'s, T: Default + Send + Sync + 'static>(&'s mut T);
+  |                         ^^^^^^^ required by this bound in `Local`
+help: consider annotating `State` with `#[derive(Default)]`
+  |
+3 + #[derive(Default)]
+4 | struct State(u32);
+  |

@@ -140,6 +140,7 @@ impl Table {
         if self.len() < self.capacity {
             self.resize(self.len());
             self.entities.shrink_to_fit();
+            self.columns.iter_mut().for_each(Column::shrink_ticks);
         }
     }
 

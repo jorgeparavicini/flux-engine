@@ -2,14 +2,14 @@ use crate::{
     Data, Engine, Position, Rotation, Scheduled, Stunned, Transform, Velocity, body, integrate_row,
 };
 use bevy_ecs::prelude::{
-    Component, Entity, IntoScheduleConfigs, Query, QueryState, Schedule, World,
+    Component, Entity, IntoScheduleConfigs, Query, QueryState, Schedule, With, World,
 };
 use bevy_ecs::schedule::SingleThreadedExecutor;
 use bevy_tasks::{ComputeTaskPool, TaskPool};
 
 #[derive(Component)]
 #[component(storage = "SparseSet")]
-struct Selected;
+pub struct Selected;
 
 pub struct Bevy;
 
@@ -19,6 +19,7 @@ impl Engine for Bevy {
     type Entity = Entity;
     type Moving = QueryState<(&'static mut Position, &'static Velocity)>;
     type Fragmented = QueryState<&'static mut Data>;
+    type Selected = QueryState<(&'static mut Position, &'static Velocity), With<Selected>>;
     type Reading = QueryState<&'static Position>;
 
     fn world() -> World {
@@ -84,13 +85,29 @@ impl Engine for Bevy {
         }
     }
 
-    fn toggle_each(world: &mut World, entities: &[Entity]) {
+    fn select(world: &mut World, entities: &[Entity]) {
         for &entity in entities {
             world.entity_mut(entity).insert(Selected);
         }
+    }
+
+    fn deselect(world: &mut World, entities: &[Entity]) {
         for &entity in entities {
             world.entity_mut(entity).remove::<Selected>();
         }
+    }
+
+    fn selected(world: &mut World) -> Self::Selected {
+        world.query_filtered()
+    }
+
+    fn integrate_selected(world: &mut World, query: &mut Self::Selected) -> usize {
+        let mut count = 0;
+        query.iter_mut(world).for_each(|(mut position, velocity)| {
+            integrate_row(&mut position, velocity);
+            count += 1;
+        });
+        count
     }
 
     fn reading(world: &mut World) -> Self::Reading {

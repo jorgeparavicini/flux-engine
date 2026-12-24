@@ -952,3 +952,140 @@ fn the_whole_world_leaves_room_for_nothing_else_in_it() {
     }
     assert_rejected!(resource relation commands query nested);
 }
+
+#[test]
+fn a_system_that_touches_nothing_runs_next_to_an_exclusive_one() {
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    fn idle() {
+        RUNS.fetch_add(1, Ordering::Relaxed);
+    }
+    fn whole(world: &mut World) {
+        world.spawn(A(0));
+        RUNS.fetch_add(1, Ordering::Relaxed);
+    }
+    fn of_its_own(mut runs: Local<u32>) {
+        *runs += 1;
+        RUNS.fetch_add(1, Ordering::Relaxed);
+    }
+    schedule((idle, whole, of_its_own))
+        .run(&mut World::new())
+        .unwrap();
+    assert_eq!(RUNS.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn a_condition_does_not_change_the_order_of_systems() {
+    #[derive(Debug, PartialEq)]
+    struct Physics;
+    impl SystemSet for Physics {}
+    fn yes(log: Res<Log>) -> bool {
+        log.0.is_empty()
+    }
+    let mut schedule = schedule((one.in_set(Physics), two));
+    schedule.run_set_if(Physics, yes);
+    let mut world = World::new();
+    world.insert_resource(Log::default());
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.resource::<Log>().unwrap().0, ["one", "two"]);
+}
+
+#[test]
+fn conditions_of_a_set_guard_the_conditions_in_it() {
+    #[derive(Debug, PartialEq)]
+    struct Play;
+    impl SystemSet for Play {}
+    fn is_zero(counter: Res<Counter>) -> bool {
+        counter.0 == 0
+    }
+    let exists = condition::resource_exists::<Counter>;
+    let own = one.in_set(Play).run_if(is_zero);
+    let mut before = Schedule::new();
+    before.run_set_if(Play, exists).add(own);
+    let own = one.in_set(Play).run_if(is_zero);
+    let mut after = schedule(own);
+    after.run_set_if(Play, exists);
+    let mut twice = schedule(one.in_set(Play));
+    twice.run_set_if(Play, exists).run_set_if(Play, is_zero);
+    for schedule in [&mut before, &mut after, &mut twice] {
+        let mut world = World::new();
+        world.insert_resource(Log::default());
+        schedule.run(&mut world).unwrap();
+        assert_eq!(world.resource::<Log>().unwrap().0, [""; 0]);
+        world.insert_resource(Counter(0));
+        schedule.run(&mut world).unwrap();
+        assert_eq!(world.resource::<Log>().unwrap().0, ["one"]);
+    }
+}
+
+#[test]
+fn a_param_set_does_not_change_the_world_under_its_other_parameters() {
+    fn commands(_: ParamSet<(&mut World, Commands)>) {}
+    type Inner<'w, 's> = ParamSet<'w, 's, (Sources<'static, ChildOf>, Local<'static, u8>)>;
+    fn nested(_: ParamSet<(Inner, &mut World)>) {}
+    let message = panic_message(|| World::new().run_system(commands).unwrap());
+    assert!(message.contains("relies on the world"), "{message}");
+    let message = panic_message(|| World::new().run_system(nested).unwrap());
+    assert!(message.contains("relies on the world"), "{message}");
+}
+
+/// A schedule that a command runs keeps its promises like any other.
+#[test]
+fn schedules_and_systems_work_inside_commands() {
+    fn spawn(mut commands: Commands) {
+        commands.spawn(A(1));
+    }
+    fn check(all: Query<&A>, mut counter: ResMut<Counter>) {
+        counter.0 += all.single().unwrap().0;
+    }
+    let mut world = World::new();
+    world.insert_resource(Counter(0));
+    world
+        .run_system(|mut commands: Commands| {
+            commands.queue(|world| {
+                schedule((spawn, check).chain()).run(world).unwrap();
+                world
+                    .run_system(|mut commands: Commands| commands.insert_resource(Log::default()))
+                    .unwrap();
+                assert!(world.resource::<Log>().is_some());
+            });
+        })
+        .unwrap();
+    assert_eq!(world.resource(), Some(&Counter(1)));
+}
+
+#[test]
+fn every_system_and_condition_can_be_wrapped() {
+    fn fail() -> Result<(), &'static str> {
+        Err("as planned")
+    }
+    fn yes() -> bool {
+        true
+    }
+    let names = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let noted = std::sync::Arc::clone(&names);
+    let mut schedule = schedule((one, two.run_if(yes), three, fail).chain());
+    schedule.around(move |name, run| {
+        if !name.ends_with("three") {
+            run();
+            run();
+        }
+        noted
+            .lock()
+            .unwrap()
+            .push(name.rsplit("::").next().unwrap());
+    });
+    let mut world = World::new();
+    world.insert_resource(Log::default());
+    let error = schedule.run(&mut world).unwrap_err();
+    assert_eq!(error.failures.len(), 1);
+    assert_eq!(
+        world.resource::<Log>().unwrap().0,
+        ["one", "two"],
+        "once each"
+    );
+    names.lock().unwrap().sort_unstable();
+    assert_eq!(
+        *names.lock().unwrap(),
+        ["fail", "one", "three", "two", "yes"]
+    );
+}

@@ -50,10 +50,10 @@ const FEW: usize = 8;
 ///
 /// Entities without a parent use `root`. Those below an entity that lacks
 /// either component are left alone. Values are only written if they differ, so
-/// `Changed<Global>` finds just what moved. Children are not even looked at
-/// unless something about them or above them changed, so what stands still
-/// costs next to nothing; make `Local` [`Tracked`] to have this work for
-/// single entities rather than blocks of them.
+/// `Changed<Global>` finds just what moved. Nothing is computed unless
+/// something about the entity or above it changed, so what stands still costs
+/// next to nothing; make `Local` [`Tracked`] to have this work for single
+/// entities rather than blocks of them.
 ///
 /// ```
 /// use flux_ecs::{ChildOf, Component, Schedule, World, propagate};
@@ -88,8 +88,10 @@ where
           parents: Query<&ChildOf>,
           children: Sources<ChildOf>,
           mut marks: Local<Marks>| {
+        let (roots, nodes) = values.p1();
+        let total = roots.count() + nodes.count();
         let (own, others) = values.p0();
-        marks.update(&own, &others, &parents);
+        marks.update(&own, &others, &parents, total);
         let (mut roots, mut nodes) = values.p1();
         let tree = Tree {
             nodes: nodes.lookup_unchecked(),
@@ -98,18 +100,26 @@ where
             marks: &marks,
         };
         roots.par_for_each_batched(SPLIT, |(entity, local, mut global)| {
-            let value = root(local);
-            let is_new = *global != value;
-            let mark = tree.marks.of(entity);
-            if is_new {
-                *global = value;
-            }
-            let below = Below {
-                siblings: children.of(entity),
-                parent: global.clone(),
-                is_new: is_new || mark == Mark::News,
+            // One that had a parent until lately may never have been visited.
+            let mark = if children.has_lost_target(entity) {
+                Mark::News
+            } else {
+                tree.marks.of(entity)
             };
-            if !below.siblings.is_empty() && (below.is_new || mark == Mark::NewsBelow) {
+            if mark == Mark::Nothing {
+                return;
+            }
+            let is_new = mark == Mark::News;
+            if is_new {
+                global.set_if_neq(root(local));
+            }
+            let siblings = children.of(entity);
+            if !siblings.is_empty() {
+                let below = Below {
+                    siblings,
+                    parent: global.clone(),
+                    is_new,
+                };
                 // SAFETY: an entity has one parent, so starting from entities
                 // without any, each entity below is reached exactly once.
                 unsafe { tree.descend(vec![below]) };
@@ -151,9 +161,10 @@ impl Marks {
         own: &OwnNews<'_, '_, L, G>,
         others: &OtherNews<'_, '_, L, G>,
         parents: &Query<'_, '_, &ChildOf>,
+        total: usize,
     ) {
         self.by_entity.clear();
-        self.everything = (own.count() + others.count()) * FEW > parents.count();
+        self.everything = (own.count() + others.count()) * FEW > total;
         if self.everything {
             return;
         }
@@ -186,7 +197,7 @@ struct Tree<'a, 'w, L: Component, G: Component<Writes = Tracked>, F> {
 struct Below<'w, G> {
     siblings: &'w [Entity],
     parent: G,
-    /// Whether the parent's value is news to them.
+    /// Whether the parent or anything above it had news.
     is_new: bool,
 }
 
@@ -245,15 +256,15 @@ where
         }
         // SAFETY: guaranteed by the caller.
         let (local, mut global) = unsafe { self.nodes.get_unchecked(entity) }.ok()?;
-        // Even if its value turns out the same: it may be new here, and those
-        // below may never have been visited.
-        let mut is_new = mark == Mark::News;
-        if is_new || among.is_new {
-            is_new |= global.set_if_neq((self.child)(&among.parent, local));
+        // This goes on to the very bottom, even past values that turn out the
+        // same: the entity may have been out of reach until now, and whatever
+        // happened below it meanwhile went unnoticed.
+        let is_new = mark == Mark::News || among.is_new;
+        if is_new {
+            global.set_if_neq((self.child)(&among.parent, local));
         }
         let siblings = self.children.of(entity);
-        let has_news = is_new || mark == Mark::NewsBelow;
-        (has_news && !siblings.is_empty()).then(|| Below {
+        (!siblings.is_empty()).then(|| Below {
             siblings,
             parent: global.clone(),
             is_new,

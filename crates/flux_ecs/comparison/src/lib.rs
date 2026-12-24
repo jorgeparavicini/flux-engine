@@ -122,6 +122,8 @@ pub trait Engine {
     type Moving;
     /// A prepared `&mut Data` query.
     type Fragmented;
+    /// A prepared query of the marked among the moving.
+    type Selected;
     /// Whatever [`lookup`](Self::lookup) can prepare.
     type Reading;
 
@@ -143,8 +145,16 @@ pub trait Engine {
 
     fn add_each(world: &mut Self::World, entities: &[Self::Entity]);
     fn remove_each(world: &mut Self::World, entities: &[Self::Entity]);
-    /// Marks every entity, then none, by whatever is cheapest.
-    fn toggle_each(world: &mut Self::World, entities: &[Self::Entity]);
+    /// Gets ready for [`select`](Self::select), outside of what is measured.
+    fn make_selectable(_world: &mut Self::World, _entities: &[Self::Entity]) {}
+    /// Marks entities, by whatever is cheapest to switch on and off.
+    fn select(world: &mut Self::World, entities: &[Self::Entity]);
+    /// Takes the marks off again.
+    fn deselect(world: &mut Self::World, entities: &[Self::Entity]);
+    fn selected(world: &mut Self::World) -> Self::Selected;
+    /// [`integrate`](Self::integrate) for marked entities only. Returns how
+    /// many there were.
+    fn integrate_selected(world: &mut Self::World, query: &mut Self::Selected) -> usize;
     fn reading(world: &mut Self::World) -> Self::Reading;
     /// Sums one position lane over `entities`, looked up one by one.
     fn lookup(

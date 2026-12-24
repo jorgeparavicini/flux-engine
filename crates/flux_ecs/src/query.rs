@@ -256,8 +256,10 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     }
 
     /// [`lookup`](Self::lookup) that can write, through
-    /// [`get_unchecked`](QueryLookup::get_unchecked).
-    pub(crate) fn lookup_unchecked(&mut self) -> QueryLookup<'_, D, F> {
+    /// [`get_unchecked`](QueryLookup::get_unchecked): for code that goes
+    /// through entities in an order of its own, on several threads.
+    #[must_use]
+    pub fn lookup_unchecked(&mut self) -> QueryLookup<'_, D, F> {
         // SAFETY: `self` stays mutably borrowed.
         QueryLookup::new(&unsafe { self.duplicate() })
     }
@@ -356,6 +358,14 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         })
     }
 
+    /// [`chunks_mut`](Self::chunks_mut), reading only.
+    pub fn chunks(&self) -> impl Iterator<Item = <D::ReadOnly as Contiguous>::Slice<'_>>
+    where
+        D: QueryData<ReadOnly: Contiguous>,
+    {
+        self.read_only().into_chunks()
+    }
+
     /// Visits every match as slices of consecutive entities, one per
     /// component, for loops the compiler can vectorise.
     ///
@@ -374,14 +384,21 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     where
         D: Contiguous,
     {
+        // SAFETY: `self` stays mutably borrowed.
+        unsafe { self.duplicate() }.into_chunks()
+    }
+
+    fn into_chunks(self) -> impl Iterator<Item = D::Slice<'w>>
+    where
+        D: Contiguous,
+    {
         const {
             assert!(
                 !D::SELECTS_ROWS && !F::SELECTS_ROWS,
                 "this query selects single entities, which have no slices"
             );
         }
-        // SAFETY: `self` stays mutably borrowed.
-        let mut spans = Spans::new(unsafe { self.duplicate() });
+        let mut spans = Spans::new(self);
         std::iter::from_fn(move || {
             let (columns, rows) = spans.next()?;
             // SAFETY: spans are disjoint ranges of existing rows, and the

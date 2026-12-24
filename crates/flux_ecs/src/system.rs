@@ -8,14 +8,14 @@ pub use param::{
     Local, NonSend, NonSendMut, ParamError, ParamSet, Single, Sources, SystemCx, SystemParam,
 };
 
+use crate::World;
 use crate::access::{Contested, SystemAccess};
-use crate::command::{CommandQueue, Deferred};
+use crate::command::Deferred;
 use crate::component::Components;
 use crate::entity::Lane;
 use crate::observer::Cause;
 use crate::resource::NonSendResources;
 use crate::tick::{Run, Tick};
-use crate::{Entity, World};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr::NonNull;
@@ -210,92 +210,30 @@ impl World {
     ) -> Result<Out, SystemError> {
         const { assert!(S::OBSERVES == 0, "{}", ONLY_OBSERVERS) };
         let mut runner = SystemRunner::new(Box::new(system.into_system()), self);
-        let tick = self.advance(1);
-        let lane = Lane {
-            index: 0,
-            count: runner.deferred.len(),
-        };
-        let host = Host {
-            non_send: Some(non_send),
-            ..Host::exclusive(self)
-        };
-        // SAFETY: the world is borrowed mutably.
-        let run = || unsafe { runner.run(host, tick, lane) };
-        let result = catch_unwind(AssertUnwindSafe(run));
-        let succeeded = matches!(result, Ok(Ok(_)));
-        self.settle(&mut [(runner.deferred_mut(), succeeded)]);
-        result.unwrap_or_else(|panic| resume_unwind(panic))
+        self.undisturbed(|world| {
+            let tick = world.advance(1);
+            let lane = Lane {
+                index: 0,
+                count: runner.deferred.len(),
+            };
+            let host = Host {
+                non_send: Some(non_send),
+                ..Host::exclusive(world)
+            };
+            // SAFETY: the world is borrowed mutably.
+            let run = || unsafe { runner.run(host, tick, lane) };
+            let result = catch_unwind(AssertUnwindSafe(run));
+            let succeeded = matches!(result, Ok(Ok(_)));
+            world.settle(&mut [(runner.deferred_mut(), succeeded)]);
+            result.unwrap_or_else(|panic| resume_unwind(panic))
+        })
     }
 
-    /// Applies the commands of systems that ran, in the given order, after
-    /// bringing the entities they reserved to life. The commands of those
-    /// that failed are thrown away.
-    ///
-    /// Should a command panic, those after it are thrown away too, and the
-    /// entities they were to fill go with them.
+    /// Applies the commands of systems that ran, in the given order. The
+    /// commands of those that failed are thrown away.
     pub(crate) fn settle(&mut self, systems: &mut [(&mut [Deferred], bool)]) {
-        let Adopted {
-            mut queues,
-            reserved,
-            discarded,
-        } = self.adopt(systems);
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            drop(discarded);
-            for queue in &mut queues {
-                while queue.apply_next(self) {}
-            }
-        }));
-        result.unwrap_or_else(|panic| {
-            self.despawn_unplaced(&reserved);
-            drop(queues);
-            resume_unwind(panic)
-        });
+        self.reacting(|world| world.adopt(systems));
     }
-
-    /// Takes over what systems recorded, and brings the entities they reserved
-    /// to life, except those of systems that failed.
-    pub(crate) fn adopt(&mut self, systems: &mut [(&mut [Deferred], bool)]) -> Adopted {
-        let lanes = systems
-            .iter_mut()
-            .flat_map(|(deferred, succeeded)| deferred.iter_mut().map(|lane| (lane, *succeeded)));
-        let (mut taken, mut failed) = (Vec::new(), Vec::new());
-        let (mut queues, mut discarded) = (Vec::new(), Vec::new());
-        for (lane, succeeded) in lanes {
-            let first = taken.iter().sum::<usize>();
-            taken.push(std::mem::take(&mut lane.reserved));
-            let queue = std::mem::take(&mut lane.queue);
-            if succeeded {
-                queues.push(queue);
-            } else {
-                discarded.push(queue);
-                failed.push(first..taken.iter().sum());
-            }
-        }
-        let entities = &mut self.structure.entities;
-        let reserved = entities.commit(&taken);
-        // A failed system may have stored an id somewhere, so none of its ids
-        // may ever name another entity.
-        for &entity in failed.into_iter().flat_map(|lane| &reserved[lane]) {
-            entities.free(entity);
-        }
-        Adopted {
-            queues,
-            reserved,
-            discarded,
-        }
-    }
-}
-
-/// What systems recorded, once the world has taken it over.
-pub struct Adopted {
-    /// The commands still to be applied.
-    pub queues: Vec<CommandQueue>,
-    /// The entities those spawned, alive but without components, and dead ones
-    /// of failed systems.
-    pub reserved: Vec<Entity>,
-    /// The commands of failed systems. Dropping them runs user code, so it is
-    /// left to whoever is ready for that.
-    pub discarded: Vec<CommandQueue>,
 }
 
 /// Reports parameters of one system that would alias.
@@ -308,13 +246,16 @@ fn reject_conflicts(
 ) {
     if let Some(contested) = access.conflict(added) {
         panic!(
-            "two parameters of system `{system}` use `{}`, and one of them writes it; \
-             {}put them in a `ParamSet`",
+            "two parameters of system `{system}` use `{}`, and one of them writes it; {}",
             contested.name(components, resources),
             match contested {
                 Contested::Component(_) =>
-                    "tell them apart with `With` and `Without` of a component that is not `sparse`, or ",
-                Contested::Resource(_) | Contested::World => "",
+                    "tell them apart with `With` and `Without` of a component that is not `sparse`, \
+                     or put them in a `ParamSet`",
+                Contested::Resource(_) => "put them in a `ParamSet`",
+                Contested::World =>
+                    "do everything through the world, with a `&mut QueryState<..>` parameter for \
+                     queries",
             }
         );
     }

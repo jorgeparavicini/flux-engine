@@ -1,7 +1,7 @@
 use crate::{Data, Engine, Position, Stunned, Velocity, body, integrate_row};
 use hecs::{Entity, PreparedQuery, World};
 
-struct Selected;
+pub struct Selected;
 
 pub struct Hecs;
 
@@ -11,6 +11,8 @@ impl Engine for Hecs {
     type Entity = Entity;
     type Moving = PreparedQuery<(&'static mut Position, &'static Velocity)>;
     type Fragmented = PreparedQuery<&'static mut Data>;
+    type Selected =
+        PreparedQuery<hecs::With<(&'static mut Position, &'static Velocity), &'static Selected>>;
     type Reading = ();
 
     fn world() -> World {
@@ -80,15 +82,31 @@ impl Engine for Hecs {
         }
     }
 
-    fn toggle_each(world: &mut World, entities: &[Entity]) {
+    fn select(world: &mut World, entities: &[Entity]) {
         for &entity in entities {
             world.insert_one(entity, Selected).expect("entity is alive");
         }
+    }
+
+    fn deselect(world: &mut World, entities: &[Entity]) {
         for &entity in entities {
             world
                 .remove_one::<Selected>(entity)
                 .expect("entity is selected");
         }
+    }
+
+    fn selected(_world: &mut World) -> Self::Selected {
+        PreparedQuery::new()
+    }
+
+    fn integrate_selected(world: &mut World, query: &mut Self::Selected) -> usize {
+        let mut count = 0;
+        query.query_mut(world).for_each(|(position, velocity)| {
+            integrate_row(position, velocity);
+            count += 1;
+        });
+        count
     }
 
     fn reading(_world: &mut World) -> Self::Reading {}

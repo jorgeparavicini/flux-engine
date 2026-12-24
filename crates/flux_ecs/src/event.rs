@@ -56,9 +56,36 @@ impl<E> Events<E> {
 /// An event reaches every [`EventReader`] of its type that runs before the
 /// second [`World::end_frame`] after it was sent. Readers added after this
 /// system see it in the same run of the schedule.
-pub struct EventWriter<'w, E>(&'w mut Events<E>);
+///
+/// ```
+/// use flux_ecs::{EventReader, EventWriter, IntoSystems, Schedule, World};
+///
+/// #[derive(PartialEq, Debug)]
+/// struct Landed {
+///     speed: f32,
+/// }
+///
+/// fn land(mut landings: EventWriter<Landed>) {
+///     landings.send(Landed { speed: 4.0 });
+/// }
+/// fn play_sound(mut landings: EventReader<Landed>) {
+///     for landing in landings.read() {
+///         assert_eq!(landing, &Landed { speed: 4.0 });
+///     }
+/// }
+///
+/// let mut world = World::new();
+/// let mut schedule = Schedule::new();
+/// schedule.add((land, play_sound).chain());
+/// for _frame in 0..3 {
+///     schedule.run(&mut world).unwrap();
+///     // Drops what was sent in the frame before this one.
+///     world.end_frame();
+/// }
+/// ```
+pub struct EventWriter<'w, E: Send + Sync + 'static>(&'w mut Events<E>);
 
-impl<E> EventWriter<'_, E> {
+impl<E: Send + Sync + 'static> EventWriter<'_, E> {
     /// Sends one event.
     pub fn send(&mut self, event: E) {
         self.0.send(event);
@@ -71,14 +98,14 @@ impl<E> EventWriter<'_, E> {
 }
 
 /// Receives events, as a system parameter. Every reader sees every event
-/// once.
-pub struct EventReader<'w, 's, E> {
+/// once. See [`EventWriter`] for an example.
+pub struct EventReader<'w, 's, E: Send + Sync + 'static> {
     events: &'w Events<E>,
     next: &'s mut u64,
     missed: u64,
 }
 
-impl<E> EventReader<'_, '_, E> {
+impl<E: Send + Sync + 'static> EventReader<'_, '_, E> {
     /// The events not read yet, oldest first. Those left over when the
     /// iterator is dropped are read next time.
     pub fn read(&mut self) -> impl Iterator<Item = &E> {

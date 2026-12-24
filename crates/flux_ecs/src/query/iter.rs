@@ -1,6 +1,7 @@
 use super::{Columns, Query, QueryData, QueryError, QueryFilter, ReadOnlyQueryData, Row, Term};
 use crate::Entity;
 use crate::storage::BLOCK_ROWS;
+use std::hint::cold_path;
 use std::iter::FusedIterator;
 use std::ops::Range;
 
@@ -268,8 +269,7 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
 
 /// Visits the matches of a [`Query`]; see [`Query::iter`].
 ///
-/// `for_each`, `sum` and the other methods that consume the whole iterator
-/// run faster than a `for` loop.
+/// A `for` loop is as fast as `for_each`, `sum` and the like.
 pub struct QueryIter<'w, 's, D: QueryData, F: QueryFilter = ()> {
     spans: Spans<'w, 's, D, F>,
     columns: Option<Columns<'w, D, F>>,
@@ -304,6 +304,9 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
                     return item;
                 }
             }
+            // Told that rows are what matters, the compiler unrolls loops over
+            // them.
+            cold_path();
             let (columns, rows) = self.spans.next()?;
             self.columns = Some(columns);
             self.rows = rows;

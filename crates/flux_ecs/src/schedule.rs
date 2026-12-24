@@ -70,7 +70,18 @@ pub struct Schedule {
     /// The world the systems and the plan were made for.
     world: Option<WorldId>,
     single_threaded: bool,
+    around: Option<Box<Around>>,
 }
+
+/// How to run a schedule.
+#[derive(Copy, Clone)]
+struct Mode<'a> {
+    single_threaded: bool,
+    around: Option<&'a Around>,
+}
+
+/// Runs a system, whose name it is told, by calling the function.
+type Around = dyn Fn(&'static str, &mut dyn FnMut()) + Send + Sync;
 
 /// A system in a schedule.
 struct Node {
@@ -207,6 +218,34 @@ impl Schedule {
         self
     }
 
+    /// Has every system and condition run by `around`, which is told its name
+    /// and gets a function to call: the place for a profiler, or a log.
+    ///
+    /// ```
+    /// use flux_ecs::{Schedule, World};
+    /// use std::time::Instant;
+    ///
+    /// fn think() {}
+    ///
+    /// let mut schedule = Schedule::new();
+    /// schedule.add(think).around(|name, run| {
+    ///     let start = Instant::now();
+    ///     run();
+    ///     println!("{name} took {:?}", start.elapsed());
+    /// });
+    /// schedule.run(&mut World::new()).unwrap();
+    /// ```
+    ///
+    /// A system that `around` does not run counts as skipped. It is called on
+    /// the thread the system runs on.
+    pub fn around(
+        &mut self,
+        around: impl Fn(&'static str, &mut dyn FnMut()) + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.around = Some(Box::new(around));
+        self
+    }
+
     /// Runs every system whose conditions hold.
     ///
     /// The first run, and the first on another world, prepares the systems:
@@ -243,7 +282,11 @@ impl Schedule {
     ) -> Result<(), ScheduleError> {
         self.prepare(world);
         let plan = self.plan.as_mut().expect("just prepared");
-        execute::run(&mut self.nodes, plan, world, non_send, self.single_threaded)
+        let mode = Mode {
+            single_threaded: self.single_threaded,
+            around: self.around.as_deref(),
+        };
+        execute::run(&mut self.nodes, plan, world, non_send, mode)
     }
 
     /// The pairs of systems that conflict and are only kept in order by the
@@ -285,10 +328,12 @@ impl Schedule {
     }
 
     fn prepare(&mut self, world: &mut World) {
-        let moved = self.world.replace(world.id()) != Some(world.id());
+        let moved = self.world != Some(world.id());
         if !moved && self.plan.is_some() {
             return;
         }
+        // Should this fail halfway, the next attempt starts over.
+        self.world = None;
         for node in &mut self.nodes {
             node.system.bind(world, moved);
             let runner = node.system.runner();
@@ -299,5 +344,6 @@ impl Schedule {
             );
         }
         self.plan = Some(Plan::new(self, world));
+        self.world = Some(world.id());
     }
 }

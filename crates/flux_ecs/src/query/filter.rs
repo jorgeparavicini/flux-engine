@@ -232,9 +232,7 @@ macro_rules! or_filter {
         // SAFETY: every element declares for itself, but none limits the
         // query as a whole. An element without a plan is never consulted.
         unsafe impl<$($t: EntityFilter),*> Term for Or<($($t,)*)> {
-            // A table may match through one element while its entities are
-            // told apart by another.
-            const SELECTS_ROWS: bool = true;
+            const SELECTS_ROWS: bool = false $(|| $t::SELECTS_ROWS)*;
             const SELECTS_BLOCKS: bool = false $(|| $t::SELECTS_BLOCKS)*;
             type State = ($($t::State,)*);
             type Plan = ($(Option<$t::Plan>,)*);

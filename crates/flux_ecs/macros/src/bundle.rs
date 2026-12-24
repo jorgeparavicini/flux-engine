@@ -22,6 +22,14 @@ pub fn derive(mut input: DeriveInput) -> syn::Result<TokenStream> {
             }
 
             unsafe fn visit(this: *mut Self, visitor: &mut impl ::flux_ecs::__private::Visitor) {
+                // Another macro may have packed the struct where the derive
+                // could not see it.
+                const {
+                    #(::core::assert!(
+                        ::core::mem::align_of::<Self>() >= ::core::mem::align_of::<#types>(),
+                        "a bundle cannot be packed: its fields must be aligned"
+                    );)*
+                }
                 // SAFETY: a pointer to a field of `this` is as valid as it.
                 #(unsafe {
                     <#types as ::flux_ecs::Bundle>::visit(&raw mut (*this).#members, visitor);

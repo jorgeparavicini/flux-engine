@@ -1,7 +1,7 @@
 //! Values a world has one of.
 
 use crate::hash::FastMap;
-use crate::tick::{Mut, Run, Tick, Ticks};
+use crate::tick::{Mut, Run, Stamp, Tick, Ticks};
 use std::any::{Any, TypeId, type_name};
 use std::cell::UnsafeCell;
 use std::ops::Deref;
@@ -28,9 +28,19 @@ impl ResourceId {
     }
 }
 
-struct Cell {
+/// A resource's value and when it changed.
+pub struct Cell {
     value: UnsafeCell<Box<dyn Any>>,
     ticks: Ticks,
+}
+
+impl Cell {
+    /// Mutable access to the value, which is a `T`.
+    pub fn get_mut<T: Resource>(&mut self, run: Run) -> Mut<'_, T> {
+        let value = self.value.get_mut().downcast_mut();
+        let stamp = Stamp::of_resource(&self.ticks, run);
+        Mut::new(value.expect("keyed by type"), stamp)
+    }
 }
 
 /// The resources of a world.
@@ -102,6 +112,24 @@ impl Resources {
         Some(*value.expect("keyed by type"))
     }
 
+    /// Takes a value out that is about to be [put back](Self::put_back).
+    pub fn lend<T: Resource>(&mut self) -> Option<Cell> {
+        let id = self.get_id::<T>()?;
+        self.slots[id.index()].1.take()
+    }
+
+    /// Puts back what [`lend`](Self::lend) took out, over anything that took
+    /// its place meanwhile, and returns that.
+    pub fn put_back<T: Resource>(&mut self, cell: Cell) -> Option<Cell> {
+        let id = self.register::<T>();
+        let replaced = self.slots[id.index()].1.replace(cell);
+        // It never lost its own place in line.
+        if replaced.is_some() {
+            self.order.pop_if(|last| *last == id);
+        }
+        replaced
+    }
+
     /// # Safety
     ///
     /// Nothing writes the resource while the reference lives.
@@ -141,13 +169,13 @@ impl Drop for Resources {
 ///
 /// The system fails to run if the resource is missing; ask for
 /// `Option<Res<T>>` if that is expected.
-pub struct Res<'w, T> {
+pub struct Res<'w, T: Resource> {
     value: &'w T,
     ticks: &'w Ticks,
     run: Run,
 }
 
-impl<'w, T> Res<'w, T> {
+impl<'w, T: Resource> Res<'w, T> {
     pub(crate) const fn new(value: &'w T, ticks: &'w Ticks, run: Run) -> Self {
         Self { value, ticks, run }
     }
@@ -166,7 +194,7 @@ impl<'w, T> Res<'w, T> {
     }
 }
 
-impl<T> Deref for Res<'_, T> {
+impl<T: Resource> Deref for Res<'_, T> {
     type Target = T;
 
     #[inline]
@@ -177,7 +205,26 @@ impl<T> Deref for Res<'_, T> {
 
 /// Mutable access to a [`Resource`], as a system parameter. It records a
 /// change only when it is used to write.
-pub type ResMut<'w, T> = Mut<'w, T>;
+///
+/// This is just [`Mut`]. The detour makes the compiler say so if `T` is no
+/// resource.
+pub type ResMut<'w, T> = <T as Writable>::Mut<'w>;
+
+/// See [`ResMut`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a resource",
+    note = "add `#[derive(Resource)]`; a value that is not `Send + Sync` belongs in `NonSendResources` instead"
+)]
+pub trait Writable {
+    /// Mutable access.
+    type Mut<'w>
+    where
+        Self: 'w;
+}
+
+impl<T: Resource> Writable for T {
+    type Mut<'w> = Mut<'w, T>;
+}
 
 /// Values that must stay on one thread, such as a window.
 ///

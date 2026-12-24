@@ -6,7 +6,7 @@ use crate::relation::RelationKind;
 use crate::requirement::{Requirement, Requirements};
 use crate::tick::{Mut, Stamp};
 use std::alloc::Layout;
-use std::any::{TypeId, type_name};
+use std::any::{Any, TypeId, type_name};
 use std::ops::DerefMut;
 
 /// Data that can be attached to an entity, at most once per type.
@@ -150,6 +150,8 @@ pub struct ComponentInfo {
     pub name: &'static str,
     pub layout: Layout,
     pub drop: Option<unsafe fn(*mut u8, usize)>,
+    /// Lets a pointer to a value say what it points at.
+    pub as_any: fn(*const u8) -> *const dyn Any,
     pub storage: Storage,
     pub track_rows: bool,
     pub hooks: Hooks,
@@ -187,6 +189,7 @@ impl Components {
             name: type_name::<T>(),
             layout: Layout::new::<T>(),
             drop: std::mem::needs_drop::<T>().then_some(drop_values::<T> as _),
+            as_any: |value| value.cast::<T>() as *const dyn Any,
             storage: T::STORAGE,
             // Entities of different tables sit side by side in a sparse set, so
             // systems that filter by table may write neighbours at the same

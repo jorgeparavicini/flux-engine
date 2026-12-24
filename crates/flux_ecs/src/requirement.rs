@@ -2,6 +2,7 @@
 
 use crate::component::{Component, ComponentId, ComponentInfo, Components};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -51,46 +52,53 @@ impl<'a> Requirements<'a> {
 /// A component value without its type, on its way into storage.
 pub struct Value {
     memory: Memory,
+    layout: Layout,
     /// How to drop the value; `None` if there is none, or no need to.
     drop: Option<unsafe fn(*mut u8, usize)>,
 }
 
+/// What fits in here needs no allocation.
+type Small = [u64; 4];
+
 /// Room for one value.
-struct Memory {
-    data: NonNull<u8>,
-    layout: Layout,
-}
-
-impl Memory {
-    fn new(layout: Layout) -> Self {
-        let data = if layout.size() == 0 {
-            layout.dangling_ptr()
-        } else {
-            // SAFETY: the size is not zero.
-            let data = unsafe { alloc(layout) };
-            NonNull::new(data).unwrap_or_else(|| handle_alloc_error(layout))
-        };
-        Self { data, layout }
-    }
-}
-
-impl Drop for Memory {
-    fn drop(&mut self) {
-        if self.layout.size() != 0 {
-            // SAFETY: allocated in `new` with this layout.
-            unsafe { dealloc(self.data.as_ptr(), self.layout) };
-        }
-    }
+enum Memory {
+    Inline(MaybeUninit<Small>),
+    Allocated(NonNull<u8>),
 }
 
 impl Value {
     /// Makes the value of a requirement, whose component `info` describes.
     pub fn new(requirement: &Requirement, info: &ComponentInfo) -> Self {
-        let memory = Memory::new(info.layout);
-        (requirement.make)(memory.data);
-        Self {
+        let layout = info.layout;
+        let is_small = layout.size() <= size_of::<Small>() && layout.align() <= align_of::<Small>();
+        let memory = if is_small {
+            Memory::Inline(MaybeUninit::uninit())
+        } else {
+            // SAFETY: large or highly aligned. A type of size zero that is
+            // the latter gets a byte.
+            let data = unsafe { alloc(Self::heap_layout(layout)) };
+            Memory::Allocated(NonNull::new(data).unwrap_or_else(|| handle_alloc_error(layout)))
+        };
+        let mut value = Self {
             memory,
-            drop: info.drop,
+            layout,
+            // Should making it panic, there is only memory to give back.
+            drop: None,
+        };
+        (requirement.make)(value.data());
+        value.drop = info.drop;
+        value
+    }
+
+    fn heap_layout(layout: Layout) -> Layout {
+        let size = layout.size().max(1);
+        Layout::from_size_align(size, layout.align()).expect("as valid as the original")
+    }
+
+    const fn data(&mut self) -> NonNull<u8> {
+        match &mut self.memory {
+            Memory::Inline(memory) => NonNull::from_mut(memory).cast(),
+            Memory::Allocated(data) => *data,
         }
     }
 
@@ -100,18 +108,31 @@ impl Value {
     ///
     /// `slot` has room for the component, and is not initialised.
     pub unsafe fn move_to(mut self, slot: *mut u8) {
-        let Memory { data, layout } = &self.memory;
+        let size = self.layout.size();
         // SAFETY: guaranteed by the caller.
-        unsafe { data.as_ptr().copy_to_nonoverlapping(slot, layout.size()) };
+        unsafe { self.data().as_ptr().copy_to_nonoverlapping(slot, size) };
         self.drop = None;
     }
 }
 
 impl Drop for Value {
     fn drop(&mut self) {
+        /// Gives memory back even if dropping the value panics.
+        struct Allocation(NonNull<u8>, Layout);
+        impl Drop for Allocation {
+            fn drop(&mut self) {
+                // SAFETY: allocated in `new` with this layout.
+                unsafe { dealloc(self.0.as_ptr(), self.1) };
+            }
+        }
+
+        let _allocation = match self.memory {
+            Memory::Inline(_) => None,
+            Memory::Allocated(data) => Some(Allocation(data, Self::heap_layout(self.layout))),
+        };
         if let Some(drop) = self.drop {
             // SAFETY: the value is initialised, and was not moved.
-            unsafe { drop(self.memory.data.as_ptr(), 1) };
+            unsafe { drop(self.data().as_ptr(), 1) };
         }
     }
 }

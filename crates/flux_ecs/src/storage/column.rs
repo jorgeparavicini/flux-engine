@@ -71,6 +71,14 @@ impl Column {
         self.data = data;
     }
 
+    /// Gives back the room for ticks of rows there are not.
+    pub fn shrink_ticks(&mut self) {
+        self.blocks.shrink_to_fit();
+        if let Some(rows) = &mut self.rows {
+            rows.shrink_to_fit();
+        }
+    }
+
     /// Releases the memory without dropping any value.
     ///
     /// # Safety

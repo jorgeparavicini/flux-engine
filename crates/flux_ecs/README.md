@@ -78,7 +78,7 @@ assert_eq!(world.get::<Health>(player).unwrap().0, 1);
 ```
 
 `cargo run -p flux_ecs --example asteroids` is a small game without graphics
-that uses most of what there is.
+that shows how the pieces fit together.
 
 ## What to expect
 
@@ -103,7 +103,8 @@ that uses most of what there is.
 
 ## What it does not do
 
-- No components defined at run time, and no reflection.
+- No components defined at run time, and no reflection. `World::components`
+  yields every value as `dyn Any`, which is enough to build an inspector on.
 - One target per relation and source; no wildcard queries over relations.
 - It needs the nightly compiler that the engine pins.
 

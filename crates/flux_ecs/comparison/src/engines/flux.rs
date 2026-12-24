@@ -1,11 +1,11 @@
 use crate::{
     Data, Engine, Position, Rotation, Scheduled, Stunned, Transform, Velocity, body, integrate_row,
 };
-use flux_ecs::{Component, Entity, Query, QueryState, Schedule, World};
+use flux_ecs::{Component, Entity, Query, QueryState, Schedule, With, World};
 
 #[derive(Component)]
 #[component(sparse)]
-struct Selected;
+pub struct Selected;
 
 pub struct Flux;
 
@@ -15,6 +15,7 @@ impl Engine for Flux {
     type Entity = Entity;
     type Moving = QueryState<(&'static mut Position, &'static Velocity)>;
     type Fragmented = QueryState<&'static mut Data>;
+    type Selected = QueryState<(&'static mut Position, &'static Velocity), With<Selected>>;
     type Reading = QueryState<&'static Position>;
 
     fn world() -> World {
@@ -81,13 +82,29 @@ impl Engine for Flux {
         }
     }
 
-    fn toggle_each(world: &mut World, entities: &[Entity]) {
+    fn select(world: &mut World, entities: &[Entity]) {
         for &entity in entities {
             world.insert(entity, Selected);
         }
+    }
+
+    fn deselect(world: &mut World, entities: &[Entity]) {
         for &entity in entities {
             world.remove::<Selected>(entity);
         }
+    }
+
+    fn selected(world: &mut World) -> Self::Selected {
+        world.query_filtered()
+    }
+
+    fn integrate_selected(world: &mut World, query: &mut Self::Selected) -> usize {
+        let mut count = 0;
+        query.on(world).iter_mut().for_each(|(position, velocity)| {
+            integrate_row(position, velocity);
+            count += 1;
+        });
+        count
     }
 
     fn reading(world: &mut World) -> Self::Reading {

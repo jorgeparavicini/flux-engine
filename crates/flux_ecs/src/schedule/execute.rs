@@ -1,5 +1,5 @@
 use super::plan::{Plan, Stage};
-use super::{Node, ScheduleError, pool};
+use super::{Around, Mode, Node, ScheduleError, pool};
 use crate::World;
 use crate::command::Deferred;
 use crate::entity::Lane;
@@ -46,12 +46,14 @@ pub fn run(
     plan: &mut Plan,
     world: &mut World,
     non_send: &NonSendResources,
-    single_threaded: bool,
+    mode: Mode<'_>,
 ) -> Result<(), ScheduleError> {
-    let (mut failures, of_observers) = world.collecting_failures(|world| {
-        let mut failures = Vec::new();
-        run_stages(nodes, plan, world, non_send, single_threaded, &mut failures);
-        failures
+    let (mut failures, of_observers) = world.undisturbed(|world| {
+        world.collecting_failures(|world| {
+            let mut failures = Vec::new();
+            run_stages(nodes, plan, world, non_send, mode, &mut failures);
+            failures
+        })
     });
     failures.extend(of_observers);
     if failures.is_empty() {
@@ -66,7 +68,7 @@ fn run_stages(
     plan: &mut Plan,
     world: &mut World,
     non_send: &NonSendResources,
-    single_threaded: bool,
+    mode: Mode<'_>,
     failures: &mut Vec<SystemError>,
 ) {
     let id = world.id();
@@ -81,6 +83,7 @@ fn run_stages(
             stage,
             nodes,
             progress: &plan.progress,
+            around: mode.around,
             mishaps: Mutex::default(),
             first_tick: world.advance(stage.steps.len()),
         };
@@ -95,7 +98,7 @@ fn run_stages(
                     },
                 );
             }
-        } else if single_threaded || stage.is_serial || on_pool_already() {
+        } else if mode.single_threaded || stage.is_serial || on_pool_already() {
             for at in 0..stage.steps.len() {
                 // SAFETY: every step once, one after another, on the thread
                 // that owns the non-send values.
@@ -124,6 +127,7 @@ pub struct Running<'a> {
     nodes: &'a [UnsafeCell<Node>],
     /// By node.
     progress: &'a [Progress],
+    around: Option<&'a Around>,
     /// What went wrong, with the position of each step in the stage.
     mishaps: Mutex<Vec<(usize, Mishap)>>,
     /// Steps take consecutive ticks, so ticks follow the schedule order no
@@ -168,6 +172,7 @@ impl Running<'_> {
         }
         // SAFETY: only this step uses the node.
         let node = unsafe { &mut *self.nodes[step.node].get() };
+        let node_name = node.system.runner().name();
         let lane = Lane {
             index: step.first_lane,
             count: self.stage.lanes,
@@ -175,11 +180,24 @@ impl Running<'_> {
         let tick = self.first_tick.after(at as u64);
         // Caught, because other steps may still be using the world.
         // SAFETY: passed on from the caller.
-        let run = || unsafe { node.system.runner_mut().run(host, tick, lane) };
+        let mut run = || unsafe { node.system.runner_mut().run(host, tick, lane) };
+        let run = || match self.around {
+            None => Some(run()),
+            Some(around) => {
+                let mut result = None;
+                around(node_name, &mut || {
+                    if result.is_none() {
+                        result = Some(run());
+                    }
+                });
+                result
+            }
+        };
         let mishap = match catch_unwind(AssertUnwindSafe(run)) {
-            Ok(Ok(())) => return progress.set(Progress::DONE),
-            Ok(Err(error)) if error.is_benign() => return,
-            Ok(Err(error)) => Mishap::Error(error),
+            Ok(Some(Ok(()))) => return progress.set(Progress::DONE),
+            Ok(None) => return,
+            Ok(Some(Err(error))) if error.is_benign() => return,
+            Ok(Some(Err(error))) => Mishap::Error(error),
             Err(panic) => Mishap::Panic(panic),
         };
         progress.set(Progress::FAILED);

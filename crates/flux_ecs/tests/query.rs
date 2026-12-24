@@ -379,3 +379,16 @@ fn iterators_know_how_much_is_left() {
     }
     assert_eq!(iter.next(), None);
 }
+
+#[test]
+fn alternatives_that_whole_tables_decide_yield_slices() {
+    let mut world = World::new();
+    world.spawn_batch((0..3).map(|n| (A(n), Tag)));
+    world.spawn_batch((0..2).map(|n| (A(n), T(n))));
+    world.spawn(A(9));
+    let mut either = world.query_filtered::<&A, Or<(With<Tag>, With<T>)>>();
+    let query = either.on(&mut world);
+    assert_eq!(query.iter().size_hint(), (5, Some(5)));
+    let slices: Vec<usize> = query.chunks().map(<[A]>::len).collect();
+    assert_eq!(slices, [3, 2]);
+}

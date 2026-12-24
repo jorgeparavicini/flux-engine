@@ -130,8 +130,8 @@ pub use flux_ecs_macros::{Bundle, Component, QueryData, Resource, SystemParam};
 pub use hierarchy::propagate;
 pub use observer::{Add, Discard, Insert, Observable, On, Remove, Signal};
 pub use query::{
-    Added, Changed, Contiguous, Has, MaybeChanged, Or, Query, QueryData, QueryError, QueryFilter,
-    QueryIter, QueryState, ReadOnlyQueryData, SingleError, With, Without,
+    Added, Changed, ChangedAtBest, Contiguous, Has, MaybeChanged, Or, Query, QueryData, QueryError,
+    QueryFilter, QueryIter, QueryLookup, QueryState, ReadOnlyQueryData, SingleError, With, Without,
 };
 pub use reaction::{Hook, Hooks, Lifecycle};
 pub use relation::{ChildOf, OnTargetDespawn, Relation};

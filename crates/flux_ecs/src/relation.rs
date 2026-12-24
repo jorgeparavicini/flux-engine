@@ -4,6 +4,7 @@ use crate::Entity;
 use crate::component::{Component, Immutable};
 use crate::entity_map::EntityMap;
 use crate::hash::FastMap;
+use crate::tick::Tick;
 use flux_ecs_macros::Component;
 use std::any::TypeId;
 
@@ -93,9 +94,17 @@ impl RelationKind {
 #[derive(Default)]
 pub struct Links {
     sources: FastMap<Entity, Vec<Entity>>,
-    /// Per source: its target, and its position among that target's sources.
-    /// The target is recorded so that unlinking never asks the component.
-    links: EntityMap<Option<(Entity, u32)>>,
+    by_source: EntityMap<Link>,
+}
+
+/// Where one entity points.
+#[derive(Copy, Clone, Default)]
+struct Link {
+    /// Its target, and its position among that target's sources. The target is
+    /// recorded so that unlinking never asks the component.
+    target: Option<(Entity, u32)>,
+    /// When it last lost a target.
+    unlinked: Tick,
 }
 
 impl Links {
@@ -104,24 +113,34 @@ impl Links {
         self.sources.get(&target).map_or(&[], Vec::as_slice)
     }
 
-    pub fn link(&mut self, source: Entity, target: Entity) {
-        self.unlink(source);
+    /// When the entity lately in the place of `source` last lost its target.
+    pub fn unlinked(&self, source: Entity) -> Tick {
+        self.by_source.get(source.index()).unlinked
+    }
+
+    pub fn link(&mut self, source: Entity, target: Entity, now: Tick) {
+        self.unlink(source, now);
+        // Before the source is listed, as it may run out of memory.
+        let link = self.by_source.get_mut(source.index());
         let sources = self.sources.entry(target).or_default();
         let position = u32::try_from(sources.len()).expect("fewer sources than entities");
         sources.push(source);
-        *self.links.get_mut(source.index()) = Some((target, position));
+        link.target = Some((target, position));
     }
 
     /// Forgets `source`'s link, if it has one.
-    pub fn unlink(&mut self, source: Entity) {
-        let Some((target, position)) = self.links.get(source.index()) else {
+    pub fn unlink(&mut self, source: Entity, now: Tick) {
+        let Some((target, position)) = self.by_source.get(source.index()).target else {
             return;
         };
-        *self.links.get_mut(source.index()) = None;
+        *self.by_source.get_mut(source.index()) = Link {
+            target: None,
+            unlinked: now,
+        };
         let sources = self.sources.get_mut(&target).expect("linked above");
         sources.swap_remove(position as usize);
         if let Some(moved) = sources.get(position as usize) {
-            *self.links.get_mut(moved.index()) = Some((target, position));
+            self.by_source.get_mut(moved.index()).target = Some((target, position));
         } else if sources.is_empty() {
             self.sources.remove(&target);
         }

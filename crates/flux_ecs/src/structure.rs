@@ -281,9 +281,11 @@ impl Structure {
         self.components_of(entity).filter(reacts).collect()
     }
 
-    /// Records that `lifecycle` of component `id` is observed from now on.
-    pub(crate) fn observe(&mut self, id: ComponentId, lifecycle: Lifecycle) {
-        self.components.info_mut(id).reactions.add(lifecycle);
+    /// Records whether `lifecycle` of component `id` is observed.
+    pub(crate) fn observe(&mut self, id: ComponentId, lifecycle: Lifecycle, yes: bool) {
+        let info = self.components.info_mut(id);
+        let has_hook = info.hooks.get(lifecycle).is_some();
+        info.reactions.set(lifecycle, yes || has_hook);
         self.bundles.update_reactions(&self.components);
         self.tables.update_reactions(&self.components);
         self.update_reacting_sparse();
@@ -312,7 +314,7 @@ impl Structure {
     #[must_use]
     pub(crate) fn find(&self, entity: Entity, id: ComponentId) -> Option<(&Table, usize, usize)> {
         let location = self.entities.location(entity)?;
-        if let Some(set) = &self.sparse[id.index()] {
+        if let Some(Some(set)) = self.sparse.get(id.index()) {
             return Some((set.table(), 0, set.row(entity)?));
         }
         let table = self.tables.get(location.table);
@@ -477,7 +479,7 @@ impl Structure {
         if plan.has_sparse {
             self.entities.tie(entity, Tie::Sparse);
         }
-        self.link(entity, id);
+        self.link(entity, id, tick);
         received
     }
 
@@ -493,13 +495,13 @@ impl Structure {
 
     /// Brings the links of `entity` up to date with the relations in bundle
     /// `id`, which it just received.
-    pub(crate) fn link(&mut self, entity: Entity, id: BundleId) {
+    pub(crate) fn link(&mut self, entity: Entity, id: BundleId, now: Tick) {
         for position in 0..self.bundles.info(id).relations.len() {
             let relation = self.bundles.info(id).relations[position];
             let target = self.target_of(entity, relation).expect("just received");
             let index = self.relations.iter_mut().find(|index| index.id == relation);
             let links = &mut index.expect("registered as a relation").links;
-            links.link(entity, target);
+            links.link(entity, target, now);
             self.entities.tie(entity, Tie::Source);
             if self.entities.is_alive(target) {
                 self.entities.tie(target, Tie::Target);
@@ -509,7 +511,7 @@ impl Structure {
 
     /// Removes the components of bundle `id` that `entity` has, and drops
     /// their values last.
-    pub(crate) fn remove(&mut self, entity: Entity, id: BundleId) {
+    pub(crate) fn remove(&mut self, entity: Entity, id: BundleId, now: Tick) {
         let Some(location) = self.entities.location(entity) else {
             return;
         };
@@ -532,7 +534,7 @@ impl Structure {
             }
         }
         for &relation in &self.bundles.info(id).relations {
-            unlink(&mut self.relations, relation, entity);
+            unlink(&mut self.relations, relation, entity, now);
         }
         let ids = &self.bundles.info(id).components;
         let mut left_sparse = 0_u128;
@@ -566,6 +568,7 @@ impl Structure {
         entity: Entity,
         id: ComponentId,
         bundle: BundleId,
+        now: Tick,
     ) -> Option<T> {
         let location = self.entities.location(entity)?;
         let plan = self.remove_plan(location.table, bundle);
@@ -575,7 +578,7 @@ impl Structure {
         // SAFETY: the row exists and the column holds `T`s. The value left
         // behind is overwritten below, or wrapped so it is never dropped.
         let value = unsafe { table.column(column).ptr(row).cast::<T>().read() };
-        unlink(&mut self.relations, id, entity);
+        unlink(&mut self.relations, id, entity, now);
         if let Some(set) = &mut self.sparse[id.index()] {
             set.detach(entity);
             guard.disarm();
@@ -602,13 +605,17 @@ impl Structure {
     /// Ends the life of `entity`, which is alive, and drops its values last.
     /// Its links are gone afterwards; links *to* it are the caller's business.
     pub(crate) fn despawn(&mut self, entity: Entity) {
+        let mut left_sparse = Vec::new();
+        // Links and rows must not outlive the entity they belong to.
+        let guard = AbortOnUnwind::arm();
         let (location, ties) = self.entities.free(entity);
         if ties.has(Tie::Source) {
             for index in &mut self.relations {
-                index.links.unlink(entity);
+                index.links.unlink(entity, Tick::ZERO);
             }
         }
         let Some(location) = location else {
+            guard.disarm();
             return;
         };
         let table = self.tables.get_mut(location.table);
@@ -617,7 +624,6 @@ impl Structure {
         if let Some(moved) = moved {
             self.entities.place(moved, location);
         }
-        let mut left_sparse = Vec::new();
         for id in self.sparse_ids.iter().filter(|_| ties.has(Tie::Sparse)) {
             let set = self.sparse[id.index()]
                 .as_mut()
@@ -626,6 +632,7 @@ impl Structure {
                 left_sparse.push(id.index());
             }
         }
+        guard.disarm();
 
         let table = self.tables.get(location.table);
         for &column in table.drops() {
@@ -638,6 +645,12 @@ impl Structure {
             unsafe { set.table().drop_detached(0) };
         }
     }
+}
+
+/// A bundle with everything it requires, ready to be spawned.
+pub struct Complete<B> {
+    bundle: B,
+    defaults: Option<Vec<Missing>>,
 }
 
 /// Spawns entities into one table.
@@ -657,11 +670,18 @@ impl Spawner<'_> {
         self.table.reserve(count);
     }
 
-    /// Creates an entity from the bundle this spawner was made for. Its
-    /// relations are not [linked](Structure::link) yet.
+    /// Adds the components that the bundle's own ones require.
     #[inline]
-    pub fn spawn<B: Bundle>(&mut self, bundle: B) -> Entity {
+    pub fn complete<B: Bundle>(&self, bundle: B) -> Complete<B> {
         let defaults = make_defaults(self.plan, self.info, self.components, |_| false);
+        Complete { bundle, defaults }
+    }
+
+    /// Creates an entity from the bundle this spawner was made for. Its
+    /// relations are not [linked](Structure::link) yet. Runs no user code.
+    #[inline]
+    pub fn spawn<B: Bundle>(&mut self, complete: Complete<B>) -> Entity {
+        let Complete { bundle, defaults } = complete;
         let mut bundle = ManuallyDrop::new(bundle);
         self.table.reserve(1);
         let row = self.table.len();
@@ -704,9 +724,9 @@ fn shared_columns(from: &Table, to: &Table) -> Box<[(usize, usize)]> {
         .collect()
 }
 
-fn unlink(relations: &mut [RelationIndex], id: ComponentId, entity: Entity) {
+fn unlink(relations: &mut [RelationIndex], id: ComponentId, entity: Entity, now: Tick) {
     if let Some(index) = relations.iter_mut().find(|index| index.id == id) {
-        index.links.unlink(entity);
+        index.links.unlink(entity, now);
     }
 }
 

@@ -18,8 +18,10 @@ use crate::hash::FastSet;
 use crate::query::{QueryData, QueryFilter, QueryState};
 use crate::relation::{OnTargetDespawn, Relation};
 use crate::resource::{Resource, Resources};
-use crate::structure::{Incoming, Structure};
+use crate::structure::{Complete, Incoming, Structure};
 use crate::tick::{Mut, Run, Stamp, Tick};
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Tells worlds apart, so that nothing prepared for one is used on another.
@@ -95,9 +97,10 @@ impl World {
     /// Creates an entity with the bundle's components.
     pub fn spawn<B: Bundle>(&mut self, bundle: B) -> Entity {
         let id = self.structure.register_bundle::<B>();
-        let entity = self.structure.spawner(id, self.tick).spawn(bundle);
+        let mut spawner = self.structure.spawner(id, self.tick);
+        let entity = spawner.spawn(spawner.complete(bundle));
         if self.structure.bundles.info(id).is_reactive {
-            self.structure.link(entity, id);
+            self.structure.link(entity, id, self.tick);
             self.reacting(|world| world.arrived_new(id, &[entity]));
         }
         entity
@@ -107,32 +110,30 @@ impl World {
     /// at a time. Hooks and observers are told of all of them at once.
     pub fn spawn_batch<B: Bundle>(&mut self, bundles: impl IntoIterator<Item = B>) -> Vec<Entity> {
         let id = self.structure.register_bundle::<B>();
-        if self.structure.bundles.info(id).is_reactive {
-            // Collected first: an iterator that panics halfway would leave
-            // entities that nothing reacted to.
-            #[expect(clippy::needless_collect, reason = "it changes when the iterator runs")]
-            let bundles: Vec<B> = bundles.into_iter().collect();
-            let entities = self.spawn_all(id, bundles.into_iter());
-            for &entity in &entities {
-                self.structure.link(entity, id);
-            }
-            if !entities.is_empty() {
-                self.reacting(|world| world.arrived_new(id, &entities));
-            }
-            entities
-        } else {
-            self.spawn_all(id, bundles.into_iter())
-        }
-    }
-
-    fn spawn_all<B: Bundle>(
-        &mut self,
-        id: BundleId,
-        bundles: impl Iterator<Item = B>,
-    ) -> Vec<Entity> {
+        let is_reactive = self.structure.bundles.info(id).is_reactive;
         let mut spawner = self.structure.spawner(id, self.tick);
+        let bundles = bundles.into_iter();
         spawner.reserve(bundles.size_hint().0);
-        bundles.map(|bundle| spawner.spawn(bundle)).collect()
+        if !is_reactive {
+            return bundles
+                .map(|bundle| spawner.spawn(spawner.complete(bundle)))
+                .collect();
+        }
+        // Completed first: user code that panics halfway would leave entities
+        // that nothing reacted to.
+        #[expect(clippy::needless_collect, reason = "it changes when user code runs")]
+        let bundles: Vec<Complete<B>> = bundles.map(|bundle| spawner.complete(bundle)).collect();
+        let entities: Vec<Entity> = bundles
+            .into_iter()
+            .map(|bundle| spawner.spawn(bundle))
+            .collect();
+        for &entity in &entities {
+            self.structure.link(entity, id, self.tick);
+        }
+        if !entities.is_empty() {
+            self.reacting(|world| world.arrived_new(id, &entities));
+        }
+        entities
     }
 
     /// Returns memory that storage does not need for the entities there are.
@@ -228,10 +229,32 @@ impl World {
         self.len() == 0
     }
 
-    /// The names of `entity`'s components, for debugging.
-    pub fn component_names(&self, entity: Entity) -> impl Iterator<Item = &'static str> {
+    /// The names and values of `entity`'s components, whatever they are: for
+    /// inspectors, save files and debugging.
+    ///
+    /// ```
+    /// use flux_ecs::{Component, World};
+    ///
+    /// #[derive(Component)]
+    /// struct Name(&'static str);
+    ///
+    /// let mut world = World::new();
+    /// let entity = world.spawn(Name("Ada"));
+    /// for (type_name, value) in world.components(entity) {
+    ///     let name: &Name = value.downcast_ref().unwrap();
+    ///     println!("{type_name}: {}", name.0);
+    /// }
+    /// ```
+    pub fn components(&self, entity: Entity) -> impl Iterator<Item = (&'static str, &dyn Any)> {
         let ids = self.structure.components_of(entity);
-        ids.map(|id| self.structure.components.info(id).name)
+        ids.filter_map(move |id| {
+            let info = self.structure.components.info(id);
+            let (table, column, row) = self.structure.find(entity, id)?;
+            // SAFETY: the row exists, the column holds what `info` describes,
+            // and every writer needs the world mutably.
+            let value = unsafe { &*(info.as_any)(table.column(column).ptr(row)) };
+            Some((info.name, value))
+        })
     }
 }
 
@@ -280,10 +303,10 @@ impl World {
         if self.structure.bundles.info(bundle).is_reactive {
             self.reacting(|world| {
                 world.leaving(entity, bundle, true);
-                world.structure.take(entity, id, bundle)
+                world.structure.take(entity, id, bundle, world.tick)
             })
         } else {
-            self.structure.take(entity, id, bundle)
+            self.structure.take(entity, id, bundle, self.tick)
         }
     }
 
@@ -291,10 +314,10 @@ impl World {
         if self.structure.bundles.info(id).is_reactive {
             self.reacting(|world| {
                 world.leaving(entity, id, true);
-                world.structure.remove(entity, id);
+                world.structure.remove(entity, id, world.tick);
             });
         } else {
-            self.structure.remove(entity, id);
+            self.structure.remove(entity, id, self.tick);
         }
     }
 
@@ -384,6 +407,43 @@ impl World {
         // SAFETY: the world is borrowed mutably.
         let (value, ticks) = unsafe { self.resources.get_mut(id) }?;
         Some(Mut::new(value, Stamp::of_resource(ticks, run)))
+    }
+
+    /// Lends the world's `T` to `scope`, next to the rest of the world. For
+    /// everyone else, the world has no `T` meanwhile; one that is inserted is
+    /// overwritten afterwards.
+    ///
+    /// Returns `None` if there is none.
+    ///
+    /// ```
+    /// use flux_ecs::{Component, Resource, World};
+    ///
+    /// #[derive(Resource)]
+    /// struct Wave(u32);
+    /// #[derive(Component)]
+    /// struct Enemy;
+    ///
+    /// let mut world = World::new();
+    /// world.insert_resource(Wave(3));
+    /// world.resource_scope::<Wave, _>(|world, mut wave| {
+    ///     world.spawn_batch((0..wave.0).map(|_| Enemy));
+    ///     wave.0 += 1;
+    /// });
+    /// assert_eq!((world.len(), world.resource::<Wave>().unwrap().0), (3, 4));
+    /// ```
+    pub fn resource_scope<T: Resource, R>(
+        &mut self,
+        scope: impl FnOnce(&mut Self, Mut<'_, T>) -> R,
+    ) -> Option<R> {
+        let mut cell = self.resources.lend::<T>()?;
+        let run = Run {
+            last: Tick::ZERO,
+            this: self.tick,
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| scope(self, cell.get_mut(run))));
+        let replaced = self.resources.put_back::<T>(cell);
+        drop(replaced);
+        Some(result.unwrap_or_else(|panic| resume_unwind(panic)))
     }
 
     /// Sends an event to every [`EventReader`](crate::EventReader).

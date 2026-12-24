@@ -44,9 +44,9 @@ impl<'w> DeferredWorld<'w> {
             ..
         } = &mut *self.0;
         Commands::allocating(
-            &mut observers.queue,
+            &mut observers.under_way.queue,
             &mut structure.entities,
-            &mut observers.spawned,
+            &mut observers.under_way.spawned,
         )
     }
 }

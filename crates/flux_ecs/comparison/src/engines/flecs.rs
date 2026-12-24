@@ -3,7 +3,7 @@ use flecs_ecs::prelude::*;
 use std::sync::LazyLock;
 
 #[derive(Component)]
-struct Selected;
+pub struct Selected;
 
 type Columns = (Vec<Transform>, Vec<Position>, Vec<Rotation>, Vec<Velocity>);
 
@@ -20,6 +20,7 @@ impl Engine for Flecs {
     type Entity = Entity;
     type Moving = Query<(&'static mut Position, &'static Velocity)>;
     type Fragmented = Query<&'static mut Data>;
+    type Selected = Query<(&'static mut Position, &'static Velocity)>;
     type Reading = ();
 
     fn world() -> World {
@@ -75,7 +76,10 @@ impl Engine for Flecs {
     }
 
     fn moving(world: &mut World) -> Self::Moving {
-        world.new_query()
+        world
+            .query::<(&mut Position, &Velocity)>()
+            .set_cached()
+            .build()
     }
 
     fn integrate(_world: &mut World, query: &mut Self::Moving) {
@@ -88,7 +92,7 @@ impl Engine for Flecs {
     }
 
     fn fragmented(world: &mut World) -> Self::Fragmented {
-        world.new_query()
+        world.query::<&mut Data>().set_cached().build()
     }
 
     fn double(_world: &mut World, query: &mut Self::Fragmented) {
@@ -107,13 +111,41 @@ impl Engine for Flecs {
         }
     }
 
-    fn toggle_each(world: &mut World, entities: &[Entity]) {
+    /// Only what an entity has can be enabled.
+    fn make_selectable(world: &mut World, entities: &[Entity]) {
+        for &entity in entities {
+            let entity = world.entity_from_id(entity).add(Selected::id());
+            entity.disable(Selected::id());
+        }
+    }
+
+    fn select(world: &mut World, entities: &[Entity]) {
         for &entity in entities {
             world.entity_from_id(entity).enable(Selected::id());
         }
+    }
+
+    fn deselect(world: &mut World, entities: &[Entity]) {
         for &entity in entities {
             world.entity_from_id(entity).disable(Selected::id());
         }
+    }
+
+    fn selected(world: &mut World) -> Self::Selected {
+        world
+            .query::<(&mut Position, &Velocity)>()
+            .with(Selected::id())
+            .set_cached()
+            .build()
+    }
+
+    fn integrate_selected(_world: &mut World, query: &mut Self::Selected) -> usize {
+        let mut count = 0;
+        query.each(|(position, velocity)| {
+            integrate_row(position, velocity);
+            count += 1;
+        });
+        count
     }
 
     fn reading(_world: &mut World) -> Self::Reading {}

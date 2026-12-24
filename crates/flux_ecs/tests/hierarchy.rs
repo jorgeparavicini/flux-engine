@@ -60,8 +60,8 @@ enum Op {
 fn op() -> impl Strategy<Value = Op> {
     let at = || any::<usize>();
     prop_oneof![
-        (at(), 0..9_u64).prop_map(|(at, value)| Op::Own(at, value)),
-        (at(), 0..9_u64).prop_map(|(at, value)| Op::Overwrite(at, value)),
+        (at(), 0..3_u64).prop_map(|(at, value)| Op::Own(at, value)),
+        (at(), 0..3_u64).prop_map(|(at, value)| Op::Overwrite(at, value)),
         (at(), at()).prop_map(|(child, parent)| Op::Attach(child, parent)),
         at().prop_map(Op::Detach),
         at().prop_map(Op::Lose),
@@ -168,4 +168,21 @@ fn only_what_is_below_a_change_is_computed() {
     // Entity 150 has the children 450 to 452, and those have none.
     world.insert(entities[150], Own(5));
     assert_eq!(calls(&mut world), 4);
+}
+
+/// Its children were never computed, and its own value happens to be right.
+#[test]
+fn a_subtree_that_comes_loose_is_computed() {
+    let mut world = World::new();
+    let others = tree(&mut world, 100);
+    let bare = world.spawn(());
+    let child = world.spawn((Own(0), Path(0), ChildOf(bare)));
+    let grandchild = world.spawn((Own(1), Path(0), ChildOf(child)));
+    let (mut schedule, _) = schedule();
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.get(grandchild), Some(&Path(0)), "left alone");
+    world.remove::<ChildOf>(child);
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.get(grandchild), Some(&Path(1)));
+    assert!(world.is_alive(others[0]));
 }

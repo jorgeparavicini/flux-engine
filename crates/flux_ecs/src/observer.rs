@@ -5,7 +5,7 @@ use crate::access::SystemAccess;
 use crate::component::{Component, ComponentId};
 use crate::reaction::Lifecycle;
 use crate::system::{ParamError, SystemCx, SystemParam};
-use crate::world::World;
+use crate::world::{ObserverId, World};
 use std::any::{Any, TypeId};
 use std::marker::PhantomData;
 
@@ -35,6 +35,10 @@ use std::marker::PhantomData;
 /// A signal is dealt with on the spot, by whoever observes it, and then gone.
 /// Events, sent by an [`EventWriter`](crate::EventWriter), wait for systems to
 /// come and read them, which suits what happens many times per frame.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a signal",
+    note = "write `impl Signal for {Self} {{}}`, or observe a component with `On<Add, C>`"
+)]
 pub trait Signal: Send + Sync + 'static {}
 
 /// What an observer can react to: a [`Signal`], or with `C` a component one
@@ -83,6 +87,8 @@ pub enum Trigger {
 pub struct Cause<'w> {
     pub entities: &'w [Entity],
     pub signal: Option<&'w (dyn Any + Send + Sync)>,
+    /// Who is being told.
+    pub observer: Option<ObserverId>,
 }
 
 impl Cause<'_> {
@@ -90,6 +96,7 @@ impl Cause<'_> {
     pub const NONE: Self = Self {
         entities: &[],
         signal: None,
+        observer: None,
     };
 }
 
@@ -98,7 +105,7 @@ impl Cause<'_> {
 ///
 /// `On<Add, C>` and the like react to a component `C`, `On<S>` to a
 /// [`Signal`] `S`. See [`World::observe`].
-pub struct On<'w, E, C = ()> {
+pub struct On<'w, E: Observable<C>, C = ()> {
     cause: Cause<'w>,
     _reacts_to: PhantomData<fn() -> (E, C)>,
 }
@@ -109,6 +116,14 @@ impl<'w, E: Observable<C>, C> On<'w, E, C> {
     #[must_use]
     pub const fn entities(&self) -> &'w [Entity] {
         self.cause.entities
+    }
+
+    /// The observer itself, for one that has seen enough to
+    /// [remove](crate::Commands::unobserve) itself.
+    #[must_use]
+    pub fn observer(&self) -> ObserverId {
+        let observer = self.cause.observer;
+        observer.unwrap_or_else(|| unreachable!("only observers have an `On` parameter"))
     }
 }
 

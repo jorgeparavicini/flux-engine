@@ -1,10 +1,13 @@
 //! Changes recorded now and applied later.
 
+use crate::Entity;
+use crate::World;
 use crate::bundle::Bundle;
 use crate::entity::{Entities, Lane};
 use crate::observer::Signal;
 use crate::resource::Resource;
-use crate::{Entity, World};
+use crate::system::{IntoSystem, SystemOutput};
+use crate::world::ObserverId;
 use std::mem::MaybeUninit;
 
 /// Recorded changes to a world, in order.
@@ -140,6 +143,26 @@ enum Ids<'w, 's> {
 /// are discarded.
 ///
 /// Changes to an entity that is dead by the time they apply do nothing.
+///
+/// ```
+/// use flux_ecs::{ChildOf, Commands, Component, Entity, Query, With, World};
+///
+/// #[derive(Component)]
+/// struct Ship;
+/// #[derive(Component)]
+/// struct Turret;
+///
+/// fn arm(ships: Query<Entity, With<Ship>>, mut commands: Commands) {
+///     for ship in &ships {
+///         let turret = commands.spawn((Turret, ChildOf(ship))).id();
+///         println!("{turret:?} is on its way");
+///     }
+/// }
+/// # let mut world = World::new();
+/// # world.spawn(Ship);
+/// # world.run_system(arm).unwrap();
+/// # assert_eq!(world.len(), 2);
+/// ```
 pub struct Commands<'w, 's> {
     queue: &'s mut CommandQueue,
     ids: Ids<'w, 's>,
@@ -234,7 +257,16 @@ impl<'w, 's> Commands<'w, 's> {
         self.queue.push(|world| world.signal(signal));
     }
 
+    /// Removes an observer; see [`World::unobserve`].
+    pub fn unobserve(&mut self, observer: ObserverId) {
+        self.queue.push(move |world| {
+            world.unobserve(observer);
+        });
+    }
+
     /// Records any other change.
+    ///
+    /// What hooks and observers do about `change` applies once it returns.
     pub fn queue(&mut self, change: impl FnOnce(&mut World) + Send + 'static) {
         self.queue.push(change);
     }
@@ -276,6 +308,34 @@ impl EntityCommands<'_, '_, '_> {
         let entity = self.entity;
         self.commands.queue.push(move |world| {
             world.signal_at(entity, signal);
+        });
+        self
+    }
+
+    /// Adds a system that reacts to what happens to the entity; see
+    /// [`World::observe_at`].
+    ///
+    /// ```
+    /// use flux_ecs::{Commands, On, Signal, World};
+    ///
+    /// struct Pressed;
+    /// impl Signal for Pressed {}
+    ///
+    /// fn add_button(mut commands: Commands) {
+    ///     commands.spawn(()).observe(|on: On<Pressed>, mut commands: Commands| {
+    ///         println!("once is enough");
+    ///         commands.unobserve(on.observer());
+    ///     });
+    /// }
+    /// # World::new().run_system(add_button).unwrap();
+    /// ```
+    pub fn observe<M, Out: SystemOutput, S: IntoSystem<M, Out> + Send>(
+        &mut self,
+        observer: S,
+    ) -> &mut Self {
+        let entity = self.entity;
+        self.commands.queue.push(move |world| {
+            world.observe_at(entity, observer);
         });
         self
     }

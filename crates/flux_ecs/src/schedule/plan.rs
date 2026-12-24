@@ -1,6 +1,6 @@
 use super::config::Label;
 use super::execute::Progress;
-use super::{ImplicitOrder, Node, Schedule};
+use super::{ImplicitOrder, Schedule};
 use crate::World;
 use crate::access::SystemAccess;
 use std::cmp::Reverse;
@@ -56,13 +56,13 @@ impl Plan {
     /// If the constraints form a cycle or name a system that is not there.
     pub fn new(schedule: &Schedule, world: &World) -> Self {
         let nodes = &schedule.nodes;
-        let explicit = explicit_order(schedule);
-        let inherited = inherited_order(schedule, &explicit);
+        let (explicit, gates) = explicit_order(schedule);
+        let inherited = inherited_order(schedule, &gates, &explicit);
         let mut constraints = explicit.clone();
         for &(first, condition) in &inherited {
             constraints[first].push(condition);
         }
-        let order = sort(nodes, &constraints);
+        let order = sort(schedule, &gates, &constraints);
         let mut position = vec![0; nodes.len()];
         for (at, &node) in order.iter().enumerate() {
             position[node] = at;
@@ -83,6 +83,8 @@ impl Plan {
         }
         let conflicts = conflicts(order.len(), access);
         let implicit = implicit_order(&waits, &conflicts)
+            // An exclusive system may merely be kept apart from the other.
+            .filter(|&(earlier, later)| access(earlier).conflict(access(later)).is_some())
             .map(|(earlier, later)| {
                 let contested = access(earlier).conflict(access(later));
                 let contested = contested.expect("they conflict");
@@ -133,11 +135,17 @@ impl Plan {
                 waits_for,
                 waiting: AtomicUsize::new(0),
                 needs: needs[at].iter().map(|&earlier| order[earlier]).collect(),
-                gates: gates_of(schedule, node).cloned().collect(),
+                gates: gates[node].clone(),
                 first_lane: stage.lanes,
                 is_pinned: access(at).uses_non_send(),
             });
             stage.lanes += access(at).commands();
+        }
+        for stage in &stages {
+            assert!(
+                !stage.is_exclusive || stage.steps.len() == 1,
+                "an exclusive system runs by itself"
+            );
         }
         Self {
             stages,
@@ -180,13 +188,13 @@ impl Stage {
     }
 }
 
-/// For every system, the earlier ones it conflicts with.
+/// For every system, the earlier ones it cannot run beside.
 fn conflicts<'a>(count: usize, access: impl Fn(usize) -> &'a SystemAccess) -> Vec<Vec<usize>> {
     (0..count)
         .map(|later| {
             let earlier = 0..later;
             earlier
-                .filter(|&earlier| access(earlier).conflict(access(later)).is_some())
+                .filter(|&earlier| access(earlier).rules_out(access(later)).is_some())
                 .collect()
         })
         .collect()
@@ -246,8 +254,9 @@ fn assign_stages<'a>(
     stage_of
 }
 
-/// For every node, the nodes that a constraint puts after it.
-fn explicit_order(schedule: &Schedule) -> Vec<Vec<usize>> {
+/// For every node, the nodes that a constraint puts after it, and the
+/// conditions that apply to it.
+fn explicit_order(schedule: &Schedule) -> (Vec<Vec<usize>>, Vec<Gates>) {
     let nodes = &schedule.nodes;
     let members = |label: &Label| {
         let members: Vec<usize> = (0..nodes.len())
@@ -279,30 +288,105 @@ fn explicit_order(schedule: &Schedule) -> Vec<Vec<usize>> {
             after[first].extend(members(second));
         }
     }
-    after
+    let gates = gates(schedule, &mut after);
+    (after, gates)
 }
 
-/// The conditions that apply to a node, by itself or through its sets.
-fn gates_of(schedule: &Schedule, node: usize) -> impl Iterator<Item = &Arc<AtomicBool>> {
-    let node = &schedule.nodes[node];
-    let of_sets = schedule.set_gates.iter();
-    let of_sets = of_sets.filter(|(set, _)| node.labels.contains(set));
-    node.gates.iter().chain(of_sets.map(|(_, gate)| gate))
+/// The conditions that must all hold for a node to run.
+type Gates = Vec<Arc<AtomicBool>>;
+
+/// The conditions of every node, its own and those of its sets.
+///
+/// A condition is only asked if those that guard at least the same systems
+/// hold: first the conditions of sets, in the order given, then those of the
+/// systems themselves. That order is added to `after`.
+fn gates(schedule: &Schedule, after: &mut [Vec<usize>]) -> Vec<Gates> {
+    let nodes = &schedule.nodes;
+    let of_sets = |node: usize| {
+        let labels = &nodes[node].labels;
+        let gates = schedule.set_gates.iter();
+        gates.filter(|(set, _)| labels.contains(set))
+    };
+    let mut gates: Vec<Gates> = (0..nodes.len())
+        .map(|node| {
+            let of_sets = of_sets(node).map(|(_, gate)| gate);
+            nodes[node].gates.iter().chain(of_sets).cloned().collect()
+        })
+        .collect();
+
+    let guarded_by = |answer: &Arc<AtomicBool>| -> Vec<usize> {
+        let nodes = (0..nodes.len()).filter(|&node| nodes[node].opens.is_none());
+        nodes.filter(|&node| has(&gates[node], answer)).collect()
+    };
+    let position = |answer| {
+        schedule
+            .set_gates
+            .iter()
+            .position(|(_, gate)| Arc::ptr_eq(gate, answer))
+    };
+    let conditions = (0..nodes.len()).filter_map(|node| {
+        let answer = nodes[node].opens.as_ref()?;
+        Some(Condition {
+            node,
+            answer,
+            guarded: guarded_by(answer),
+            set_position: position(answer),
+        })
+    });
+    let conditions: Vec<Condition<'_>> = conditions.collect();
+    for outer in &conditions {
+        for inner in conditions.iter().filter(|inner| inner.node != outer.node) {
+            if outer.comes_before(inner) && !has(&gates[inner.node], outer.answer) {
+                gates[inner.node].push(Arc::clone(outer.answer));
+                after[outer.node].push(inner.node);
+            }
+        }
+    }
+    gates
+}
+
+/// A run condition and what it is for.
+struct Condition<'a> {
+    node: usize,
+    answer: &'a Arc<AtomicBool>,
+    /// The systems that depend on it.
+    guarded: Vec<usize>,
+    /// Which of the conditions of sets it is, if it is one.
+    set_position: Option<usize>,
+}
+
+impl Condition<'_> {
+    /// Whether the other is only asked if this one holds.
+    fn comes_before(&self, other: &Self) -> bool {
+        let Some(position) = self.set_position else {
+            return false;
+        };
+        let is_wider = self.guarded.len() > other.guarded.len();
+        let is_earlier = other.set_position.is_none_or(|other| position < other);
+        !other.guarded.is_empty()
+            && other.guarded.iter().all(|node| self.guarded.contains(node))
+            && (is_wider || is_earlier)
+    }
+}
+
+fn has(gates: &Gates, answer: &Arc<AtomicBool>) -> bool {
+    gates.iter().any(|gate| Arc::ptr_eq(gate, answer))
 }
 
 /// A condition goes after whatever the systems that depend on it go after, to
 /// see the same as they will. Left out is what comes after the condition
 /// itself. Returns pairs of a node and a condition.
-fn inherited_order(schedule: &Schedule, explicit: &[Vec<usize>]) -> Vec<(usize, usize)> {
+fn inherited_order(
+    schedule: &Schedule,
+    gates: &[Gates],
+    explicit: &[Vec<usize>],
+) -> Vec<(usize, usize)> {
     let nodes = &schedule.nodes;
     let mut after = explicit.to_vec();
     let mut inherited = Vec::new();
     for (condition, node) in nodes.iter().enumerate() {
         let Some(answer) = &node.opens else { continue };
-        let depends = |&node: &usize| {
-            let mut gates = gates_of(schedule, node);
-            gates.any(|gate| Arc::ptr_eq(gate, answer))
-        };
+        let depends = |&node: &usize| has(&gates[node], answer);
         let dependents: Vec<usize> = (0..nodes.len()).filter(depends).collect();
         let is_later = reachable(&after, condition);
         for first in 0..nodes.len() {
@@ -330,22 +414,34 @@ fn reachable(after: &[Vec<usize>], start: usize) -> Vec<bool> {
 }
 
 /// Sorts the nodes by the constraints and otherwise by when they were added.
-fn sort(nodes: &[Node], after: &[Vec<usize>]) -> Vec<usize> {
+/// A condition counts as added right before the first system it guards, so
+/// that having one does not change the order of the others.
+fn sort(schedule: &Schedule, gates: &[Gates], after: &[Vec<usize>]) -> Vec<usize> {
+    let nodes = &schedule.nodes;
+    let first_guarded = |node: usize| {
+        let answer = nodes[node].opens.as_ref()?;
+        (0..nodes.len()).find(|&other| nodes[other].opens.is_none() && has(&gates[other], answer))
+    };
+    let rank = |node: usize| {
+        let guarded = first_guarded(node);
+        // Conditions first among equals.
+        (guarded.unwrap_or(node), nodes[node].opens.is_none(), node)
+    };
     let mut waits_for = vec![0_usize; nodes.len()];
     for &second in after.iter().flatten() {
         waits_for[second] += 1;
     }
-    let mut ready: BinaryHeap<Reverse<usize>> = (0..nodes.len())
+    let mut ready: BinaryHeap<_> = (0..nodes.len())
         .filter(|&node| waits_for[node] == 0)
-        .map(Reverse)
+        .map(|node| Reverse(rank(node)))
         .collect();
     let mut order = Vec::with_capacity(nodes.len());
-    while let Some(Reverse(node)) = ready.pop() {
+    while let Some(Reverse((.., node))) = ready.pop() {
         order.push(node);
         for &second in &after[node] {
             waits_for[second] -= 1;
             if waits_for[second] == 0 {
-                ready.push(Reverse(second));
+                ready.push(Reverse(rank(second)));
             }
         }
     }

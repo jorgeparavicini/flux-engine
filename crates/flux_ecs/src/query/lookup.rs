@@ -41,12 +41,16 @@ impl<'w, D: QueryData, F: QueryFilter> QueryLookup<'w, D, F> {
 
     /// As [`get`](Self::get), for queries that write.
     ///
+    /// # Errors
+    ///
+    /// If the entity is dead or does not match.
+    ///
     /// # Safety
     ///
     /// While the item is in use, nothing else fetches from `entity`, unless
     /// both only read.
     #[inline]
-    pub(crate) unsafe fn get_unchecked(&self, entity: Entity) -> Result<D::Item<'w>, QueryError> {
+    pub unsafe fn get_unchecked(&self, entity: Entity) -> Result<D::Item<'w>, QueryError> {
         let Some(at) = self.entities.location(entity) else {
             return Err(QueryError::NoSuchEntity(entity));
         };

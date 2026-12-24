@@ -76,15 +76,14 @@ impl Reactions {
             Lifecycle::Discard,
             Lifecycle::Remove,
         ] {
-            if hooks.get(lifecycle).is_some() {
-                reactions.add(lifecycle);
-            }
+            reactions.set(lifecycle, hooks.get(lifecycle).is_some());
         }
         reactions
     }
 
-    pub const fn add(&mut self, lifecycle: Lifecycle) {
-        self.0 |= 1 << lifecycle as u8;
+    pub const fn set(&mut self, lifecycle: Lifecycle, yes: bool) {
+        let bit = 1 << lifecycle as u8;
+        self.0 = if yes { self.0 | bit } else { self.0 & !bit };
     }
 
     pub const fn has(self, lifecycle: Lifecycle) -> bool {

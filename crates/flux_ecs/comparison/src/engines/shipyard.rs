@@ -2,7 +2,7 @@ use crate::{Data, Engine, Position, Stunned, Velocity, body, integrate_row};
 use shipyard::{EntityId, Get, IntoIter, View, ViewMut, World};
 
 #[derive(shipyard::Component)]
-struct Selected;
+pub struct Selected;
 
 /// Sparse sets rather than archetypes: cheap structural change, costlier
 /// multi-component iteration.
@@ -14,6 +14,7 @@ impl Engine for Shipyard {
     type Entity = EntityId;
     type Moving = ();
     type Fragmented = ();
+    type Selected = ();
     type Reading = ();
 
     fn world() -> World {
@@ -85,13 +86,35 @@ impl Engine for Shipyard {
         }
     }
 
-    fn toggle_each(world: &mut World, entities: &[EntityId]) {
+    fn select(world: &mut World, entities: &[EntityId]) {
         for &entity in entities {
             world.add_component(entity, (Selected,));
         }
+    }
+
+    fn deselect(world: &mut World, entities: &[EntityId]) {
         for &entity in entities {
             world.remove::<(Selected,)>(entity);
         }
+    }
+
+    fn selected(_world: &mut World) {}
+
+    fn integrate_selected(world: &mut World, (): &mut ()) -> usize {
+        world.run(
+            |mut positions: ViewMut<Position>,
+             velocities: View<Velocity>,
+             selected: View<Selected>| {
+                let mut count = 0;
+                (&mut positions, &velocities, &selected).iter().for_each(
+                    |(position, velocity, _)| {
+                        integrate_row(position, velocity);
+                        count += 1;
+                    },
+                );
+                count
+            },
+        )
     }
 
     fn reading(_world: &mut World) -> Self::Reading {}

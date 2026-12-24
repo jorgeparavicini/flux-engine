@@ -202,8 +202,8 @@ fn a_stale_handle_has_no_components() {
     let old = world.spawn(());
     world.despawn(old);
     let new = world.spawn(Marker);
-    assert_eq!(world.component_names(new).count(), 1);
-    assert_eq!(world.component_names(old).count(), 0);
+    assert_eq!(world.components(new).count(), 1);
+    assert_eq!(world.components(old).count(), 0);
 }
 
 #[test]
@@ -248,7 +248,7 @@ fn generic_components_and_derived_bundles_work() {
     assert_eq!(world.get::<Handle<u8>>(entity).unwrap().0, 1);
     assert_eq!(world.get::<Handle<u16>>(entity).unwrap().0, 2);
     assert_eq!(world.get::<Speed>(entity).unwrap().value, 3.0);
-    assert_eq!(world.component_names(entity).count(), 3);
+    assert_eq!(world.components(entity).count(), 3);
 }
 
 /// What the hooks of [`Watched`] saw.
@@ -750,7 +750,7 @@ fn required_components_come_along_in_one_step() {
     assert!(world.has::<Enemy>(convert) && world.has::<Health>(convert));
 
     let crowd = world.spawn_batch((0..3).map(|_| Enemy));
-    assert_eq!(world.component_names(crowd[2]).count(), 5);
+    assert_eq!(world.components(crowd[2]).count(), 5);
     assert_eq!(world.resource(), Some(&Added(5)));
 
     // They are on their own afterwards.
@@ -785,11 +785,96 @@ fn a_required_component_that_cannot_be_made_changes_nothing() {
     let spawn = AssertUnwindSafe(|| world.spawn(Needy(Box::new(1))));
     assert!(catch_unwind(spawn).is_err());
     assert_eq!(MADE.load(Ordering::Relaxed), 0);
-    assert_eq!((world.len(), world.component_names(entity).count()), (1, 1));
+    assert_eq!((world.len(), world.components(entity).count()), (1, 1));
     world.insert(entity, Second);
     world.insert(entity, Needy(Box::new(1)));
     assert!(
         world.has::<First>(entity),
         "nothing has to be made up for `Second`"
     );
+}
+
+#[test]
+fn a_batch_whose_requirements_cannot_all_be_made_spawns_nothing() {
+    static MADE: AtomicIsize = AtomicIsize::new(0);
+    #[derive(Component)]
+    struct Second;
+    #[derive(Component)]
+    #[component(requires(Second = second()))]
+    struct Needy;
+    fn second() -> Second {
+        assert!(MADE.fetch_add(1, Ordering::Relaxed) < 2, "boom");
+        Second
+    }
+    let mut world = World::new();
+    let parent = world.spawn(());
+    let batch = AssertUnwindSafe(|| {
+        world.spawn_batch((0..5).map(|_| (Needy, ChildOf(parent))));
+    });
+    assert!(catch_unwind(batch).is_err());
+    assert_eq!(world.len(), 1);
+    assert_eq!(world.sources::<ChildOf>(parent), []);
+}
+
+#[test]
+fn what_nobody_observes_any_more_costs_nothing() {
+    #[derive(Component)]
+    #[component(on_add = count)]
+    struct Hooked;
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Count(u32);
+    fn count(world: &mut DeferredWorld<'_>, _: &[Entity]) {
+        world.resource_mut::<Count>().unwrap().0 += 1;
+    }
+    let mut world = World::new();
+    world.insert_resource(Count::default());
+    let twice = [(); 2]
+        .map(|()| world.observe(|_: On<Add, Hooked>, mut count: ResMut<Count>| count.0 += 10));
+    world.spawn(Hooked);
+    assert_eq!(world.resource(), Some(&Count(21)));
+    world.unobserve(twice[0]);
+    world.spawn(Hooked);
+    assert_eq!(world.resource(), Some(&Count(32)));
+    world.unobserve(twice[1]);
+    world.spawn(Hooked);
+    assert_eq!(world.resource(), Some(&Count(33)), "the hook stays");
+}
+
+#[test]
+fn an_observer_can_be_attached_by_command_and_remove_itself() {
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Hits(u32);
+    let mut world = World::new();
+    world.insert_resource(Hits::default());
+    let target = world
+        .run_system(|mut commands: Commands| {
+            let once = |on: On<Hit>, mut hits: ResMut<Hits>, mut commands: Commands| {
+                hits.0 += 1;
+                commands.unobserve(on.observer());
+            };
+            commands.spawn(()).observe(once).id()
+        })
+        .unwrap();
+    world.signal_at(target, Hit(1));
+    world.signal_at(target, Hit(1));
+    assert_eq!(world.resource(), Some(&Hits(1)));
+}
+
+#[test]
+fn a_lent_resource_comes_back() {
+    #[derive(Resource, PartialEq, Debug)]
+    struct Map(u32);
+    let mut world = World::new();
+    assert_eq!(world.resource_scope::<Map, _>(|_, _| ()), None);
+    world.insert_resource(Map(1));
+    let result = world.resource_scope::<Map, _>(|world, mut map| {
+        map.0 += 1;
+        assert!(world.resource::<Map>().is_none());
+        world.insert_resource(Map(9));
+        map.0
+    });
+    assert_eq!((result, world.resource()), (Some(2), Some(&Map(2))));
+    let scope = AssertUnwindSafe(|| world.resource_scope::<Map, ()>(|_, _| panic!("boom")));
+    assert!(catch_unwind(scope).is_err());
+    assert_eq!(world.remove_resource(), Some(Map(2)));
 }
