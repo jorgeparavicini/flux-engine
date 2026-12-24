@@ -1,13 +1,15 @@
+use super::Host;
 use super::function::init_param;
 use crate::World;
 use crate::access::{QueryAccess, SystemAccess};
 use crate::command::{Commands, Deferred};
 use crate::component::ComponentId;
 use crate::entity::{Entity, Lane};
-use crate::query::{PreparedQuery, Query, QueryData, QueryFilter, SingleError, prepare};
-use crate::reaction::Cause;
+use crate::query::{
+    PreparedQuery, Query, QueryData, QueryFilter, QueryState, SingleError, prepare,
+};
 use crate::relation::{Links, Relation};
-use crate::resource::{NonSendResources, Res, ResMut, Resource, ResourceId};
+use crate::resource::{Res, ResMut, Resource, ResourceId};
 use crate::tick::{Mut, Run, Stamp};
 use std::any::type_name;
 use std::cell::UnsafeCell;
@@ -25,7 +27,7 @@ use std::ops::{Deref, DerefMut};
 /// `init` declares everything the fetched item can touch.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a system parameter",
-    note = "parameters are `Query`, `Single`, `Res`, `ResMut`, `Commands`, `EventReader`, `EventWriter`, `Local`, `Sources`, `NonSend`, `NonSendMut`, `ParamSet`, `Option`s of those that may be missing, tuples, and structs with `#[derive(SystemParam)]`"
+    note = "parameters are `Query`, `Single`, `Res`, `ResMut`, `Commands`, `EventReader`, `EventWriter`, `Local`, `Sources`, `NonSend`, `NonSendMut`, `ParamSet`, `&World`, `&mut World`, `Option`s of those that may be missing, tuples, and structs with `#[derive(SystemParam)]`"
 )]
 pub unsafe trait SystemParam: Sized {
     /// How many [`On`](crate::On)s this contains. A system with one is an
@@ -56,13 +58,19 @@ pub unsafe trait SystemParam: Sized {
 
 /// What parameters are fetched from.
 pub struct SystemCx<'w, 's> {
-    pub(crate) world: &'w World,
-    pub(super) non_send: Option<&'w NonSendResources>,
-    pub(crate) cause: Cause<'w>,
+    pub(crate) host: Host<'w>,
     pub(crate) run: Run,
     pub(super) first_lane: Lane,
     /// One per `Commands`; each is only borrowed by its own.
     pub(super) deferred: &'s [UnsafeCell<Deferred>],
+}
+
+impl<'w> SystemCx<'w, '_> {
+    /// The world, for parameters that declare what they touch of it.
+    pub(crate) const fn world(&self) -> &'w World {
+        // SAFETY: `&mut World` conflicts with whatever touches the world.
+        unsafe { self.host.world.as_ref() }
+    }
 }
 
 /// Why a parameter is not available.
@@ -128,7 +136,7 @@ unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Query<'_, '_, D, F> {
         cx: &SystemCx<'w, 's>,
     ) -> Result<Query<'w, 's, D, F>, ParamError> {
         // SAFETY: the access was declared.
-        Ok(unsafe { state.query(cx.world, cx.run) })
+        Ok(unsafe { state.query(cx.world(), cx.run) })
     }
 }
 
@@ -195,7 +203,7 @@ unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Option<Single<'_, D, F
         cx: &SystemCx<'w, 's>,
     ) -> Result<Option<Single<'w, D, F>>, ParamError> {
         // SAFETY: the access was declared.
-        let query: Query<'w, 's, D, F> = unsafe { state.query(cx.world, cx.run) };
+        let query: Query<'w, 's, D, F> = unsafe { state.query(cx.world(), cx.run) };
         // Looked at first, so that a failure marks nothing as changed.
         match query.single() {
             Ok(_) => {}
@@ -214,7 +222,7 @@ unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Option<Single<'_, D, F
 
 /// Implements a resource parameter, and `Option` of it.
 macro_rules! resource_param {
-    ($name:ident, $bound:path, $write:expr, |$state:ident, $cx:ident| $fetch:expr) => {
+    ($name:ident, $bound:path, $declare:ident, $write:expr, |$state:ident, $cx:ident| $fetch:expr) => {
         // SAFETY: declares the use of `T`.
         unsafe impl<T: $bound> SystemParam for $name<'_, T> {
             type State = ResourceId;
@@ -241,8 +249,7 @@ macro_rules! resource_param {
 
             fn init(world: &mut World, access: &mut SystemAccess) -> ResourceId {
                 let id = world.resources.register::<T>();
-                access.add_resource(id, $write);
-                $name::<T>::declare(access);
+                access.$declare(id, $write);
                 id
             }
 
@@ -256,23 +263,15 @@ macro_rules! resource_param {
     };
 }
 
-impl<T> Res<'_, T> {
-    const fn declare(_access: &mut SystemAccess) {}
-}
-
-impl<T> ResMut<'_, T> {
-    const fn declare(_access: &mut SystemAccess) {}
-}
-
-resource_param!(Res, Resource, false, |id, cx| {
+resource_param!(Res, Resource, add_resource, false, |id, cx| {
     // SAFETY: the declared read excludes writers.
-    let found = unsafe { cx.world.resources.get::<T>(id) };
+    let found = unsafe { cx.world().resources.get::<T>(id) };
     found.map(|(value, ticks)| Res::new(value, ticks, cx.run))
 });
 
-resource_param!(ResMut, Resource, true, |id, cx| {
+resource_param!(ResMut, Resource, add_resource, true, |id, cx| {
     // SAFETY: the declared write excludes every other use.
-    let found = unsafe { cx.world.resources.get_mut::<T>(id) };
+    let found = unsafe { cx.world().resources.get_mut::<T>(id) };
     found.map(|(value, ticks)| Mut::new(value, Stamp::of_resource(ticks, cx.run)))
 });
 
@@ -283,18 +282,6 @@ pub struct NonSend<'w, T>(&'w T);
 /// Mutable access to a value in [`NonSendResources`], as a system parameter.
 /// It keeps the system on the thread that runs the schedule.
 pub struct NonSendMut<'w, T>(&'w mut T);
-
-impl<T> NonSend<'_, T> {
-    const fn declare(access: &mut SystemAccess) {
-        access.use_non_send();
-    }
-}
-
-impl<T> NonSendMut<'_, T> {
-    const fn declare(access: &mut SystemAccess) {
-        access.use_non_send();
-    }
-}
 
 impl<T> Deref for NonSend<'_, T> {
     type Target = T;
@@ -322,16 +309,18 @@ impl<T> DerefMut for NonSendMut<'_, T> {
 pub trait Any: 'static {}
 impl<T: 'static> Any for T {}
 
-resource_param!(NonSend, Any, false, |_id, cx| {
+resource_param!(NonSend, Any, add_non_send, false, |_id, cx| {
     // SAFETY: the declared read excludes writers.
-    cx.non_send
+    cx.host
+        .non_send
         .and_then(|values| unsafe { values.get_unchecked::<T>() })
         .map(NonSend)
 });
 
-resource_param!(NonSendMut, Any, true, |_id, cx| {
+resource_param!(NonSendMut, Any, add_non_send, true, |_id, cx| {
     // SAFETY: the declared write excludes every other use.
-    cx.non_send
+    cx.host
+        .non_send
         .and_then(|values| unsafe { values.get_mut_unchecked::<T>() })
         .map(NonSendMut)
 });
@@ -359,7 +348,7 @@ unsafe impl SystemParam for Commands<'_, '_> {
         let deferred = unsafe { &mut *cx.deferred[index].get() };
         Ok(Commands::reserving(
             deferred,
-            &cx.world.structure.entities,
+            &cx.world().structure.entities,
             lane,
         ))
     }
@@ -429,7 +418,8 @@ unsafe impl<R: Relation> SystemParam for Sources<'_, R> {
     type State = ComponentId;
     type Item<'w, 's> = Sources<'w, R>;
 
-    fn init(world: &mut World, _access: &mut SystemAccess) -> ComponentId {
+    fn init(world: &mut World, access: &mut SystemAccess) -> ComponentId {
+        access.read_structure();
         world.structure.register::<R>()
     }
 
@@ -438,7 +428,7 @@ unsafe impl<R: Relation> SystemParam for Sources<'_, R> {
         cx: &SystemCx<'w, 's>,
     ) -> Result<Sources<'w, R>, ParamError> {
         Ok(Sources {
-            links: cx.world.structure.links(id).expect("a relation"),
+            links: cx.world().structure.links(id).expect("a relation"),
             _relation: PhantomData,
         })
     }
@@ -457,7 +447,45 @@ unsafe impl SystemParam for &World {
         (): &'s mut (),
         cx: &SystemCx<'w, 's>,
     ) -> Result<&'w World, ParamError> {
-        Ok(cx.world)
+        Ok(cx.world())
+    }
+}
+
+// SAFETY: declares a write of the whole world.
+unsafe impl SystemParam for &mut World {
+    type State = ();
+    type Item<'w, 's> = &'w mut World;
+
+    fn init(_world: &mut World, access: &mut SystemAccess) {
+        access.write_world();
+    }
+
+    unsafe fn fetch<'w, 's>(
+        (): &'s mut (),
+        cx: &SystemCx<'w, 's>,
+    ) -> Result<&'w mut World, ParamError> {
+        // SAFETY: the declared write excludes every other use, and makes the
+        // host one that was made from a mutable reference.
+        Ok(unsafe { &mut *cx.host.world.as_ptr() })
+    }
+}
+
+// SAFETY: touches only its own state. Using that takes a world.
+unsafe impl<D: QueryData + 'static, F: QueryFilter + 'static> SystemParam
+    for &mut QueryState<D, F>
+{
+    type State = QueryState<D, F>;
+    type Item<'w, 's> = &'s mut QueryState<D, F>;
+
+    fn init(world: &mut World, _access: &mut SystemAccess) -> Self::State {
+        QueryState::new(world)
+    }
+
+    unsafe fn fetch<'s>(
+        state: &'s mut Self::State,
+        _cx: &SystemCx<'_, 's>,
+    ) -> Result<&'s mut QueryState<D, F>, ParamError> {
+        Ok(state)
     }
 }
 

@@ -122,7 +122,7 @@ unsafe impl<E: Send + Sync + 'static> SystemParam for EventWriter<'_, E> {
         cx: &SystemCx<'w, 's>,
     ) -> Result<EventWriter<'w, E>, ParamError> {
         // SAFETY: the declared write makes this the only use.
-        let events = unsafe { cx.world.resources.get_mut::<Events<E>>(id) };
+        let events = unsafe { cx.world().resources.get_mut::<Events<E>>(id) };
         Ok(EventWriter(
             events.ok_or_else(ParamError::missing::<Events<E>>)?.0,
         ))
@@ -158,7 +158,7 @@ unsafe impl<E: Send + Sync + 'static> SystemParam for EventReader<'_, '_, E> {
         cx: &SystemCx<'w, 's>,
     ) -> Result<EventReader<'w, 's, E>, ParamError> {
         // SAFETY: the declared read excludes writers.
-        let events = unsafe { cx.world.resources.get::<Events<E>>(state.events) };
+        let events = unsafe { cx.world().resources.get::<Events<E>>(state.events) };
         let (events, _) = events.ok_or_else(ParamError::missing::<Events<E>>)?;
         let (start, tick) = state.started;
         // Within a run, a `ParamSet` may fetch the reader several times.

@@ -61,6 +61,12 @@ impl Uses {
         }
     }
 
+    fn merge(&mut self, other: &Self) {
+        for id in other.all.iter() {
+            self.add(id, other.writes.contains(id));
+        }
+    }
+
     fn conflict(&self, other: &Self) -> Option<usize> {
         self.writes
             .common(&other.all)
@@ -98,10 +104,7 @@ impl QueryAccess {
 
     /// Takes over what `other` touches, but not its limits.
     pub(crate) fn touch_like(&mut self, other: &Self) {
-        for id in other.components.all.iter() {
-            self.components
-                .add(id, other.components.writes.contains(id));
-        }
+        self.components.merge(&other.components);
     }
 
     fn conflict(&self, other: &Self) -> Option<usize> {
@@ -154,7 +157,11 @@ pub struct SystemAccess {
     resources: Uses,
     resource_ids: Vec<ResourceId>,
     whole: Whole,
-    non_send: bool,
+    /// Values outside the world that are bound to a thread.
+    non_send: Uses,
+    /// Whether entities or relations are looked at, which no other system can
+    /// change meanwhile, but `&mut World` could.
+    reads_structure: bool,
     commands: usize,
     trigger: Option<Trigger>,
 }
@@ -168,7 +175,8 @@ impl SystemAccess {
             resources: Uses::default(),
             resource_ids: Vec::new(),
             whole: Whole::None,
-            non_send: false,
+            non_send: Uses::default(),
+            reads_structure: false,
             commands: 0,
             trigger: None,
         }
@@ -207,8 +215,13 @@ impl SystemAccess {
     }
 
     /// Pins the system to the thread that runs the schedule.
-    pub(crate) const fn use_non_send(&mut self) {
-        self.non_send = true;
+    pub(crate) fn add_non_send(&mut self, id: ResourceId, write: bool) {
+        self.non_send.add(id.index(), write);
+        self.resource_ids.push(id);
+    }
+
+    pub(crate) const fn read_structure(&mut self) {
+        self.reads_structure = true;
     }
 
     /// Registers one more [`Commands`](crate::Commands) and returns its
@@ -228,8 +241,8 @@ impl SystemAccess {
         self.trigger
     }
 
-    pub(crate) const fn uses_non_send(&self) -> bool {
-        self.non_send
+    pub(crate) fn uses_non_send(&self) -> bool {
+        !self.non_send.all.is_empty()
     }
 
     pub(crate) const fn commands(&self) -> usize {
@@ -252,16 +265,26 @@ impl SystemAccess {
             || queries.any(|query| !query.components.writes.is_empty())
     }
 
+    /// Whether anything of the world is touched.
+    fn uses_world(&self) -> bool {
+        self.whole > Whole::None
+            || self.reads_structure
+            || self.commands > 0
+            || !self.queries.is_empty()
+            || !self.resources.all.is_empty()
+    }
+
     /// What keeps the two from running at the same time, if anything.
     pub(crate) fn conflict(&self, other: &Self) -> Option<Contested> {
         if (self.whole > Whole::None && other.writes())
             || (other.whole > Whole::None && self.writes())
-            || self.is_exclusive()
-            || other.is_exclusive()
+            || (self.is_exclusive() && other.uses_world())
+            || (other.is_exclusive() && self.uses_world())
         {
             return Some(Contested::World);
         }
-        if let Some(index) = self.resources.conflict(&other.resources) {
+        let contested = self.resources.conflict(&other.resources);
+        if let Some(index) = contested.or_else(|| self.non_send.conflict(&other.non_send)) {
             let mut ids = self.resource_ids.iter().chain(&other.resource_ids);
             let id = ids.find(|id| id.index() == index).expect("one of them");
             return Some(Contested::Resource(*id));
@@ -276,11 +299,11 @@ impl SystemAccess {
     /// this one or uses no commands.
     pub(crate) fn merge(&mut self, other: &Self) {
         self.queries.extend(other.queries.iter().cloned());
-        for &id in &other.resource_ids {
-            self.add_resource(id, other.resources.writes.contains(id.index()));
-        }
+        self.resources.merge(&other.resources);
+        self.non_send.merge(&other.non_send);
+        self.resource_ids.extend(&other.resource_ids);
         self.whole = self.whole.max(other.whole);
-        self.non_send |= other.non_send;
+        self.reads_structure |= other.reads_structure;
         self.trigger = self.trigger.or(other.trigger);
         // A nested access counts on from this one.
         self.commands = self.commands.max(other.commands);

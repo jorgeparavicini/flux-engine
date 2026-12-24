@@ -3,7 +3,6 @@ use super::{Node, ScheduleError, pool};
 use crate::World;
 use crate::command::Deferred;
 use crate::entity::Lane;
-use crate::reaction::Cause;
 use crate::resource::NonSendResources;
 use crate::system::{Host, SystemError};
 use crate::tick::Tick;
@@ -88,7 +87,15 @@ fn run_stages(
         };
         if stage.is_exclusive {
             // SAFETY: run once, and nothing else runs.
-            unsafe { running.run_with_host(0, Host::Exclusive(world)) };
+            unsafe {
+                running.run_with_host(
+                    0,
+                    Host {
+                        non_send: Some(non_send),
+                        ..Host::exclusive(world)
+                    },
+                );
+            }
         } else if single_threaded || stage.is_serial {
             for at in 0..stage.steps.len() {
                 // SAFETY: every step once, one after another, on the thread
@@ -134,10 +141,9 @@ impl Running<'_> {
     /// The step runs only once, while nothing that conflicts with it does,
     /// and with non-send values if it uses them.
     pub unsafe fn run_step(&self, at: usize, world: &World, non_send: Option<&NonSendResources>) {
-        let host = Host::Shared {
-            world,
+        let host = Host {
             non_send,
-            cause: Cause::NONE,
+            ..Host::shared(world)
         };
         // SAFETY: passed on from the caller; exclusive steps have stages of
         // their own.

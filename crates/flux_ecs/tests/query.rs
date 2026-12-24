@@ -362,3 +362,20 @@ fn derived_query_data_has_names() {
     let healths = [bare, shielded].map(|entity| units.get(entity).unwrap().health.0);
     assert_eq!(healths, [4, 8]);
 }
+
+#[test]
+fn iterators_know_how_much_is_left() {
+    let mut world = World::new();
+    world.spawn_batch((0..300).map(|n| (A(n), Tag)));
+    world.spawn_batch((0..5).map(A));
+    let mut all = world.query::<&A>();
+    let query = all.on(&mut world);
+    assert_eq!(query.count(), 305);
+    let mut iter = query.iter();
+    for left in (0..305).rev() {
+        iter.next().unwrap();
+        assert_eq!(iter.size_hint(), (left, Some(left)));
+        assert_eq!(iter.clone().count(), left);
+    }
+    assert_eq!(iter.next(), None);
+}

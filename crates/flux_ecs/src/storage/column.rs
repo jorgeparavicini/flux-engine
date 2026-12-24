@@ -159,20 +159,17 @@ impl Column {
         self.enter(row, source.ticks(source_row));
     }
 
-    /// Records that values added at `now`, the world's latest tick, occupy
-    /// `rows`, the last ones.
+    /// Records that a value added at `now`, the world's latest tick, occupies
+    /// `row`.
     #[inline]
-    pub fn enter_new(&mut self, rows: Range<usize>, now: Tick) {
-        if rows.is_empty() {
-            return;
+    pub fn enter_new(&mut self, row: usize, now: Tick) {
+        if row.is_multiple_of(BLOCK_ROWS) {
+            self.blocks.push(Ticks::added_at(now));
+        } else {
+            self.blocks[row / BLOCK_ROWS] = Ticks::added_at(now);
         }
-        // The first may share its block with older rows. The newest ticks of
-        // the block are now these.
-        self.blocks.truncate(rows.start / BLOCK_ROWS);
-        let blocks = rows.end.div_ceil(BLOCK_ROWS);
-        self.blocks.resize_with(blocks, || Ticks::added_at(now));
-        if let Some(ticks) = &mut self.rows {
-            ticks.resize_with(rows.end, || Ticks::added_at(now));
+        if let Some(rows) = &mut self.rows {
+            rows.push(Ticks::added_at(now));
         }
     }
 

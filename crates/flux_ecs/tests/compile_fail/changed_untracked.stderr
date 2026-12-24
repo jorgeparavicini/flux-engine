@@ -28,7 +28,7 @@ error[E0277]: `for<'a, 'b, 'c> fn(Query<'a, 'b, &'c Health, Changed<Health>>) {r
   |                            required by a bound introduced by this call
   |
   = help: the trait `IntoSystem<_, _>` is not implemented for fn item `for<'a, 'b, 'c> fn(Query<'a, 'b, &'c Health, Changed<Health>>) {react}`
-  = note: a system is a function whose arguments are all system parameters, such as `Query<..>`, `Res<..>`, `ResMut<..>`, `Commands` or `EventReader<..>`, or just `&mut World`
+  = note: a system is a function whose arguments are all system parameters, such as `Query<..>`, `Res<..>`, `ResMut<..>`, `Commands`, `EventReader<..>` or `&mut World`
 note: required by a bound in `flux_ecs::system::<impl World>::run_system`
  --> src/system.rs
   |

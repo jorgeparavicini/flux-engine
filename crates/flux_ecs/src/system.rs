@@ -18,6 +18,7 @@ use crate::tick::{Run, Tick};
 use crate::{Entity, World};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::ptr::NonNull;
 
 /// Any error a system may return.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -52,23 +53,41 @@ impl std::error::Error for SystemError {
     }
 }
 
-/// The world as handed to a system.
-pub enum Host<'w> {
-    /// Shared with systems that do not conflict.
-    Shared {
-        world: &'w World,
-        /// Only present on the thread they belong to.
-        non_send: Option<&'w NonSendResources>,
-        /// For observers: what set them off.
-        cause: Cause<'w>,
-    },
-    Exclusive(&'w mut World),
+/// The surroundings of a system while it runs.
+#[derive(Copy, Clone)]
+pub struct Host<'w> {
+    /// Made from a mutable reference if the system uses the whole world.
+    pub world: NonNull<World>,
+    /// Only present on the thread they belong to.
+    pub non_send: Option<&'w NonSendResources>,
+    /// For observers: what set them off.
+    pub cause: Cause<'w>,
+}
+
+impl<'w> Host<'w> {
+    /// For systems that share the world with others.
+    pub const fn shared(world: &'w World) -> Self {
+        Self {
+            world: NonNull::from_ref(world),
+            non_send: None,
+            cause: Cause::NONE,
+        }
+    }
+
+    /// For any system, by itself.
+    pub const fn exclusive(world: &'w mut World) -> Self {
+        Self {
+            world: NonNull::from_mut(world),
+            non_send: None,
+            cause: Cause::NONE,
+        }
+    }
 }
 
 /// A system bound to a world, with everything it keeps between runs.
 pub struct SystemRunner<Out> {
     system: Box<dyn System<Out = Out>>,
-    access: SystemAccess,
+    access: Box<SystemAccess>,
     /// One per [`Commands`](crate::Commands) parameter.
     deferred: Box<[Deferred]>,
     last: Tick,
@@ -84,7 +103,7 @@ impl<Out: 'static> SystemRunner<Out> {
             deferred: (0..access.commands())
                 .map(|_| Deferred::default())
                 .collect(),
-            access,
+            access: Box::new(access),
             last: Tick::ZERO,
         }
     }
@@ -98,7 +117,7 @@ impl<Out: 'static> SystemRunner<Out> {
         self.system.name()
     }
 
-    pub const fn access(&self) -> &SystemAccess {
+    pub fn access(&self) -> &SystemAccess {
         &self.access
     }
 
@@ -114,8 +133,8 @@ impl<Out: 'static> SystemRunner<Out> {
     /// # Safety
     ///
     /// Nothing that conflicts with [`access`](Self::access) uses the world
-    /// meanwhile. The host is exclusive exactly if the access is, and carries
-    /// non-send values if the access uses them.
+    /// meanwhile. The host is exclusive if the access is, and carries non-send
+    /// values if the access uses them.
     pub unsafe fn run(
         &mut self,
         host: Host<'_>,
@@ -166,33 +185,41 @@ impl World {
     ///
     /// # Panics
     ///
-    /// If parameters of the system conflict, or it uses non-send values.
+    /// If parameters of the system conflict.
     pub fn run_system<M, Out: 'static, S: IntoSystem<M, Out>>(
         &mut self,
         system: S,
     ) -> Result<Out, SystemError> {
+        self.run_system_with(system, &mut NonSendResources::new())
+    }
+
+    /// [`run_system`](Self::run_system), with values that cannot leave this
+    /// thread.
+    ///
+    /// # Errors
+    ///
+    /// As [`run_system`](Self::run_system).
+    ///
+    /// # Panics
+    ///
+    /// As [`run_system`](Self::run_system).
+    pub fn run_system_with<M, Out: 'static, S: IntoSystem<M, Out>>(
+        &mut self,
+        system: S,
+        non_send: &mut NonSendResources,
+    ) -> Result<Out, SystemError> {
         const { assert!(S::OBSERVES == 0, "{}", ONLY_OBSERVERS) };
         let mut runner = SystemRunner::new(Box::new(system.into_system()), self);
-        assert!(
-            !runner.access.uses_non_send(),
-            "system `{}` uses non-send values, which only a schedule can provide",
-            runner.name()
-        );
         let tick = self.advance(1);
         let lane = Lane {
             index: 0,
             count: runner.deferred.len(),
         };
-        let host = if runner.access.is_exclusive() {
-            Host::Exclusive(self)
-        } else {
-            Host::Shared {
-                world: self,
-                non_send: None,
-                cause: Cause::NONE,
-            }
+        let host = Host {
+            non_send: Some(non_send),
+            ..Host::exclusive(self)
         };
-        // SAFETY: the world is borrowed mutably, and the host fits.
+        // SAFETY: the world is borrowed mutably.
         let run = || unsafe { runner.run(host, tick, lane) };
         let result = catch_unwind(AssertUnwindSafe(run));
         let succeeded = matches!(result, Ok(Ok(_)));

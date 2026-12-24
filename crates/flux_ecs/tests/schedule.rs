@@ -2,9 +2,9 @@
 
 use flux_ecs::{
     Added, BoxError, Changed, ChildOf, Commands, Component, Entity, EventReader, EventWriter,
-    IntoSystems, Local, MaybeChanged, NonSend, NonSendMut, NonSendResources, ParamSet, Query, Res,
-    ResMut, Resource, Schedule, Single, Sources, SystemParam, SystemSet, With, Without, World,
-    condition, propagate,
+    IntoSystems, Local, MaybeChanged, NonSend, NonSendMut, NonSendResources, ParamSet, Query,
+    QueryState, Res, ResMut, Resource, Schedule, Single, Sources, SystemParam, SystemSet, With,
+    Without, World, condition, propagate,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
@@ -905,4 +905,50 @@ fn ids_are_used_up_even_if_discarded_commands_panic() {
     for _ in 0..3 {
         assert_ne!(world.spawn(()), leaked);
     }
+}
+
+#[test]
+fn an_exclusive_system_may_keep_state_and_use_values_of_its_thread() {
+    fn count(
+        world: &mut World,
+        all: &mut QueryState<&'static A, Changed<T>>,
+        mut runs: Local<u32>,
+        mut seen: NonSendMut<Rc<u32>>,
+    ) {
+        *runs += 1;
+        world.spawn((A(*runs), T(0)));
+        *Rc::get_mut(&mut seen).unwrap() += u32::try_from(all.on(world).count()).unwrap();
+    }
+    let mut world = World::new();
+    let mut non_send = NonSendResources::new();
+    non_send.insert(Rc::new(0_u32));
+    let mut schedule = schedule((count, |all: Query<&A>| assert_ne!(all.count(), 0)));
+    for _ in 0..3 {
+        schedule.run_with(&mut world, &mut non_send).unwrap();
+    }
+    assert_eq!(
+        **non_send.get::<Rc<u32>>().unwrap(),
+        3,
+        "each run saw one more"
+    );
+}
+
+#[test]
+fn the_whole_world_leaves_room_for_nothing_else_in_it() {
+    fn resource(_: &mut World, _: Res<Counter>) {}
+    fn relation(_: Sources<ChildOf>, _: &mut World) {}
+    fn commands(_: &mut World, _: Commands) {}
+    fn query(_: Query<Entity>, _: &mut World) {}
+    fn nested(_: ParamSet<(&mut World, Local<u8>)>, _: &World) {}
+    macro_rules! assert_rejected {
+        ($($system:ident)*) => {
+            $(
+                let mut world = World::new();
+                world.insert_resource(Counter(0));
+                let message = panic_message(|| world.run_system($system).unwrap());
+                assert!(message.contains("the whole world"), "{message}");
+            )*
+        };
+    }
+    assert_rejected!(resource relation commands query nested);
 }

@@ -258,6 +258,32 @@ impl Schedule {
         &self.plan.as_ref().expect("just prepared").implicit
     }
 
+    /// The order the systems run in, for debugging: which stage each is in,
+    /// between which commands are applied, and what it waits for there.
+    ///
+    /// ```
+    /// # use flux_ecs::{Commands, IntoSystems, Schedule, World};
+    /// fn spawn(_: Commands) {}
+    /// fn steer() {}
+    /// fn walk() {}
+    ///
+    /// let mut schedule = Schedule::new();
+    /// schedule.add((spawn, steer, walk.after(steer), (|_: &mut World| {}).after(spawn)));
+    /// let plan = schedule.describe(&mut World::new());
+    /// assert!(plan.starts_with("stage 1\n  "));
+    /// assert!(plan.contains("walk, after "));
+    /// assert!(plan.contains("stage 2, alone\n"));
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// As [`run`](Self::run) does for faulty schedules.
+    pub fn describe(&mut self, world: &mut World) -> String {
+        self.prepare(world);
+        let plan = self.plan.as_ref().expect("just prepared");
+        plan.describe(|node| self.nodes[node].system.runner().name())
+    }
+
     fn prepare(&mut self, world: &mut World) {
         let moved = self.world.replace(world.id()) != Some(world.id());
         if !moved && self.plan.is_some() {

@@ -92,6 +92,7 @@ mod hierarchy;
 mod query;
 mod reaction;
 mod relation;
+mod requirement;
 mod resource;
 mod schedule;
 mod storage;
@@ -113,6 +114,7 @@ pub use query::{
 };
 pub use reaction::{Add, Discard, Hook, Hooks, Insert, Lifecycle, Observable, On, Remove, Signal};
 pub use relation::{ChildOf, OnTargetDespawn, Relation};
+pub use requirement::Requirements;
 pub use resource::{NonSendResources, Res, ResMut, Resource};
 pub use schedule::{ImplicitOrder, IntoSystems, Schedule, ScheduleError, SystemSet, Systems};
 pub use system::{

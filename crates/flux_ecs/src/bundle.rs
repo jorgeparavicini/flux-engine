@@ -2,6 +2,7 @@
 
 use crate::component::{Component, ComponentId, Components};
 use crate::hash::FastMap;
+use crate::requirement::Requirement;
 use std::any::{TypeId, type_name};
 
 /// Components that are spawned, inserted or removed in one go.
@@ -78,6 +79,9 @@ pub struct BundleId(u32);
 pub struct BundleInfo {
     /// In visiting order.
     pub components: Box<[ComponentId]>,
+    /// What entities that receive the bundle get in addition, unless they have
+    /// it already.
+    pub required: Box<[Requirement]>,
     /// Those of the components that are relations.
     pub relations: Box<[ComponentId]>,
     /// Whether anything besides storage has to happen when the bundle arrives
@@ -87,10 +91,20 @@ pub struct BundleInfo {
 
 impl BundleInfo {
     fn new(ids: Box<[ComponentId]>, components: &Components) -> Self {
+        let mut required: Vec<Requirement> = Vec::new();
+        for &id in &ids {
+            add_required(id, &ids, components, &mut required);
+        }
+        let mut next = 0;
+        while let Some(requirement) = required.get(next) {
+            add_required(requirement.id, &ids, components, &mut required);
+            next += 1;
+        }
         let is_relation = |id: &ComponentId| components.info(*id).relation.is_some();
         let mut info = Self {
             relations: ids.iter().copied().filter(is_relation).collect(),
             components: ids,
+            required: required.into(),
             is_reactive: false,
         };
         info.update_reactions(components);
@@ -98,9 +112,26 @@ impl BundleInfo {
     }
 
     fn update_reactions(&mut self, components: &Components) {
-        let mut ids = self.components.iter();
+        let required = self.required.iter().map(|requirement| requirement.id);
+        let mut ids = self.components.iter().copied().chain(required);
         self.is_reactive =
-            !self.relations.is_empty() || ids.any(|&id| components.info(id).reactions.any());
+            !self.relations.is_empty() || ids.any(|id| components.info(id).reactions.any());
+    }
+}
+
+/// Adds what component `id` requires to `required`, except what is there or
+/// in the bundle. As the closest requirements are added first, they win.
+fn add_required(
+    id: ComponentId,
+    bundle: &[ComponentId],
+    components: &Components,
+    required: &mut Vec<Requirement>,
+) {
+    for requirement in &components.info(id).requires {
+        let id = requirement.id;
+        if !bundle.contains(&id) && required.iter().all(|other| other.id != id) {
+            required.push(requirement.clone());
+        }
     }
 }
 

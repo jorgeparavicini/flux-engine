@@ -707,3 +707,89 @@ fn resources_outlive_entities_and_drop_newest_first() {
     drop(world);
     assert_eq!(*log.lock().unwrap(), ["Device", "Mesh", "Memory", "Device"]);
 }
+
+#[test]
+fn required_components_come_along_in_one_step() {
+    #[derive(Component, Default, PartialEq, Debug)]
+    struct Speed(u32);
+    #[derive(Component, PartialEq, Debug)]
+    #[component(sparse, requires(Speed = Speed(1)))]
+    struct Awake(String);
+    // They may require each other.
+    #[derive(Component, Default)]
+    #[component(requires(Enemy))]
+    struct Brain;
+    #[derive(Component, Default)]
+    #[component(
+        on_add = sees_all,
+        requires(Brain, Speed = Speed(7), Health = Health(100), Awake = Awake("yes".into()))
+    )]
+    struct Enemy;
+    fn sees_all(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
+        for &entity in entities {
+            assert!(world.has::<Brain>(entity) && world.has::<Awake>(entity));
+        }
+    }
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Added(usize);
+
+    let mut world = World::new();
+    world.insert_resource(Added::default());
+    world.observe(|on: On<Add, Awake>, mut added: ResMut<Added>| {
+        added.0 += on.entities().len();
+    });
+    let boss = world.spawn((Health(900), Enemy));
+    assert_eq!(world.get(boss), Some(&Health(900)), "what is given wins");
+    assert_eq!(world.get(boss), Some(&Speed(7)), "the closest wins");
+    assert_eq!(world.get(boss), Some(&Awake("yes".into())));
+
+    let convert = world.spawn((Speed(3), Awake("no".into())));
+    world.insert(convert, Brain);
+    assert_eq!(world.get(convert), Some(&Speed(3)), "what is there stays");
+    assert_eq!(world.get(convert), Some(&Awake("no".into())));
+    assert!(world.has::<Enemy>(convert) && world.has::<Health>(convert));
+
+    let crowd = world.spawn_batch((0..3).map(|_| Enemy));
+    assert_eq!(world.component_names(crowd[2]).count(), 5);
+    assert_eq!(world.resource(), Some(&Added(5)));
+
+    // They are on their own afterwards.
+    world.remove::<Enemy>(boss);
+    assert!(world.has::<Brain>(boss) && !world.has::<Enemy>(boss));
+}
+
+#[test]
+fn a_required_component_that_cannot_be_made_changes_nothing() {
+    static MADE: AtomicIsize = AtomicIsize::new(0);
+    #[derive(Component)]
+    struct First(#[expect(dead_code, reason = "owns memory")] Box<u8>);
+    impl Drop for First {
+        fn drop(&mut self) {
+            MADE.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    #[derive(Component)]
+    struct Second;
+    #[derive(Component)]
+    #[component(requires(First = first(), Second = panic!("boom")))]
+    struct Needy(#[expect(dead_code, reason = "owns memory")] Box<u8>);
+    fn first() -> First {
+        MADE.fetch_add(1, Ordering::Relaxed);
+        First(Box::new(1))
+    }
+
+    let mut world = World::new();
+    let entity = world.spawn(Health(1));
+    let insert = AssertUnwindSafe(|| world.insert(entity, Needy(Box::new(1))));
+    assert!(catch_unwind(insert).is_err());
+    let spawn = AssertUnwindSafe(|| world.spawn(Needy(Box::new(1))));
+    assert!(catch_unwind(spawn).is_err());
+    assert_eq!(MADE.load(Ordering::Relaxed), 0);
+    assert_eq!((world.len(), world.component_names(entity).count()), (1, 1));
+    world.insert(entity, Second);
+    world.insert(entity, Needy(Box::new(1)));
+    assert!(
+        world.has::<First>(entity),
+        "nothing has to be made up for `Second`"
+    );
+}

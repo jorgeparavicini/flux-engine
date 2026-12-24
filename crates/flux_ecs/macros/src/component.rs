@@ -1,6 +1,7 @@
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::{DeriveInput, Expr, Ident, Member};
+use syn::parse::{Parse, ParseStream};
+use syn::{DeriveInput, Expr, Ident, Member, Token, Type, parenthesized};
 
 /// The contents of `#[component(..)]`.
 #[derive(Default)]
@@ -13,6 +14,22 @@ struct Options {
     on_insert: Option<Expr>,
     on_discard: Option<Expr>,
     on_remove: Option<Expr>,
+    requires: Vec<Requirement>,
+}
+
+/// A component type, and what makes a value of it if not `Default`.
+struct Requirement {
+    component: Type,
+    value: Option<Expr>,
+}
+
+impl Parse for Requirement {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let component = input.parse()?;
+        let has_value = input.parse::<Option<Token![=]>>()?.is_some();
+        let value = has_value.then(|| input.parse()).transpose()?;
+        Ok(Self { component, value })
+    }
 }
 
 impl Options {
@@ -37,13 +54,19 @@ impl Options {
                         options.relation = Some(quote!(Despawn));
                     }
                     Some("relation") => options.relation = Some(quote!(Unlink)),
+                    Some("requires") => {
+                        let list;
+                        parenthesized!(list in meta.input);
+                        let list = list.parse_terminated(Requirement::parse, Token![,])?;
+                        options.requires.extend(list);
+                    }
                     Some("on_add") => options.on_add = Some(meta.value()?.parse()?),
                     Some("on_insert") => options.on_insert = Some(meta.value()?.parse()?),
                     Some("on_discard") => options.on_discard = Some(meta.value()?.parse()?),
                     Some("on_remove") => options.on_remove = Some(meta.value()?.parse()?),
                     _ => {
                         return Err(meta.error(
-                            "expected `sparse`, `tracked`, `relation`, `on_add`, `on_insert`, `on_discard` or `on_remove`",
+                            "expected `sparse`, `tracked`, `relation`, `requires`, `on_add`, `on_insert`, `on_discard` or `on_remove`",
                         ));
                     }
                 }
@@ -89,6 +112,15 @@ pub fn derive(mut input: DeriveInput) -> syn::Result<TokenStream> {
         hook(&options.on_remove),
     );
 
+    let requirements = options.requires.iter().map(|requirement| {
+        let Requirement { component, value } = requirement;
+        let value = value.as_ref().map_or_else(
+            || quote!(<#component as ::core::default::Default>::default()),
+            |value| quote!(#value),
+        );
+        quote!(requirements.add::<#component>(|| #value);)
+    });
+
     let (relation_kind, relation_impl) = match &options.relation {
         None => (quote!(::core::option::Option::None), TokenStream::new()),
         Some(policy) => {
@@ -122,6 +154,11 @@ pub fn derive(mut input: DeriveInput) -> syn::Result<TokenStream> {
             const RELATION: ::core::option::Option<::flux_ecs::__private::RelationKind> =
                 #relation_kind;
             type Writes = ::flux_ecs::#writes;
+
+            fn require(requirements: &mut ::flux_ecs::Requirements<'_>) {
+                let _ = &requirements;
+                #(#requirements)*
+            }
         }
         #relation_impl
     })

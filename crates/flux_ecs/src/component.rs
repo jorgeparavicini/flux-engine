@@ -3,6 +3,7 @@
 use crate::hash::FastMap;
 use crate::reaction::{Hooks, Reactions};
 use crate::relation::RelationKind;
+use crate::requirement::{Requirement, Requirements};
 use crate::tick::{Mut, Stamp};
 use std::alloc::Layout;
 use std::any::{TypeId, type_name};
@@ -14,6 +15,7 @@ use std::ops::DerefMut;
 ///
 /// - `#[component(sparse)]`: see [`Storage::Sparse`];
 /// - `#[component(tracked)]`: see [`Tracked`];
+/// - `#[component(requires(A, B = value))]`: see [`require`](Self::require);
 /// - `#[component(on_add = f, on_insert = f, on_discard = f, on_remove = f)]`:
 ///   see [`Hooks`];
 /// - `#[component(relation)]`: see [`Relation`](crate::Relation).
@@ -30,6 +32,32 @@ pub trait Component: Send + Sync + Sized + 'static {
     const RELATION: Option<RelationKind> = None;
     /// How values may be written: [`Untracked`], [`Tracked`] or [`Immutable`].
     type Writes: Writes;
+
+    /// Lists the components that every entity with this one should have too.
+    ///
+    /// An entity that receives this component without them gets them in the
+    /// same step, so that hooks and observers find all in place. Values that
+    /// are there already, or come in the same bundle, are left alone. After
+    /// that the components are on their own: any may be removed.
+    ///
+    /// ```
+    /// use flux_ecs::{Component, World};
+    ///
+    /// #[derive(Component, Default, PartialEq, Debug)]
+    /// struct Velocity(f32);
+    /// #[derive(Component, PartialEq, Debug)]
+    /// struct Health(u32);
+    ///
+    /// #[derive(Component)]
+    /// #[component(requires(Velocity, Health = Health(100)))]
+    /// struct Enemy;
+    ///
+    /// let mut world = World::new();
+    /// let boss = world.spawn((Enemy, Health(900)));
+    /// assert_eq!(world.get(boss), Some(&Health(900)));
+    /// assert_eq!(world.get(boss), Some(&Velocity(0.0)));
+    /// ```
+    fn require(_requirements: &mut Requirements<'_>) {}
 }
 
 /// Where a component's values are kept.
@@ -128,6 +156,7 @@ pub struct ComponentInfo {
     /// When something reacts: a hook, or an observer.
     pub reactions: Reactions,
     pub relation: Option<RelationKind>,
+    pub requires: Vec<Requirement>,
 }
 
 /// The component types a world has met.
@@ -166,8 +195,11 @@ impl Components {
             hooks: T::HOOKS,
             reactions: Reactions::of(&T::HOOKS),
             relation,
+            requires: Vec::new(),
         });
         self.by_type.insert(TypeId::of::<T>(), id);
+        // Afterwards, as components may require each other.
+        self.infos[id.index()].requires = Requirements::of::<T>(self);
         id
     }
 

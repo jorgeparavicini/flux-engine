@@ -18,7 +18,7 @@ use crate::hash::FastSet;
 use crate::query::{QueryData, QueryFilter, QueryState};
 use crate::relation::{OnTargetDespawn, Relation};
 use crate::resource::{Resource, Resources};
-use crate::structure::{Incoming, Positions, Structure};
+use crate::structure::{Incoming, Structure};
 use crate::tick::{Mut, Run, Stamp, Tick};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -98,7 +98,7 @@ impl World {
         let entity = self.structure.spawner(id, self.tick).spawn(bundle);
         if self.structure.bundles.info(id).is_reactive {
             self.structure.link(entity, id);
-            self.reacting(|world| world.arrived(id, &[entity], Positions::NONE));
+            self.reacting(|world| world.arrived_new(id, &[entity]));
         }
         entity
     }
@@ -117,7 +117,7 @@ impl World {
                 self.structure.link(entity, id);
             }
             if !entities.is_empty() {
-                self.reacting(|world| world.arrived(id, &entities, Positions::NONE));
+                self.reacting(|world| world.arrived_new(id, &entities));
             }
             entities
         } else {
@@ -251,8 +251,8 @@ impl World {
             self.reacting(|world| {
                 world.leaving(entity, id, false);
                 let tick = world.tick;
-                world.structure.insert(entity, id, &mut incoming, tick);
-                world.arrived(id, &[entity], incoming.held());
+                let defaults = world.structure.insert(entity, id, &mut incoming, tick);
+                world.arrived(id, &[entity], incoming.held(), &defaults);
             });
         } else {
             self.structure.insert(entity, id, &mut incoming, self.tick);

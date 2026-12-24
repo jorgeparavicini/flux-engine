@@ -140,6 +140,27 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
         Some((columns, rows))
     }
 
+    /// How many rows are still to come, if that can be told without looking at
+    /// them.
+    fn remaining(&self) -> Option<usize> {
+        if Columns::<D, F>::SELECTS_ROWS || D::SELECTS_BLOCKS || F::SELECTS_BLOCKS {
+            return None;
+        }
+        let tables = &self.query.world.structure.tables;
+        Some(match &self.source {
+            Source::Tables {
+                next_table,
+                next_row,
+            } => {
+                let rest = self.query.prepared().matched[*next_table..].iter();
+                let rows: usize = rest.map(|&(table, _)| tables.get(table).len()).sum();
+                rows - next_row
+            }
+            Source::Rows { rows, .. } => rows.len(),
+            Source::Set(_) => return None,
+        })
+    }
+
     /// Divides what is to be visited into parts of at most `rows` rows, which
     /// different threads may visit. Together they visit the same in the same
     /// order.
@@ -286,6 +307,19 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
             let (columns, rows) = self.spans.next()?;
             self.columns = Some(columns);
             self.rows = rows;
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rows = self.spans.remaining().map(|rows| rows + self.rows.len());
+        (rows.unwrap_or(0), rows)
+    }
+
+    /// Does not visit anything if only the tables decide what matches.
+    fn count(self) -> usize {
+        match self.size_hint() {
+            (_, Some(rows)) => rows,
+            _ => self.fold(0, |count, _| count + 1),
         }
     }
 

@@ -238,7 +238,7 @@ unsafe impl<E: Observable<C>, C: 'static> SystemParam for On<'_, E, C> {
         cx: &SystemCx<'w, 's>,
     ) -> Result<On<'w, E, C>, ParamError> {
         Ok(On {
-            cause: cx.cause,
+            cause: cx.host.cause,
             _reacts_to: PhantomData,
         })
     }

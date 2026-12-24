@@ -147,6 +147,28 @@ impl Plan {
     }
 }
 
+impl Plan {
+    /// See [`Schedule::describe`].
+    pub fn describe<'a>(&self, name: impl Fn(usize) -> &'a str) -> String {
+        let mut lines = Vec::new();
+        for (number, stage) in (1..).zip(&self.stages) {
+            let alone = if stage.is_exclusive { ", alone" } else { "" };
+            lines.push(format!("stage {number}{alone}\n"));
+            for (at, step) in stage.steps.iter().enumerate() {
+                let waits_for = stage
+                    .steps
+                    .iter()
+                    .filter(|step| step.followers.contains(&at));
+                let waits_for: Vec<&str> = waits_for.map(|step| name(step.node)).collect();
+                let after = if waits_for.is_empty() { "" } else { ", after " };
+                let (name, waits_for) = (name(step.node), waits_for.join(", "));
+                lines.push(format!("  {name}{after}{waits_for}\n"));
+            }
+        }
+        lines.concat()
+    }
+}
+
 impl Stage {
     const fn empty() -> Self {
         Self {

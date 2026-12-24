@@ -41,12 +41,39 @@ pub unsafe trait System: Send + Sync + 'static {
 /// Turns functions and closures into systems.
 ///
 /// The arguments are [`SystemParam`]s: queries, resources, commands, events
-/// and so on. A function that takes just `&mut World` is a system too, and
-/// runs alone.
+/// and so on. One that takes `&mut World` runs alone. Next to it there is only
+/// room for what is not part of the world: `Local`, `NonSend`, and
+/// `&mut QueryState<..>`, a query to use on it:
+///
+/// ```
+/// use flux_ecs::{Component, Entity, Local, QueryState, Schedule, World};
+///
+/// #[derive(Component)]
+/// struct Fuse(u32);
+///
+/// fn burn(world: &mut World, fuses: &mut QueryState<(Entity, &'static mut Fuse)>, mut booms: Local<u32>) {
+///     let mut fuses = fuses.on(world);
+///     let burnt = fuses.par_filter_map(256, |(entity, fuse)| {
+///         fuse.0 -= 1;
+///         (fuse.0 == 0).then_some(entity)
+///     });
+///     for entity in burnt {
+///         world.despawn(entity);
+///         *booms += 1;
+///     }
+/// }
+///
+/// let mut world = World::new();
+/// world.spawn_batch([Fuse(1), Fuse(2)]);
+/// let mut schedule = Schedule::new();
+/// schedule.add(burn);
+/// schedule.run(&mut world).unwrap();
+/// assert_eq!(world.len(), 1);
+/// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a system",
     label = "not a system",
-    note = "a system is a function whose arguments are all system parameters, such as `Query<..>`, `Res<..>`, `ResMut<..>`, `Commands` or `EventReader<..>`, or just `&mut World`"
+    note = "a system is a function whose arguments are all system parameters, such as `Query<..>`, `Res<..>`, `ResMut<..>`, `Commands`, `EventReader<..>` or `&mut World`"
 )]
 pub trait IntoSystem<Marker, Out>: 'static {
     /// How many [`On`](crate::On) parameters it has.
@@ -147,18 +174,8 @@ where
         first_lane: Lane,
         deferred: &mut [Deferred],
     ) -> Result<Out, BoxError> {
-        let Host::Shared {
-            world,
-            non_send,
-            cause,
-        } = host
-        else {
-            unreachable!("only exclusive systems get an exclusive world");
-        };
         let cx = SystemCx {
-            world,
-            non_send,
-            cause,
+            host,
             run,
             first_lane,
             // SAFETY: `UnsafeCell<T>` has the layout of `T`, and the slice
@@ -170,59 +187,6 @@ where
         // conflict with each other.
         let params = unsafe { P::fetch(state, &cx) }?;
         Ok(self.function.call(params))
-    }
-}
-
-/// A function that takes the whole world.
-pub struct ExclusiveSystem<Out, F> {
-    function: F,
-    _signature: PhantomData<fn() -> Out>,
-}
-
-// SAFETY: declares the whole world.
-unsafe impl<Out: 'static, F> System for ExclusiveSystem<Out, F>
-where
-    F: FnMut(&mut World) -> Out + Send + Sync + 'static,
-{
-    type Out = Out;
-
-    fn name(&self) -> &'static str {
-        type_name::<F>()
-    }
-
-    fn init(&mut self, _world: &mut World, access: &mut SystemAccess) {
-        access.write_world();
-    }
-
-    unsafe fn run(
-        &mut self,
-        host: Host<'_>,
-        _run: Run,
-        _first_lane: Lane,
-        _deferred: &mut [Deferred],
-    ) -> Result<Out, BoxError> {
-        let Host::Exclusive(world) = host else {
-            unreachable!("exclusive systems get an exclusive world");
-        };
-        Ok((self.function)(world))
-    }
-}
-
-/// Marks functions that take the whole world.
-pub struct Exclusive;
-
-impl<Out: 'static, F> IntoSystem<Exclusive, Out> for F
-where
-    F: FnMut(&mut World) -> Out + Send + Sync + 'static,
-{
-    const OBSERVES: usize = 0;
-    type System = ExclusiveSystem<Out, F>;
-
-    fn into_system(self) -> Self::System {
-        ExclusiveSystem {
-            function: self,
-            _signature: PhantomData,
-        }
     }
 }
 

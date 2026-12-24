@@ -7,13 +7,14 @@
 //! back to the caller, in the [`Incoming`] that brought the new ones.
 
 use crate::Entity;
-use crate::bundle::{Bundle, BundleId, Bundles, Visitor};
+use crate::bundle::{Bundle, BundleId, BundleInfo, Bundles, Visitor};
 use crate::component::{Component, ComponentId, Components, Storage};
 use crate::entity::{Entities, Location, Tie};
 use crate::hash::FastMap;
 use crate::reaction::Lifecycle;
 use crate::relation::{Links, RelationKind};
-use crate::storage::{AbortOnUnwind, SparseSet, Table, TableId, Tables};
+use crate::requirement::Value;
+use crate::storage::{AbortOnUnwind, Column, SparseSet, Table, TableId, Tables};
 use crate::tick::Tick;
 use std::mem::ManuallyDrop;
 
@@ -88,6 +89,9 @@ struct InsertPlan {
     kept: Box<[(usize, usize)]>,
     /// One per bundle component, in visiting order.
     fields: Box<[Field]>,
+    /// Required components the entity may lack, by position in the bundle's
+    /// list, and where they go.
+    defaults: Box<[(usize, Field)]>,
     has_sparse: bool,
 }
 
@@ -332,24 +336,31 @@ impl Structure {
             return plan;
         }
         let ids = &self.bundles.info(bundle).components;
+        let required = &self.bundles.info(bundle).required;
+        let required = required.iter().map(|requirement| requirement.id);
+        let all = || ids.iter().copied().chain(required.clone());
         let is_sparse = |id: ComponentId| self.sparse[id.index()].is_some();
         let mut target = self.tables.get(from).components().to_vec();
-        target.extend(ids.iter().copied().filter(|&id| !is_sparse(id)));
+        target.extend(all().filter(|&id| !is_sparse(id)));
         target.sort_unstable();
         target.dedup();
         let to = self.tables.get_or_create(&target, &self.components);
 
         let (before, after) = (self.tables.get(from), self.tables.get(to));
-        let fields = ids.iter().map(|&id| match after.column_index(id) {
+        let field = |id| match after.column_index(id) {
             None => Field::Sparse(id),
             Some(column) if before.has(id) => Field::Replace(column),
             Some(column) => Field::New(column),
-        });
+        };
+        let defaults = required.clone().map(field).enumerate();
         let plan = InsertPlan {
             to,
             kept: shared_columns(before, after),
-            fields: fields.collect(),
-            has_sparse: ids.iter().any(|&id| is_sparse(id)),
+            fields: ids.iter().copied().map(field).collect(),
+            defaults: defaults
+                .filter(|(_, field)| !matches!(field, Field::Replace(_)))
+                .collect(),
+            has_sparse: all().any(is_sparse),
         };
         self.inserts.add(from, bundle, plan)
     }
@@ -381,30 +392,37 @@ impl Structure {
     pub(crate) fn spawner(&mut self, id: BundleId, tick: Tick) -> Spawner<'_> {
         let plan = self.insert_plan(TableId::EMPTY, id);
         let plan = &self.inserts.list[plan];
-        let table = self.tables.get_mut(plan.to);
         Spawner {
             entities: &mut self.entities,
-            first: table.len(),
-            table,
+            table: self.tables.get_mut(plan.to),
             sparse: &mut self.sparse,
+            components: &self.components,
+            info: self.bundles.info(id),
             plan,
             tick,
         }
     }
 
     /// Swaps `incoming`, whose id is `id`, into `entity`, which is alive. An
-    /// entity without a location gets one.
+    /// entity without a location gets one. Returns the components it received
+    /// because others require them.
     pub(crate) fn insert<B: Bundle>(
         &mut self,
         entity: Entity,
         id: BundleId,
         incoming: &mut Incoming<B>,
         tick: Tick,
-    ) {
+    ) -> Vec<ComponentId> {
         let location = self.entities.location(entity);
         let from = location.map_or(TableId::EMPTY, |location| location.table);
         let plan = self.insert_plan(from, id);
         let plan = &self.inserts.list[plan];
+        let sparse = &self.sparse;
+        let defaults = make_defaults(plan, self.bundles.info(id), &self.components, |id| {
+            sparse[id.index()]
+                .as_ref()
+                .is_some_and(|set| set.row(entity).is_some())
+        });
 
         let guard = AbortOnUnwind::arm();
         let row = match location {
@@ -444,18 +462,23 @@ impl Structure {
             fields: &plan.fields,
             position: 0,
             replaced: Positions::NONE,
-            enters_ticks: true,
         };
         // SAFETY: the bundle holds all its values. After this, its replaced
         // fields hold the old values and the others have been moved out of,
         // which is what gets recorded.
         unsafe { B::visit(&raw mut *incoming.bundle, &mut writer) };
         incoming.held = writer.replaced;
+        let received = match defaults {
+            // SAFETY: the plan pairs them with columns that nobody filled.
+            Some(defaults) => unsafe { writer.fill(defaults, self.bundles.info(id)) },
+            None => Vec::new(),
+        };
         guard.disarm();
         if plan.has_sparse {
             self.entities.tie(entity, Tie::Sparse);
         }
         self.link(entity, id);
+        received
     }
 
     /// The entity that `entity`'s relation `id` points at.
@@ -508,10 +531,12 @@ impl Structure {
                 );
             }
         }
+        for &relation in &self.bundles.info(id).relations {
+            unlink(&mut self.relations, relation, entity);
+        }
         let ids = &self.bundles.info(id).components;
         let mut left_sparse = 0_u128;
         for (position, id) in ids.iter().enumerate() {
-            unlink(&mut self.relations, *id, entity);
             if let Some(set) = &mut self.sparse[id.index()]
                 && set.detach(entity)
             {
@@ -615,14 +640,13 @@ impl Structure {
     }
 }
 
-/// Spawns entities into one table. Their ticks are entered all at once when
-/// it is dropped.
+/// Spawns entities into one table.
 pub struct Spawner<'a> {
     entities: &'a mut Entities,
     table: &'a mut Table,
-    /// The first row spawned.
-    first: usize,
     sparse: &'a mut [Option<SparseSet>],
+    components: &'a Components,
+    info: &'a BundleInfo,
     plan: &'a InsertPlan,
     tick: Tick,
 }
@@ -637,6 +661,7 @@ impl Spawner<'_> {
     /// relations are not [linked](Structure::link) yet.
     #[inline]
     pub fn spawn<B: Bundle>(&mut self, bundle: B) -> Entity {
+        let defaults = make_defaults(self.plan, self.info, self.components, |_| false);
         let mut bundle = ManuallyDrop::new(bundle);
         self.table.reserve(1);
         let row = self.table.len();
@@ -651,7 +676,6 @@ impl Spawner<'_> {
             fields: &self.plan.fields,
             position: 0,
             replaced: Positions::NONE,
-            enters_ticks: false,
         };
         // SAFETY: a table reached from the empty one has only columns that
         // the bundle fills. The bundle is not dropped, and as the entity is
@@ -659,21 +683,15 @@ impl Spawner<'_> {
         unsafe {
             writer.table.push(entity);
             B::visit(&raw mut *bundle, &mut writer);
+            if let Some(defaults) = defaults {
+                writer.fill(defaults, self.info);
+            }
         }
         guard.disarm();
         if self.plan.has_sparse {
             self.entities.tie(entity, Tie::Sparse);
         }
         entity
-    }
-}
-
-impl Drop for Spawner<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        let guard = AbortOnUnwind::arm();
-        self.table.enter_new(self.first, self.tick);
-        guard.disarm();
     }
 }
 
@@ -738,6 +756,49 @@ unsafe fn move_row(
     new_row
 }
 
+/// A value that an entity gets because another component requires it.
+struct Missing {
+    /// In the bundle's list of requirements.
+    position: usize,
+    field: Field,
+    value: Value,
+}
+
+/// Makes the required components that an entity lacks, if there can be any.
+/// This runs user code, so it comes before anything changes.
+#[inline]
+fn make_defaults(
+    plan: &InsertPlan,
+    info: &BundleInfo,
+    components: &Components,
+    has_sparse: impl Fn(ComponentId) -> bool,
+) -> Option<Vec<Missing>> {
+    #[cold]
+    fn make(
+        plan: &InsertPlan,
+        info: &BundleInfo,
+        components: &Components,
+        has_sparse: impl Fn(ComponentId) -> bool,
+    ) -> Vec<Missing> {
+        let missing = plan.defaults.iter().filter(|(_, field)| match field {
+            Field::Sparse(id) => !has_sparse(*id),
+            Field::New(_) | Field::Replace(_) => true,
+        });
+        missing
+            .map(|&(position, field)| {
+                let requirement = &info.required[position];
+                Missing {
+                    position,
+                    field,
+                    value: Value::new(requirement, components.info(requirement.id)),
+                }
+            })
+            .collect()
+    }
+
+    (!plan.defaults.is_empty()).then(|| make(plan, info, components, has_sparse))
+}
+
 /// Writes the values of a bundle into storage.
 struct Writer<'a> {
     entity: Entity,
@@ -748,46 +809,83 @@ struct Writer<'a> {
     fields: &'a [Field],
     position: usize,
     replaced: Positions,
-    /// Whether to enter the ticks of new values in the table, rather than
-    /// leave that to the caller.
-    enters_ticks: bool,
+}
+
+impl Writer<'_> {
+    /// The column and row for a component's value, and whether the value
+    /// there is new.
+    ///
+    /// # Safety
+    ///
+    /// If it is new, the value is written and its ticks are entered before
+    /// anything else happens.
+    #[expect(
+        clippy::inline_always,
+        reason = "spawning an entity takes a quarter longer otherwise"
+    )]
+    #[inline(always)]
+    unsafe fn slot(&mut self, field: Field) -> (&mut Column, usize, bool) {
+        match field {
+            Field::New(column) => (self.table.column_mut(column), self.row, true),
+            Field::Replace(column) => (self.table.column_mut(column), self.row, false),
+            Field::Sparse(id) => {
+                let set = self.sparse[id.index()].as_mut();
+                let set = set.expect("a sparse component");
+                let (row, is_new) = match set.row(self.entity) {
+                    Some(row) => (row, false),
+                    // SAFETY: passed on to the caller.
+                    None => (unsafe { set.push(self.entity) }, true),
+                };
+                (set.table_mut().column_mut(0), row, is_new)
+            }
+        }
+    }
+
+    /// Writes the required components that were missing, and returns which
+    /// they are. `info` describes the bundle that required them.
+    ///
+    /// # Safety
+    ///
+    /// They were made for this entity, which has not received them yet.
+    #[cold]
+    unsafe fn fill(&mut self, defaults: Vec<Missing>, info: &BundleInfo) -> Vec<ComponentId> {
+        let tick = self.tick;
+        defaults
+            .into_iter()
+            .map(|missing| {
+                // SAFETY: the value is written right below, and is of the type
+                // that the plan found the column for.
+                unsafe {
+                    let (column, row, _) = self.slot(missing.field);
+                    missing.value.move_to(column.ptr(row));
+                    column.enter_new(row, tick);
+                }
+                info.required[missing.position].id
+            })
+            .collect()
+    }
 }
 
 impl Visitor for Writer<'_> {
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "spawning an entity takes a quarter longer otherwise"
+    )]
+    #[inline(always)]
     unsafe fn field<T: Component>(&mut self, value: *mut T) {
-        let mut enters_ticks = self.enters_ticks;
-        let (table, column, row, is_new) = match self.fields[self.position] {
-            Field::New(column) => (&mut *self.table, column, self.row, true),
-            Field::Replace(column) => (&mut *self.table, column, self.row, false),
-            Field::Sparse(id) => {
-                let set = self.sparse[id.index()]
-                    .as_mut()
-                    .expect("a sparse component");
-                if let Some(row) = set.row(self.entity) {
-                    (set.table_mut(), 0, row, false)
-                } else {
-                    // SAFETY: the only column is written right below.
-                    let row = unsafe { set.push(self.entity) };
-                    enters_ticks = true;
-                    (set.table_mut(), 0, row, true)
-                }
-            }
-        };
-        let column = table.column_mut(column);
+        let (field, tick) = (self.fields[self.position], self.tick);
         // SAFETY: plans pair every field with the column of its component, so
         // the slot is a `T`: uninitialised if new, initialised otherwise. The
         // caller vouches for `value`.
         unsafe {
+            let (column, row, is_new) = self.slot(field);
             let slot = column.ptr(row).cast::<T>();
             if is_new {
                 slot.copy_from_nonoverlapping(value, 1);
-                if enters_ticks {
-                    column.enter_new(row..row + 1, self.tick);
-                }
+                column.enter_new(row, tick);
             } else {
                 slot.swap(value);
-                column.set_changed(row, self.tick);
+                column.set_changed(row, tick);
                 self.replaced.insert(self.position);
             }
         }

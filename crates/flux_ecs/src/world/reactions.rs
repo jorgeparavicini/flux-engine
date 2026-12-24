@@ -283,9 +283,23 @@ impl World {
         }
     }
 
+    /// Reacts to `entities` having been spawned with bundle `id`.
+    pub(super) fn arrived_new(&mut self, id: BundleId, entities: &[Entity]) {
+        let required = self.structure.bundles.info(id).required.iter();
+        let required: Vec<ComponentId> = required.map(|requirement| requirement.id).collect();
+        self.arrived(id, entities, Positions::NONE, &required);
+    }
+
     /// Reacts to `entities` having received bundle `id`, except that the
-    /// components at `replaced` were there before.
-    pub(super) fn arrived(&mut self, id: BundleId, entities: &[Entity], replaced: Positions) {
+    /// components at `replaced` were there before, and `defaults` along with
+    /// it.
+    pub(super) fn arrived(
+        &mut self,
+        id: BundleId,
+        entities: &[Entity],
+        replaced: Positions,
+        defaults: &[ComponentId],
+    ) {
         for position in 0..self.structure.bundles.info(id).relations.len() {
             let relation = self.structure.bundles.info(id).relations[position];
             for &entity in entities {
@@ -297,6 +311,10 @@ impl World {
             if !replaced.contains(position) {
                 self.notify(component, Lifecycle::Add, entities);
             }
+            self.notify(component, Lifecycle::Insert, entities);
+        }
+        for &component in defaults {
+            self.notify(component, Lifecycle::Add, entities);
             self.notify(component, Lifecycle::Insert, entities);
         }
     }
@@ -399,10 +417,9 @@ impl World {
             index: 0,
             count: observer.access().commands(),
         };
-        let host = Host::Shared {
-            world: self,
-            non_send: None,
+        let host = Host {
             cause,
+            ..Host::shared(self)
         };
         // SAFETY: the world is borrowed mutably, and `make_observer` checked
         // that the system gets by with a shared host.
