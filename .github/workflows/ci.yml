@@ -105,7 +105,7 @@ jobs:
           # aliasing model, but not those of its successor.
           - tests: --test query
             flags: -Zmiri-tree-borrows
-          - tests: --test schedule --test order
+          - tests: --test schedule --test order --test hierarchy
             flags: -Zmiri-tree-borrows
     steps:
       - uses: actions/checkout@v4

@@ -73,7 +73,6 @@ fn run_stages(
     for progress in &mut plan.progress {
         *progress = Progress::default();
     }
-    let single_threaded = single_threaded || on_pool_already();
     // SAFETY: `UnsafeCell<T>` has the layout of `T`, and the nodes stay
     // mutably borrowed.
     let nodes = unsafe { &*(&raw mut *nodes as *const [UnsafeCell<Node>]) };
@@ -96,7 +95,7 @@ fn run_stages(
                     },
                 );
             }
-        } else if single_threaded || stage.is_serial {
+        } else if single_threaded || stage.is_serial || on_pool_already() {
             for at in 0..stage.steps.len() {
                 // SAFETY: every step once, one after another, on the thread
                 // that owns the non-send values.
@@ -113,7 +112,8 @@ fn run_stages(
     }
 }
 
-/// Waiting for the pool on one of its own threads could starve it.
+/// Waiting for the pool on one of its own threads could starve it. Asking
+/// starts the pool, so this comes last.
 fn on_pool_already() -> bool {
     rayon_core::current_thread_index().is_some() || rayon_core::current_num_threads() == 1
 }

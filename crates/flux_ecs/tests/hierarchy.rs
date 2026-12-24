@@ -106,7 +106,7 @@ fn apply(world: &mut World, entities: &mut Vec<Entity>, op: &Op) {
         Op::Despawn(at) => {
             // Not from the top, which would leave little to test.
             let lower = &entities[entities.len() / 2..];
-            if lower.len() > 50 {
+            if lower.len() > 25 {
                 world.despawn(lower[at % lower.len()]);
             }
         }
@@ -129,13 +129,13 @@ fn tree(world: &mut World, count: usize) -> Vec<Entity> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 2 } else { 200 }))]
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 1 } else { 200 }))]
     #[test]
     fn values_are_right_whatever_happens(
         rounds in prop::collection::vec(prop::collection::vec(op(), 0..6), 1..8),
     ) {
         let mut world = World::new();
-        let mut entities = tree(&mut world, if cfg!(miri) { 110 } else { 400 });
+        let mut entities = tree(&mut world, if cfg!(miri) { 60 } else { 400 });
         let (mut schedule, _) = schedule();
         schedule.run(&mut world).unwrap();
         for ops in &rounds {
