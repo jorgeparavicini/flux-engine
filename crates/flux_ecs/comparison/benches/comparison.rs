@@ -71,6 +71,11 @@ fn contest<E: Engine>(c: &mut Criterion) {
         bench(workload, &mut |b| {
             b.iter(|| E::integrate(&mut world, &mut query));
         });
+        if count == ENTITIES {
+            bench("iterate_10k_for_loop", &mut |b| {
+                b.iter(|| E::integrate_in_loop(&mut world, &mut query));
+            });
+        }
     }
 
     let mut world = E::world();

@@ -58,6 +58,12 @@ impl Engine for Bevy {
             .for_each(|(mut position, velocity)| integrate_row(&mut position, velocity));
     }
 
+    fn integrate_in_loop(world: &mut World, query: &mut Self::Moving) {
+        for (mut position, velocity) in query.iter_mut(world) {
+            integrate_row(&mut position, velocity);
+        }
+    }
+
     fn fragmented(world: &mut World) -> Self::Fragmented {
         world.query()
     }

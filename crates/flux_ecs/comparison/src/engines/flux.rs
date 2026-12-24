@@ -55,6 +55,12 @@ impl Engine for Flux {
             .for_each(|(position, velocity)| integrate_row(position, velocity));
     }
 
+    fn integrate_in_loop(world: &mut World, query: &mut Self::Moving) {
+        for (position, velocity) in &mut query.on(world) {
+            integrate_row(position, velocity);
+        }
+    }
+
     fn fragmented(world: &mut World) -> Self::Fragmented {
         world.query()
     }

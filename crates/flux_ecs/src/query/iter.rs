@@ -72,7 +72,11 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
     }
 
     /// The next span: a table's columns, and rows of it.
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "keeps the iterator in registers, which makes loops several times faster"
+    )]
+    #[inline(always)]
     pub(super) fn next(&mut self) -> Option<(Columns<'w, D, F>, Range<usize>)> {
         let structure = &self.query.world.structure;
         let (columns, rows) = match &mut self.source {
@@ -260,15 +264,19 @@ impl<'w, 's, D: QueryData, F: QueryFilter> From<Spans<'w, 's, D, F>> for QueryIt
 impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
     type Item = D::Item<'w>;
 
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "keeps the iterator in registers, which makes loops several times faster"
+    )]
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some(columns) = &self.columns {
-                for row in self.rows.by_ref() {
-                    // SAFETY: the range yields every row of the span once.
-                    if let Some(item) = unsafe { columns.visit_at(row) } {
-                        return Some(item);
-                    }
+            for row in self.rows.by_ref() {
+                // SAFETY: there are only rows once there are columns, which
+                // they are a span of, and the range yields each once.
+                let item = unsafe { self.columns.unwrap_unchecked().visit_at(row) };
+                if item.is_some() {
+                    return item;
                 }
             }
             let (columns, rows) = self.spans.next()?;

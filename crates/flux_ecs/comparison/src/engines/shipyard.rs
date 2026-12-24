@@ -55,6 +55,16 @@ impl Engine for Shipyard {
         );
     }
 
+    fn integrate_in_loop(world: &mut World, (): &mut ()) {
+        world.run(
+            |mut positions: ViewMut<Position>, velocities: View<Velocity>| {
+                for (position, velocity) in (&mut positions, &velocities).iter() {
+                    integrate_row(position, velocity);
+                }
+            },
+        );
+    }
+
     fn fragmented(_world: &mut World) {}
 
     fn double(world: &mut World, (): &mut ()) {

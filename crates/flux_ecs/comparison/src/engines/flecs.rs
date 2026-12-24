@@ -78,6 +78,11 @@ impl Engine for Flecs {
         query.each(|(position, velocity)| integrate_row(position, velocity));
     }
 
+    fn integrate_in_loop(world: &mut World, query: &mut Self::Moving) {
+        // Its queries only take callbacks.
+        Self::integrate(world, query);
+    }
+
     fn fragmented(world: &mut World) -> Self::Fragmented {
         world.new_query()
     }

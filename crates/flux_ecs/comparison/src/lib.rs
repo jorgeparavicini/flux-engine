@@ -133,6 +133,8 @@ pub trait Engine {
 
     fn moving(world: &mut Self::World) -> Self::Moving;
     fn integrate(world: &mut Self::World, query: &mut Self::Moving);
+    /// The same work in a `for` loop, which is how most systems are written.
+    fn integrate_in_loop(world: &mut Self::World, query: &mut Self::Moving);
     fn fragmented(world: &mut Self::World) -> Self::Fragmented;
     fn double(world: &mut Self::World, query: &mut Self::Fragmented);
 

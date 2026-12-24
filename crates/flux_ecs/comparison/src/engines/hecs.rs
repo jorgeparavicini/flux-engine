@@ -50,6 +50,12 @@ impl Engine for Hecs {
             .for_each(|(position, velocity)| integrate_row(position, velocity));
     }
 
+    fn integrate_in_loop(world: &mut World, query: &mut Self::Moving) {
+        for (position, velocity) in query.query_mut(world) {
+            integrate_row(position, velocity);
+        }
+    }
+
     fn fragmented(_world: &mut World) -> Self::Fragmented {
         PreparedQuery::new()
     }
