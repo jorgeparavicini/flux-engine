@@ -232,11 +232,19 @@ impl<'w, T: Component> Values<'w, T> {
         unsafe { self.base.add(row) }
     }
 
-    /// Records that the values of a span of table rows may be written.
+    /// See [`QueryData::touch_row`](super::QueryData::touch_row).
     #[inline]
-    pub fn touch(&self, rows: Range<usize>) {
+    pub fn touch_row(&self, row: usize) {
         if Home::of::<T>() == Home::Table {
-            self.changes().touch(rows, self.run.this);
+            self.changes().touch_row(row, self.run.this);
+        }
+    }
+
+    /// See [`QueryData::touch_span`](super::QueryData::touch_span).
+    #[inline]
+    pub fn touch_span(&self, rows: Range<usize>) {
+        if Home::of::<T>() == Home::Table {
+            self.changes().touch_span(rows, self.run.this);
         }
     }
 }

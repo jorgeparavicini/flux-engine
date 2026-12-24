@@ -26,7 +26,8 @@ pub trait QueryFilter: Term {}
 ///
 /// To remove the component is not a change to the others, so filters such as
 /// [`Added`] do not pass because of it. Observe [`Remove`](crate::Remove) of
-/// `Disabled` to act on that. The entity still has it at that moment.
+/// `Disabled` to act on that. The entity still has it at that moment, and may be
+/// about to die: this is also observed when a disabled entity is despawned.
 ///
 /// Children are not hidden along with their parent, and
 /// [`propagate`](crate::propagate) keeps hidden entities up to date.
@@ -70,6 +71,7 @@ unsafe impl Term for EvenDisabled {
 }
 
 impl QueryFilter for EvenDisabled {}
+impl EntityFilter for EvenDisabled {}
 
 /// Passes entities that have a `T`.
 pub struct With<T>(PhantomData<fn() -> T>);

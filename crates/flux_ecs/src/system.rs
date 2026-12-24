@@ -264,8 +264,8 @@ fn reject_conflicts(
                      or put them in a `ParamSet`",
                 Contested::Block(_) =>
                     "`MaybeChanged` looks at neighbours, too, and a `sparse` component does not \
-                     keep those apart; tell the queries apart by a component that is not `sparse`, \
-                     track the changed one, or put them in a `ParamSet`",
+                     keep those apart; use `Changed`, which needs a `tracked` component, tell the \
+                     queries apart by a component that is not `sparse`, or put them in a `ParamSet`",
                 Contested::Resource(_) => "put them in a `ParamSet`",
                 Contested::World =>
                     "do everything through the world, with a `&mut QueryState<..>` parameter for \

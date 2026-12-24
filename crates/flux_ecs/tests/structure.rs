@@ -1131,3 +1131,23 @@ fn a_relation_prints_its_target() {
     let text = format!("{:?}", world.debug(child));
     assert!(text.contains(&format!("ChildOf({parent:?})")), "{text}");
 }
+
+/// What was inserted is on its way out of the call while the value it became is
+/// freed.
+#[test]
+fn a_hook_may_replace_what_was_just_inserted() {
+    #[derive(Component)]
+    #[component(on_insert = renew)]
+    struct Boxed(Box<u32>);
+    fn renew(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
+        for &entity in entities {
+            let boxed = world.get_mut::<Boxed>(entity).unwrap();
+            let next = Box::new(*boxed.0 + 1);
+            drop(std::mem::replace(&mut boxed.0, next));
+        }
+    }
+    let mut world = World::new();
+    let entity = world.spawn(Boxed(Box::new(1)));
+    world.insert(entity, Boxed(Box::new(5)));
+    assert_eq!(*world.get::<Boxed>(entity).unwrap().0, 6);
+}

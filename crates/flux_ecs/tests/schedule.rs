@@ -163,6 +163,7 @@ fn filters_settle_conflicts_wherever_the_component_is_kept() {
     world.run_system(blocks_by_table).unwrap();
     let message = panic_message(|| world.run_system(blocks_by_flag).unwrap());
     assert!(message.contains("looks at neighbours"), "{message}");
+    assert!(message.contains("use `Changed`"), "{message}");
     panic_message(|| world.run_system(one_of).unwrap());
 }
 
@@ -766,8 +767,9 @@ fn no_system_sees_commands_of_a_later_one() {
     }
     let mut world = World::new();
     world.spawn(A(0));
-    // `despawn` could run beside `spawn`, but `check` must not notice.
-    schedule((spawn, check.after(spawn), despawn))
+    // Both wait for `spawn` and then run side by side, which `check` must not
+    // notice.
+    schedule((spawn, check.after(spawn), despawn.after(spawn)))
         .run(&mut world)
         .unwrap();
 }
@@ -1626,4 +1628,89 @@ fn a_schedule_prints_its_systems_at_any_time() {
     schedule.run(&mut World::new()).unwrap();
     schedule.add(think);
     assert_eq!(names(&schedule), 2);
+}
+
+/// The same for an exact filter, which asks the block before the row.
+#[test]
+fn an_exact_filter_misses_nothing_next_to_a_slower_writer() {
+    #[derive(Component)]
+    #[component(sparse)]
+    struct Slow;
+    #[derive(Component)]
+    #[component(tracked)]
+    struct Watched(u32);
+    fn first(mut slow: Query<&mut Watched, With<Slow>>) {
+        // By the time it writes, `last` is done.
+        thread::sleep(Duration::from_millis(5));
+        for mut watched in &mut slow {
+            watched.0 += 1;
+        }
+    }
+    fn look(
+        changed: Query<&Watched, (Changed<Watched>, Without<Slow>)>,
+        mut found: ResMut<Counter>,
+    ) {
+        found.0 += u32::try_from(changed.count()).unwrap();
+    }
+    fn last(mut quick: Query<&mut Watched, Without<Slow>>) {
+        for mut watched in &mut quick {
+            watched.0 += 1;
+        }
+    }
+    let mut world = World::new();
+    world.insert_resource(Counter(0));
+    world.spawn((Watched(0), Slow));
+    world.spawn(Watched(0));
+    let mut schedule = schedule((first, look, last));
+    for runs in 1..4 {
+        schedule.run(&mut world).unwrap();
+        assert_eq!(world.resource::<Counter>().unwrap().0, runs);
+    }
+}
+
+#[test]
+fn plugins_that_share_nothing_share_stages() {
+    #[derive(Component)]
+    struct Part<const N: usize>;
+    fn create<const N: usize>(mut commands: Commands) {
+        commands.spawn(Part::<N>);
+    }
+    fn step<const N: usize>(mut parts: Query<&mut Part<N>>, mut log: Local<usize>) {
+        *log += 1;
+        assert_eq!(parts.iter_mut().count(), *log);
+    }
+    let mut schedule = Schedule::new();
+    schedule.add((create::<0>, step::<0>).chain());
+    schedule.add((create::<1>, step::<1>).chain());
+    schedule.add((create::<2>, step::<2>).chain());
+    let mut world = World::new();
+    let plan = schedule.describe(&mut world);
+    assert!(
+        plan.contains("stage 2\n") && !plan.contains("stage 3\n"),
+        "{plan}"
+    );
+    for _ in 0..3 {
+        schedule.run(&mut world).unwrap();
+    }
+}
+
+#[test]
+fn a_single_threaded_schedule_keeps_to_its_thread() {
+    fn everywhere(mut all: Query<&mut A>, home: Res<Home>) {
+        let home = home.0;
+        all.par_for_each(|a| {
+            assert_eq!(thread::current().id(), home);
+            a.0 += 1;
+        });
+    }
+    #[derive(Resource)]
+    struct Home(thread::ThreadId);
+    let mut world = World::new();
+    world.insert_resource(Home(thread::current().id()));
+    let count = if cfg!(miri) { 100 } else { 10_000 };
+    world.spawn_batch((0..count).map(|_| A(0)));
+    let mut schedule = schedule(everywhere);
+    schedule.single_threaded(true);
+    schedule.run(&mut world).unwrap();
+    assert!(world.query::<&A>().on(&mut world).iter().all(|a| a.0 == 1));
 }

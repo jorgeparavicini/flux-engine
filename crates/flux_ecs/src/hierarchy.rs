@@ -6,6 +6,7 @@ use crate::hash::FastMap;
 use crate::query::{Changed, ChangedAtBest, EvenDisabled, Or, Query, QueryLookup, With, Without};
 use crate::relation::ChildOf;
 use crate::system::{IntoSystem, Local, ParamSet, Sources};
+use crate::threads;
 use crate::tick::Mut;
 use rayon_core::Scope;
 
@@ -147,14 +148,9 @@ where
             child: &child,
             marks: &marks,
         };
-        if rayon_core::current_num_threads() == 1 {
-            // SAFETY: an entity has one parent, so starting from entities
-            // without any, each entity below is reached exactly once.
-            unsafe { tree.descend(below, None) };
-        } else {
-            // SAFETY: as above.
-            rayon_core::in_place_scope(|scope| unsafe { tree.descend(below, Some(scope)) });
-        }
+        // SAFETY: an entity has one parent, so starting from entities without
+        // any, each entity below is reached exactly once.
+        threads::share(|scope| unsafe { tree.descend(below, scope) });
     }
 }
 

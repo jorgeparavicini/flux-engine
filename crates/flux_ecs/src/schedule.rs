@@ -11,6 +11,7 @@ use crate::World;
 use crate::condition::IntoCondition;
 use crate::resource::NonSendResources;
 use crate::system::{System, SystemError, SystemRunner};
+use crate::threads;
 use crate::world::WorldId;
 use config::Label;
 use plan::Plan;
@@ -20,7 +21,7 @@ use std::sync::atomic::AtomicBool;
 
 /// An ordered collection of systems.
 ///
-/// Systems run in the order they were added, refined by
+/// Systems that conflict run in the order they were added, refined by
 /// [`before`](IntoSystems::before), [`after`](IntoSystems::after) and
 /// [`chain`](IntoSystems::chain). Those that neither are ordered nor conflict
 /// may run at the same time. The outcome is always that of running one after
@@ -56,7 +57,8 @@ use std::sync::atomic::AtomicBool;
 /// schedule.run(&mut world).unwrap();
 /// ```
 ///
-/// Systems that nothing orders do not see each other's commands. A system
+/// Do not count on seeing, or not seeing, the commands of a system that nothing
+/// orders: that is the same in every run, but any other system may change it. One
 /// that needs what another inserts or spawns must say so.
 #[derive(Default)]
 pub struct Schedule {
@@ -77,7 +79,6 @@ pub struct Schedule {
 /// How to run a schedule.
 #[derive(Copy, Clone)]
 struct Mode<'a> {
-    single_threaded: bool,
     around: Option<&'a Around>,
 }
 
@@ -233,8 +234,8 @@ impl Schedule {
         self
     }
 
-    /// Runs everything on the calling thread. The outcome is the same either
-    /// way.
+    /// Runs everything on the calling thread, including what systems would share
+    /// among threads by themselves. The outcome is the same either way.
     pub const fn single_threaded(&mut self, yes: bool) -> &mut Self {
         self.single_threaded = yes;
         self
@@ -307,10 +308,14 @@ impl Schedule {
         self.prepare(world);
         let plan = self.plan.as_mut().expect("just prepared");
         let mode = Mode {
-            single_threaded: self.single_threaded,
             around: self.around.as_deref(),
         };
-        execute::run(&mut self.nodes, plan, world, non_send, mode)
+        let mut run = || execute::run(&mut self.nodes, plan, world, non_send, mode);
+        if self.single_threaded {
+            threads::alone(run)
+        } else {
+            run()
+        }
     }
 
     /// The pairs of systems that conflict and are only kept in order by the

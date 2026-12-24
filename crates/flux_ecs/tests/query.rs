@@ -441,6 +441,7 @@ fn a_disabled_entity_is_found_only_by_name() {
     assert_eq!(find!((&Bullet, Has<Disabled>), ()).len(), 2);
     assert_eq!(find!((&Bullet, Option<&Disabled>), ()).len(), 2);
     assert_eq!(find!(&Bullet, EvenDisabled).len(), 2);
+    assert_eq!(find!(&Bullet, Or<(With<Hot>, EvenDisabled)>).len(), 2);
     assert_eq!(world.entities().count(), 2);
     world.remove::<Disabled>(pooled);
     assert_eq!(find!(&Bullet, ()).len(), 2);

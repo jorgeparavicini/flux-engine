@@ -478,10 +478,16 @@ impl<D: QueryData, F: QueryFilter> Columns<'_, D, F> {
         unsafe { D::selects(&self.data, row) && F::selects(&self.filter, row) }
     }
 
-    /// Records that the rows may be written.
+    /// Records that a row that was picked may be written.
     #[inline]
-    fn touch(&self, rows: Range<usize>) {
-        D::touch(&self.data, rows);
+    fn touch_row(&self, row: usize) {
+        D::touch_row(&self.data, row);
+    }
+
+    /// Records that a span of rows, all of them, may be written.
+    #[inline]
+    fn touch_span(&self, rows: Range<usize>) {
+        D::touch_span(&self.data, rows);
     }
 }
 

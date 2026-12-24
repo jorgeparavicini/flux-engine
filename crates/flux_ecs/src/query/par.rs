@@ -1,6 +1,7 @@
 //! Sharing work among the threads of the pool.
 
 use super::{QueryData, QueryFilter, QueryIter};
+use crate::threads;
 
 /// Calls `visit` with every part, on several threads.
 pub fn visit<D: QueryData, F: QueryFilter>(
@@ -42,7 +43,7 @@ fn map_each<I: Send, T: Send>(
 ) {
     if parts.len() > 1 {
         let (left, right) = parts.split_at_mut(parts.len() / 2);
-        rayon_core::join(|| map_each(left, map), || map_each(right, map));
+        threads::join(|| map_each(left, map), || map_each(right, map));
         return;
     }
     for part in parts {

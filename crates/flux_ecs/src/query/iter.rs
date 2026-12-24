@@ -207,7 +207,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
             }
         };
         if !Columns::<D, F>::SELECTS_ROWS && !Columns::<D, F>::SELECTS_BITS {
-            columns.touch(rows.clone());
+            columns.touch_span(rows.clone());
         }
         self.columns = Some(columns);
         Some(rows)
@@ -312,7 +312,7 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
             if bits != 0 {
                 if !Self::SELECTS_ROWS {
                     // They share a block, so one stands for all.
-                    self.touch(first..first + 1);
+                    self.touch_row(first);
                 }
                 return Some((first, bits));
             }
@@ -333,7 +333,7 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
             if unsafe { !self.selects(row) } {
                 return None;
             }
-            self.touch(row.index..row.index + 1);
+            self.touch_row(row.index);
         }
         // SAFETY: the row exists and is selected; the caller excludes
         // aliasing.
@@ -352,7 +352,7 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
             return Err(QueryError::NoMatch(entity));
         }
         if !Self::SELECTS_ROWS {
-            self.touch(index..index + 1);
+            self.touch_row(index);
         }
         // SAFETY: passed on from the caller.
         let item = unsafe {

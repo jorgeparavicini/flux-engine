@@ -57,13 +57,13 @@ impl Plan {
     pub fn new(schedule: &Schedule, world: &World) -> Self {
         let nodes = &schedule.nodes;
         let (explicit, gates) = explicit_order(schedule);
-        let settled = settled_order(schedule, &gates, &explicit);
+        let (settled, waves) = settled_order(schedule, &gates, &explicit);
         let inherited = inherited_order(schedule, &gates, &explicit, &settled);
         let mut constraints = settled;
         for &(first, condition) in &inherited {
             constraints[first].push(condition);
         }
-        let mut order = sort(schedule, &gates, &constraints);
+        let mut order = sort(schedule, &gates, &constraints, &waves);
         // Nobody wants to know what the conditions of an empty set say.
         order.retain(|&node| {
             let answer = nodes[node].opens.as_ref();
@@ -251,14 +251,13 @@ fn assign_stages<'a>(
     for (at, before) in before.iter().enumerate() {
         // A system sees the commands of all it goes after, so it starts a
         // stage later than those that have any.
-        let changes_structure = |at: usize| access(at).is_exclusive() || access(at).commands() > 0;
         let after = before.iter().map(|&earlier| {
-            let apart = changes_structure(earlier) || access(at).is_exclusive();
+            let apart = needs_new_stage(access(earlier), access(at));
             stage_of[earlier] + usize::from(apart)
         });
         let mut stage = after.max().unwrap_or(0);
         // Nor must an earlier system see commands of this one.
-        if changes_structure(at) {
+        if changes_structure(access(at)) {
             stage = stage.max(latest);
         }
         latest = latest.max(stage);
@@ -388,24 +387,68 @@ fn has(gates: &Gates, answer: &Arc<AtomicBool>) -> bool {
 
 /// The explicit constraints, and which goes first of two systems to which that
 /// matters. No condition may change that, so it is settled before there is
-/// anything to [inherit](inherited_order).
-fn settled_order(schedule: &Schedule, gates: &[Gates], explicit: &[Vec<usize>]) -> Vec<Vec<usize>> {
+/// anything to [inherit](inherited_order). Also returns the wave of each node.
+fn settled_order(
+    schedule: &Schedule,
+    gates: &[Gates],
+    explicit: &[Vec<usize>],
+) -> (Vec<Vec<usize>>, Vec<usize>) {
     let nodes = &schedule.nodes;
-    let mut order = sort(schedule, gates, explicit);
-    order.retain(|&node| nodes[node].opens.is_none());
     let access = |node: usize| nodes[node].system.runner().access();
+    let is_condition = |&node: &usize| nodes[node].opens.is_some();
+
+    let mut order = sort(schedule, gates, explicit, &vec![0; nodes.len()]);
+    order.retain(|node| !is_condition(node));
     let mut after = explicit.to_vec();
-    for (at, &later) in order.iter().enumerate() {
-        for &earlier in &order[..at] {
-            let (first, second) = (access(earlier), access(later));
-            // Whoever is later may see what the commands of the other did.
-            let have_commands = first.commands() > 0 || second.commands() > 0;
-            if have_commands || first.rules_out(second).is_some() {
-                after[earlier].push(later);
-            }
+    for (earlier, later) in pairs(&order) {
+        if access(earlier).rules_out(access(later)).is_some() {
+            after[earlier].push(later);
         }
     }
-    after
+
+    let waves = waves(&order, &after, access);
+    let mut order = sort(schedule, gates, &after, &waves);
+    order.retain(|node| !is_condition(node));
+    for (earlier, later) in pairs(&order) {
+        // Whoever is later may see what the commands of the other did.
+        if access(earlier).commands() > 0 || access(later).commands() > 0 {
+            after[earlier].push(later);
+        }
+    }
+    (after, waves)
+}
+
+/// All pairs of an earlier and a later element.
+fn pairs(order: &[usize]) -> impl Iterator<Item = (usize, usize)> {
+    let later = order.iter().enumerate();
+    later.flat_map(|(at, &later)| order[..at].iter().map(move |&earlier| (earlier, later)))
+}
+
+/// By node: how often commands have to be applied before it can run, given the
+/// systems in an `order` that respects what goes `after` what. Systems of one
+/// wave fit in one stage.
+fn waves<'a>(
+    order: &[usize],
+    after: &[Vec<usize>],
+    access: impl Fn(usize) -> &'a SystemAccess,
+) -> Vec<usize> {
+    let mut waves = vec![0; after.len()];
+    for &earlier in order {
+        for &later in &after[earlier] {
+            let is_next = needs_new_stage(access(earlier), access(later));
+            waves[later] = waves[later].max(waves[earlier] + usize::from(is_next));
+        }
+    }
+    waves
+}
+
+/// Whether a system that goes after another cannot share a stage with it.
+fn needs_new_stage(earlier: &SystemAccess, later: &SystemAccess) -> bool {
+    changes_structure(earlier) || later.is_exclusive()
+}
+
+fn changes_structure(access: &SystemAccess) -> bool {
+    access.is_exclusive() || access.commands() > 0
 }
 
 /// A condition goes after whatever the systems that depend on it go after, to
@@ -453,19 +496,22 @@ fn reachable(after: &[Vec<usize>], start: usize) -> Vec<bool> {
     reached
 }
 
-/// Sorts the nodes by the constraints and otherwise by when they were added.
-/// A condition counts as added right before the first system it guards, so
-/// that having one does not change the order of the others.
-fn sort(schedule: &Schedule, gates: &[Gates], after: &[Vec<usize>]) -> Vec<usize> {
+/// Sorts the nodes by the constraints, then by wave, and otherwise by when they
+/// were added.
+/// A condition takes its place right before the first system it guards, so that
+/// having one does not change the order of the others.
+fn sort(schedule: &Schedule, gates: &[Gates], after: &[Vec<usize>], waves: &[usize]) -> Vec<usize> {
     let nodes = &schedule.nodes;
     let first_guarded = |node: usize| {
         let answer = nodes[node].opens.as_ref()?;
-        (0..nodes.len()).find(|&other| nodes[other].opens.is_none() && has(&gates[other], answer))
+        let guarded = (0..nodes.len())
+            .filter(|&other| nodes[other].opens.is_none() && has(&gates[other], answer));
+        guarded.map(|node| (waves[node], node)).min()
     };
     let rank = |node: usize| {
-        let guarded = first_guarded(node);
+        let place = first_guarded(node).unwrap_or((waves[node], node));
         // Conditions first among equals.
-        (guarded.unwrap_or(node), nodes[node].opens.is_none(), node)
+        (place, nodes[node].opens.is_none(), node)
     };
     let mut waits_for = vec![0_usize; nodes.len()];
     for &second in after.iter().flatten() {

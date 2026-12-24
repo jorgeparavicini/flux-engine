@@ -36,16 +36,21 @@ impl SparseSet {
         Some(row.get() as usize - 1)
     }
 
-    /// Adds a row for `entity`, which has none.
+    /// The row of `entity`, and whether it was added for it just now.
     ///
     /// # Safety
     ///
-    /// As for [`Table::push`].
-    pub unsafe fn push(&mut self, entity: Entity) -> usize {
+    /// If it was, as for [`Table::push`].
+    #[inline]
+    pub unsafe fn row_or_push(&mut self, entity: Entity) -> (usize, bool) {
+        let row = self.rows.get_mut(entity.index());
+        if let Some(row) = row {
+            return (row.get() as usize - 1, false);
+        }
         // SAFETY: passed on to the caller.
-        let row = unsafe { self.table.push(entity) };
-        self.set_row(entity, row);
-        row
+        let new = unsafe { self.table.push(entity) };
+        *row = one_based(new);
+        (new, true)
     }
 
     /// Gives back memory that is not needed for the rows there are.
@@ -55,8 +60,7 @@ impl SparseSet {
     }
 
     fn set_row(&mut self, entity: Entity, row: usize) {
-        let row = u32::try_from(row + 1).expect("no more rows than entities");
-        *self.rows.get_mut(entity.index()) = NonZeroU32::new(row);
+        *self.rows.get_mut(entity.index()) = one_based(row);
     }
 
     /// Removes `entity`'s row; its value is left as [`Table::detach`] does.
@@ -72,4 +76,8 @@ impl SparseSet {
         }
         true
     }
+}
+
+fn one_based(row: usize) -> Option<NonZeroU32> {
+    NonZeroU32::new(u32::try_from(row + 1).expect("no more rows than entities"))
 }

@@ -22,7 +22,7 @@ Each uses only itself and those before it:
 
 | Layer | Modules |
 |---|---|
-| ids and time | `entity`, `entity_map`, `hash`, `tick` |
+| ids, time and threads | `entity`, `entity_map`, `hash`, `tick`, `threads` |
 | types | `component`, `requirement`, `bundle`, `relation`, `reaction` |
 | storage | `storage`: columns, tables, flags, sparse sets, and when what is in them changed |
 | structure | `structure`: every change to what entities have |
@@ -175,7 +175,10 @@ and everything below it. If much changed, it visits everything without asking.
 
 Systems are sorted by their explicit constraints, and otherwise by when they
 were added. Of two systems that conflict, the earlier in this sequence goes
-first. The plan is a list of *stages*, with commands applied between them:
+first. Then those that have to wait for fewer rounds of commands move ahead of
+the others, past anything they do not conflict with. So the systems of plugins
+that know nothing of each other share stages, although one plugin was added after
+the other. The plan is a list of *stages*, with commands applied between them:
 
 - a system is in a later stage than every system with commands that it goes
   after, whether told to or because of a conflict, so it sees what they did;
@@ -206,8 +209,9 @@ misses no change.
 | relations as data | children of one parent being adjacent; several targets per relation; queries by target |
 | conflicts by component, with `With` and `Without` | parallelism between queries that are disjoint only by accident |
 | stages | a system waiting for commands it does not need |
+| systems sorted by rounds of commands | whether one sees the commands of another that nothing orders it against, and that it does not conflict with, following from the order they were added |
 | ids that do not depend on timing | commands inside `par_for_each`; use `par_filter_map` |
-| one way to change entities, with bundles, requirements and observers | the few nanoseconds that shipyard, which adds to one set through a typed view of it, does not spend |
+| one way to change entities, with bundles, requirements and observers | shipyard adds to one set through a typed view of it, and spends 3 to 4 ns where this spends 15, or 45 if the entity moves |
 | a few bits per entity for the sparse sets it has been in, not a list | beyond 29 sets some share a bit, and despawning asks one too many |
 | markers as bits in tables, not an archetype level above them as in bevy | entities with the same markers lying side by side, and thus `chunks_mut` on them; a table with many different markers looks through a list of them |
 | entity slots in pages, so that threads can hand out ids in bulk | half a nanosecond per lookup |

@@ -172,8 +172,13 @@ impl Query<'_> {
                 type Item<'w> = #item<'w>;
 
                 #[inline]
-                fn touch(columns: &Self::Columns<'_>, rows: ::core::ops::Range<usize>) {
-                    <#fields as ::flux_ecs::QueryData>::touch(columns, rows);
+                fn touch_row(columns: &Self::Columns<'_>, row: usize) {
+                    <#fields as ::flux_ecs::QueryData>::touch_row(columns, row);
+                }
+
+                #[inline]
+                fn touch_span(columns: &Self::Columns<'_>, rows: ::core::ops::Range<usize>) {
+                    <#fields as ::flux_ecs::QueryData>::touch_span(columns, rows);
                 }
 
                 #[inline]

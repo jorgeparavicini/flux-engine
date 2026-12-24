@@ -5,6 +5,7 @@ use crate::command::Deferred;
 use crate::entity::Lane;
 use crate::resource::NonSendResources;
 use crate::system::{Host, SystemError};
+use crate::threads;
 use crate::tick::Tick;
 use crate::world::WORLD_REPLACED;
 use std::any::Any;
@@ -104,7 +105,8 @@ fn run_stages(
                     },
                 );
             }
-        } else if mode.single_threaded || stage.is_serial || on_pool_already() {
+        } else if stage.is_serial || threads::is_in_pool() || !threads::have_help() {
+            // Waiting for the pool on one of its own threads could starve it.
             for at in 0..stage.steps.len() {
                 // SAFETY: every step once, one after another, on the thread
                 // that owns the non-send values.
@@ -116,12 +118,6 @@ fn run_stages(
         running.finish(world, failures);
         assert!(world.id() == id, "{WORLD_REPLACED}");
     }
-}
-
-/// Waiting for the pool on one of its own threads could starve it. Asking
-/// starts the pool, so this comes last.
-fn on_pool_already() -> bool {
-    rayon_core::current_thread_index().is_some() || rayon_core::current_num_threads() == 1
 }
 
 /// A stage being run.

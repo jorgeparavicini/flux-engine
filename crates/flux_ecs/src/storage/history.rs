@@ -153,18 +153,18 @@ impl<'w> Changes<'w> {
         }
     }
 
-    /// Records in their blocks that `rows` may be written at `tick`: either a
-    /// single one, or several while nobody else writes to their blocks.
-    ///
-    /// Whoever picks single rows leaves the others to systems that may be
-    /// running, and must not take back a tick of theirs.
+    /// Records in its block that `row` may be written at `tick`. Its neighbours
+    /// may be written by others at the same time.
     #[inline]
-    pub fn touch(self, rows: Range<usize>, tick: Tick) {
+    pub fn touch_row(self, row: usize, tick: Tick) {
+        self.blocks[row / BLOCK_ROWS].changed.raise(tick);
+    }
+
+    /// Records in their blocks that `rows`, of which there are some, may be
+    /// written at `tick`, while nobody else writes to any row of those blocks.
+    #[inline]
+    pub fn touch_span(self, rows: Range<usize>, tick: Tick) {
         debug_assert!(!rows.is_empty(), "nothing is not written");
-        if rows.len() == 1 {
-            self.blocks[rows.start / BLOCK_ROWS].changed.raise(tick);
-            return;
-        }
         for block in &self.blocks[rows.start / BLOCK_ROWS..rows.end.div_ceil(BLOCK_ROWS)] {
             block.changed.set(tick);
         }

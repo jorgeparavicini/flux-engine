@@ -35,10 +35,15 @@ pub unsafe trait QueryData: Term {
     /// What each entity yields.
     type Item<'w>;
 
-    /// Records that rows may be written, before any item is made: a whole span, or
-    /// a single row if the query picks them.
+    /// Records that a row may be written, before its item is made, in a query that
+    /// picks single rows.
     #[inline]
-    fn touch(_columns: &Self::Columns<'_>, _rows: Range<usize>) {}
+    fn touch_row(_columns: &Self::Columns<'_>, _row: usize) {}
+
+    /// Records that a span of rows may be written, before any item is made, in a
+    /// query that takes all rows.
+    #[inline]
+    fn touch_span(_columns: &Self::Columns<'_>, _rows: Range<usize>) {}
 
     /// Fetches from one entity.
     ///
@@ -260,9 +265,16 @@ unsafe impl<T: Component<Writes: WritesInPlace>> QueryData for &mut T {
     type Item<'w> = <T::Writes as WritesInPlace>::Mut<'w, T>;
 
     #[inline]
-    fn touch(values: &Values<'_, T>, rows: Range<usize>) {
+    fn touch_row(values: &Values<'_, T>, row: usize) {
         if !T::Writes::TRACKS_ROWS {
-            values.touch(rows);
+            values.touch_row(row);
+        }
+    }
+
+    #[inline]
+    fn touch_span(values: &Values<'_, T>, rows: Range<usize>) {
+        if !T::Writes::TRACKS_ROWS {
+            values.touch_span(rows);
         }
     }
 
@@ -370,9 +382,16 @@ unsafe impl<D: QueryData> QueryData for Option<D> {
     type Item<'w> = Option<D::Item<'w>>;
 
     #[inline]
-    fn touch(columns: &Option<D::Columns<'_>>, rows: Range<usize>) {
+    fn touch_row(columns: &Option<D::Columns<'_>>, row: usize) {
         if let Some(columns) = columns {
-            D::touch(columns, rows);
+            D::touch_row(columns, row);
+        }
+    }
+
+    #[inline]
+    fn touch_span(columns: &Option<D::Columns<'_>>, rows: Range<usize>) {
+        if let Some(columns) = columns {
+            D::touch_span(columns, rows);
         }
     }
 
@@ -446,8 +465,13 @@ macro_rules! tuple_data {
             type Item<'w> = ($($t::Item<'w>,)*);
 
             #[inline]
-            fn touch(columns: &Self::Columns<'_>, rows: Range<usize>) {
-                $($t::touch(&columns.$i, rows.clone());)*
+            fn touch_row(columns: &Self::Columns<'_>, row: usize) {
+                $($t::touch_row(&columns.$i, row);)*
+            }
+
+            #[inline]
+            fn touch_span(columns: &Self::Columns<'_>, rows: Range<usize>) {
+                $($t::touch_span(&columns.$i, rows.clone());)*
             }
 
             #[inline]

@@ -54,6 +54,11 @@ impl Behaviour {
         self.spawns && self.reach != Reach::Nothing
     }
 
+    /// Whether it takes `Commands`; see [`add`].
+    fn has_commands(&self) -> bool {
+        self.reach == Reach::Some && self.spawns
+    }
+
     /// Whether what it spawns is there afterwards, given that it ran.
     fn takes_effect(&self) -> bool {
         self.spawns() && (!self.fails || self.reach == Reach::World)
@@ -315,19 +320,49 @@ fn conflict(a: &Behaviour, b: &Behaviour) -> bool {
     }
 }
 
-/// The order of insertion, refined by the constraints: always the earliest
-/// system whose predecessors are done.
-fn sequence(plan: &Plan) -> Vec<usize> {
+/// Always the first system in the order of `rank` whose predecessors are done.
+fn sort(order: &[(usize, usize)], rank: impl Fn(usize) -> usize) -> Vec<usize> {
     let mut sequence = Vec::new();
     while sequence.len() < SYSTEMS {
-        let next = (0..SYSTEMS).find(|n| {
-            let mut order = plan.order.iter();
+        let is_ready = |n: &usize| {
+            let mut order = order.iter();
             !sequence.contains(n)
                 && order.all(|(first, second)| second != n || sequence.contains(first))
-        });
+        };
+        let next = (0..SYSTEMS).filter(is_ready).min_by_key(|&n| (rank(n), n));
         sequence.push(next.expect("no cycle"));
     }
     sequence
+}
+
+/// The order of insertion, refined by the constraints, tells which of two
+/// systems that conflict goes first. Given that, those that have to wait for
+/// fewer rounds of commands go first.
+fn sequence(plan: &Plan) -> Vec<usize> {
+    let by_insertion = sort(&plan.order, |_| 0);
+    let mut order = plan.order.clone();
+    for (at, &later) in by_insertion.iter().enumerate() {
+        for &earlier in &by_insertion[..at] {
+            let (first, second) = (&plan.systems[earlier], &plan.systems[later]);
+            // The whole world conflicts even with those that touch nothing.
+            let is_exclusive = [first, second]
+                .iter()
+                .any(|system| system.reach == Reach::World);
+            if is_exclusive || conflict(first, second) {
+                order.push((earlier, later));
+            }
+        }
+    }
+    let mut rounds = [0; SYSTEMS];
+    for &later in &by_insertion {
+        for &(earlier, _) in order.iter().filter(|(_, second)| *second == later) {
+            let (first, second) = (&plan.systems[earlier], &plan.systems[later]);
+            let is_apart =
+                first.has_commands() || first.reach == Reach::World || second.reach == Reach::World;
+            rounds[later] = rounds[later].max(rounds[earlier] + usize::from(is_apart));
+        }
+    }
+    sort(&order, |n| rounds[n])
 }
 
 /// Checks one run's reports, and which entities are left, against what the

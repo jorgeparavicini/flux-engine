@@ -133,6 +133,8 @@ impl Positions {
 /// A bundle on its way into storage. Afterwards it holds the values that were
 /// replaced. Whatever it holds is dropped with it.
 pub struct Incoming<B: Bundle> {
+    /// Its fields may be moved out of, and this moved around afterwards, which
+    /// `ManuallyDrop` allows whatever they own.
     bundle: ManuallyDrop<B>,
     /// The components that hold a value.
     held: Positions,
@@ -1079,11 +1081,8 @@ impl Writer<'_> {
             Field::Set(id) => {
                 let set = self.sets[id.index()].as_mut();
                 let set = set.expect("it is kept in a set");
-                let (row, is_new) = match set.row(self.entity) {
-                    Some(row) => (row, false),
-                    // SAFETY: passed on to the caller.
-                    None => (unsafe { set.push(self.entity) }, true),
-                };
+                // SAFETY: passed on to the caller.
+                let (row, is_new) = unsafe { set.row_or_push(self.entity) };
                 (set.table_mut().column_mut(0), row, is_new)
             }
             Field::Flag(_) => unreachable!("flags have no value to write"),
@@ -1127,7 +1126,10 @@ impl Visitor for Writer<'_> {
     #[inline(always)]
     unsafe fn field<T: Component>(&mut self, value: *mut T) {
         let (field, tick) = (self.fields[self.position], self.tick);
-        if let Field::Flag(id) = field {
+        if Home::of::<T>() == Home::Flag {
+            let Field::Flag(id) = field else {
+                unreachable!("plans go by the same rule");
+            };
             // The value has neither data nor a destructor: it is moved by not
             // looking at it again.
             if !self.table.flags_mut().set(id, self.row, tick) {

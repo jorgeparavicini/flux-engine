@@ -6,7 +6,7 @@ use std::path::Path;
 
 /// From the bottom up. Modules use those of their own layer and below.
 const LAYERS: [&[&str]; 6] = [
-    &["entity", "entity_map", "hash", "tick"],
+    &["entity", "entity_map", "hash", "threads", "tick"],
     &["bundle", "component", "reaction", "relation", "requirement"],
     &["storage"],
     &["structure"],
