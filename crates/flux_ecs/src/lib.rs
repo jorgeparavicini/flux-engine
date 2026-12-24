@@ -60,7 +60,8 @@
 //! | run a system once | [`World::run_system`] |
 //! | group components in a struct | [`derive(Bundle)`](derive@Bundle) |
 //! | save an entity's handle | [`Entity::to_bits`] |
-//! | tell systems that something happened | [`EventWriter`], [`EventReader`]; call [`World::end_frame`] once per frame |
+//! | tell systems that something happened | [`EventWriter`], [`EventReader`]; call [`World::end_frame`] once per frame, or see there about fixed steps |
+//! | notice that a component was removed | [`World::observe`] with [`On<Remove, T>`](Remove); send an event if a system is to act later |
 //! | act at once when something happens | [`World::observe`] with [`On`], [`Signal`]; [`Hooks`] for a component's author |
 //! | process only what changed | [`Changed`], [`Added`], [`MaybeChanged`], [`Ref`] |
 //! | put entities in a hierarchy | [`ChildOf`], [`Sources`], [`propagate`]; [`Relation`] for other links |

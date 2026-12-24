@@ -10,11 +10,6 @@ help: the trait `Resource` is not implemented for `Time`
 3 | struct Time(f32);
   | ^^^^^^^^^^^
   = note: add `#[derive(Resource)]`; a value that is not `Send + Sync` belongs in `NonSendResources` instead
-help: the trait `Resource` is implemented for `flux_ecs::event::Events<E>`
- --> src/event.rs
-  |
-  | impl<E: Send + Sync + 'static> Resource for Events<E> {}
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   = note: required for `Time` to implement `flux_ecs::resource::InWorld`
 
 error[E0277]: `Time` is not a resource
@@ -29,9 +24,4 @@ help: the trait `Resource` is not implemented for `Time`
 3 | struct Time(f32);
   | ^^^^^^^^^^^
   = note: add `#[derive(Resource)]`; a value that is not `Send + Sync` belongs in `NonSendResources` instead
-help: the trait `Resource` is implemented for `flux_ecs::event::Events<E>`
- --> src/event.rs
-  |
-  | impl<E: Send + Sync + 'static> Resource for Events<E> {}
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   = note: required for `Time` to implement `flux_ecs::resource::InWorld`

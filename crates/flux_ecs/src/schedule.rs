@@ -282,9 +282,12 @@ impl Schedule {
     /// # Panics
     ///
     /// If a system or a command panics. What the other systems of its stage
-    /// recorded is applied before the panic goes on. A system whose command
-    /// panicked loses the rest of its commands and does not look back for them;
-    /// what a panicking system wrote stays, though it does look back.
+    /// recorded is applied before the panic goes on.
+    ///
+    /// A system that panicked keeps what it wrote but not its commands, and sees
+    /// the same changes and events next time. One whose command panicked counts as
+    /// having run: the rest of its commands are lost, and it does not see the same
+    /// again.
     ///
     /// Also if the ordering has a cycle or names a system that was not added, or
     /// if parameters of one system conflict.

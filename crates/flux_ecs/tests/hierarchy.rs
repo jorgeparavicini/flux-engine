@@ -267,3 +267,46 @@ fn a_panic_costs_only_what_is_below() {
     assert_eq!((&children, &below), (&expected(2), &expected(3)));
     assert_eq!(after(false), (message, children, below));
 }
+
+/// The same for roots, whether all are visited or only those with news.
+#[test]
+fn a_panic_at_a_root_costs_no_other_tree() {
+    let after = |single_threaded: bool, is_first_run: bool| {
+        let mut world = World::new();
+        let roots: Vec<_> = (0..600).map(|n| world.spawn((Own(n), Path(0)))).collect();
+        let below: Vec<_> = roots
+            .iter()
+            .map(|&root| world.spawn((Own(1), Path(0), ChildOf(root))))
+            .collect();
+        let limit = std::sync::Arc::new(AtomicUsize::new(usize::MAX));
+        let mut schedule = flux_ecs::Schedule::new();
+        schedule.single_threaded(single_threaded);
+        let limit_of_system = limit.clone();
+        schedule.add(flux_ecs::propagate(
+            move |own: &Own| {
+                let limit = limit_of_system.load(Ordering::Relaxed) as u64;
+                assert!(own.0 < limit || own.0 % 100 != 7, "at {}", own.0);
+                Path(own.0)
+            },
+            |parent: &Path, own: &Own| Path(parent.0 + own.0),
+        ));
+        if !is_first_run {
+            schedule.run(&mut world).unwrap();
+        }
+        for &n in &[7_usize, 8, 307, 308] {
+            world.insert(roots[n], Own(1000 + n as u64));
+        }
+        limit.store(1000, Ordering::Relaxed);
+        let run = std::panic::AssertUnwindSafe(|| schedule.run(&mut world));
+        let panic = std::panic::catch_unwind(run).unwrap_err();
+        let message = panic.downcast_ref::<String>().unwrap().clone();
+        let at = |n: usize| world.get::<Path>(below[n]).unwrap().0;
+        (message, [at(7), at(8), at(307), at(308), at(599)])
+    };
+    for single_threaded in [true, false] {
+        let (message, paths) = after(single_threaded, true);
+        assert_eq!((&*message, paths), ("at 1007", [0, 1009, 0, 1309, 600]));
+        let (message, paths) = after(single_threaded, false);
+        assert_eq!((&*message, paths), ("at 1007", [8, 1009, 308, 1309, 600]));
+    }
+}

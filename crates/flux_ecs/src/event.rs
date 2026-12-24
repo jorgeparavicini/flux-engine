@@ -29,6 +29,7 @@ impl<E> Default for Events<E> {
     }
 }
 
+#[diagnostic::do_not_recommend]
 impl<E: Send + Sync + 'static> Resource for Events<E> {}
 
 impl<E> Events<E> {
@@ -54,8 +55,8 @@ impl<E> Events<E> {
 /// Sends events, as a system parameter.
 ///
 /// An event reaches every [`EventReader`] of its type that runs before the
-/// second [`World::end_frame`] after it was sent. Readers added after this
-/// system see it in the same run of the schedule.
+/// second [`World::end_frame`] after it was sent; see there about fixed steps.
+/// Readers added after this system see it in the same run of the schedule.
 ///
 /// ```
 /// use flux_ecs::{EventReader, EventWriter, IntoSystems, Schedule, World};

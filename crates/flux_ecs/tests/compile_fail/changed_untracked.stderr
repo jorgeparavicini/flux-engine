@@ -4,7 +4,7 @@ error[E0277]: changes to this component are not tracked per entity
 6 | fn react(_: Query<&Health, Changed<Health>>) {}
   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `flux_ecs::query::filter::TracksRows` is not implemented for `Untracked`
   |
-  = note: declare it with `#[component(tracked)]`, or use the coarser `MaybeChanged`
+  = note: declare it with `#[component(tracked)]`; the coarser `MaybeChanged` can stand in for `Changed`, and an observer of `On<Add, T>` for `Added`
 help: the following other types implement trait `flux_ecs::query::filter::TracksRows`
  --> src/query/filter.rs
   |

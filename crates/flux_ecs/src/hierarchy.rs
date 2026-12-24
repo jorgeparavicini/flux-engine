@@ -125,7 +125,7 @@ where
         let (mut roots, mut nodes) = values.p1();
         // Brings a root up to date, and returns its children if they have to
         // be visited.
-        let visit = |(entity, local, mut global): (Entity, &Own, Mut<'_, Global>)| {
+        let visit = |entity, local: &Own, mut global: Mut<'_, Global>| {
             // One that had a parent until lately may never have been visited.
             let mark = if children.lost_target(entity) {
                 Mark::News
@@ -143,6 +143,10 @@ where
                 is_new,
             })
         };
+        let panic = FirstPanic::default();
+        let visit = |(entity, local, global): (Entity, &Own, Mut<'_, Global>)| {
+            panic.catch(entity, || visit(entity, local, global))
+        };
         let below: Vec<Below<'_, Global>> = if marks.everything || children.any_lost_target() {
             roots.par_filter_map(ROOTS, visit)
         } else {
@@ -150,26 +154,17 @@ where
             let roots = marked.filter_map(|&entity| roots.get_mut(entity).ok().and_then(visit));
             roots.collect()
         };
-        if below.is_empty() {
-            return;
-        }
         let tree = Tree {
             nodes: nodes.lookup_unchecked(),
             children,
             child: &child,
             marks: &marks,
-            panic: Mutex::default(),
+            panic: &panic,
         };
         // SAFETY: an entity has one parent, so starting from entities without
         // any, each entity below is reached exactly once.
         threads::share(|scope| unsafe { tree.descend(below, scope) });
-        let panic = tree
-            .panic
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, panic)) = panic {
-            resume_unwind(panic);
-        }
+        panic.resume();
     }
 }
 
@@ -237,9 +232,32 @@ struct Tree<'a, 'w, L: Component, G: Component<Writes = Tracked>, F> {
     children: Sources<'w, ChildOf>,
     child: &'a F,
     marks: &'a Marks,
-    /// A panic of `child`, and the entity it was about: the first in the order of
-    /// entities, so that it does not depend on threads.
-    panic: Mutex<Option<(Entity, Box<dyn Any + Send>)>>,
+    panic: &'a FirstPanic,
+}
+
+/// The panic of the lowest entity, whose visit panicked. Whatever is not below
+/// such an entity is brought up to date all the same, so what is left behind does
+/// not depend on threads.
+#[derive(Default)]
+struct FirstPanic(Mutex<Option<(Entity, Box<dyn Any + Send>)>>);
+
+impl FirstPanic {
+    fn catch<T>(&self, entity: Entity, visit: impl FnOnce() -> Option<T>) -> Option<T> {
+        catch_unwind(AssertUnwindSafe(visit)).unwrap_or_else(|panic| {
+            let mut first = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if first.as_ref().is_none_or(|(other, _)| entity < *other) {
+                *first = Some((entity, panic));
+            }
+            None
+        })
+    }
+
+    fn resume(self) {
+        let first = self.0.into_inner().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, panic)) = first {
+            resume_unwind(panic);
+        }
+    }
 }
 
 /// Entities to visit: the children of one parent.
@@ -291,26 +309,13 @@ where
             for &entity in below.siblings {
                 // SAFETY: guaranteed by the caller.
                 let visit = || unsafe { self.visit(entity, &below) };
-                // Whatever is not below the entity is brought up to date all the
-                // same.
-                match catch_unwind(AssertUnwindSafe(visit)) {
-                    Ok(children) => stack.extend(children),
-                    Err(panic) => self.note(entity, panic),
-                }
+                stack.extend(self.panic.catch(entity, visit));
             }
             if let Some(scope) = scope
                 && stack.len() > SPLIT
             {
                 leave_to_others(scope, stack.split_off(stack.len() / 2));
             }
-        }
-    }
-
-    #[cold]
-    fn note(&self, entity: Entity, panic: Box<dyn Any + Send>) {
-        let mut first = self.panic.lock().unwrap_or_else(PoisonError::into_inner);
-        if first.as_ref().is_none_or(|(other, _)| entity < *other) {
-            *first = Some((entity, panic));
         }
     }
 

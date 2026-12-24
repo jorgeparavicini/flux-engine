@@ -537,6 +537,33 @@ impl World {
 
     /// Marks the end of a frame: events sent before the previous call are
     /// dropped, read or not. Call it once per frame.
+    ///
+    /// If some schedules run in fixed steps, call it only after frames in which
+    /// all of them ran. Otherwise events may be gone before the next step gets to
+    /// read them:
+    ///
+    /// ```
+    /// use flux_ecs::{EventReader, EventWriter, ResMut, Resource, Schedule, World};
+    ///
+    /// struct Jump;
+    /// #[derive(Resource, Default)]
+    /// struct Jumps(usize);
+    ///
+    /// let mut world = World::new();
+    /// world.init_resource::<Jumps>();
+    /// let (mut frame, mut step) = (Schedule::new(), Schedule::new());
+    /// frame.add(|mut jumps: EventWriter<Jump>| jumps.send(Jump));
+    /// step.add(|mut jumps: EventReader<Jump>, mut all: ResMut<Jumps>| all.0 += jumps.read().count());
+    /// for number in 1..=9 {
+    ///     frame.run(&mut world).unwrap();
+    ///     // Three frames to a step.
+    ///     if number % 3 == 0 {
+    ///         step.run(&mut world).unwrap();
+    ///         world.end_frame();
+    ///     }
+    /// }
+    /// assert_eq!(world.resource::<Jumps>().unwrap().0, 9);
+    /// ```
     pub fn end_frame(&mut self) {
         for index in 0..self.end_frame.len() {
             self.end_frame[index](self);

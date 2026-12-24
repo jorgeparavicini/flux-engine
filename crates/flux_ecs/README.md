@@ -70,7 +70,8 @@ frame.add(listen);
 for _ in 0..3 {
     world.signal_at(player, Hit(3));
     frame.run(&mut world)?;
-    // Without this, events are kept forever.
+    // Without this, events are kept forever. With fixed steps, only do it after
+    // frames that had one.
     world.end_frame();
 }
 assert_eq!(world.get::<Health>(player).unwrap().0, 1);

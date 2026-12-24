@@ -328,7 +328,7 @@ tick_filter! {
 /// A way of writing that records changes per entity.
 #[diagnostic::on_unimplemented(
     message = "changes to this component are not tracked per entity",
-    note = "declare it with `#[component(tracked)]`, or use the coarser `MaybeChanged`"
+    note = "declare it with `#[component(tracked)]`; the coarser `MaybeChanged` can stand in for `Changed`, and an observer of `On<Add, T>` for `Added`"
 )]
 pub trait TracksRows: Writes {}
 
