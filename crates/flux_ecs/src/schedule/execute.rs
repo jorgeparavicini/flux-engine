@@ -1,5 +1,5 @@
 use super::plan::{Plan, Stage};
-use super::{Around, Mode, Node, ScheduleError, pool};
+use super::{Around, Node, ScheduleError, pool};
 use crate::World;
 use crate::command::Deferred;
 use crate::entity::Lane;
@@ -49,12 +49,12 @@ pub fn run(
     plan: &mut Plan,
     world: &mut World,
     non_send: &NonSendResources,
-    mode: Mode<'_>,
+    around: Option<&Around>,
 ) -> Result<(), ScheduleError> {
     let (mut failures, of_observers) = world.undisturbed(|world| {
         world.collecting_failures(|world| {
             let mut failures = Vec::new();
-            run_stages(nodes, plan, world, non_send, mode, &mut failures);
+            run_stages(nodes, plan, world, non_send, around, &mut failures);
             failures
         })
     });
@@ -71,7 +71,7 @@ fn run_stages(
     plan: &mut Plan,
     world: &mut World,
     non_send: &NonSendResources,
-    mode: Mode<'_>,
+    around: Option<&Around>,
     failures: &mut Vec<SystemError>,
 ) {
     let id = world.id();
@@ -90,7 +90,7 @@ fn run_stages(
             stage,
             nodes,
             progress: &plan.progress,
-            around: mode.around,
+            around,
             mishaps: Mutex::default(),
             first_tick: world.advance(stage.steps.len()),
         };
@@ -105,8 +105,12 @@ fn run_stages(
                     },
                 );
             }
-        } else if stage.is_serial || threads::is_in_pool() || !threads::have_help() {
-            // Waiting for the pool on one of its own threads could starve it.
+        } else if stage.is_serial
+            || !threads::have_help()
+            || (stage.has_pinned && threads::is_in_pool())
+        {
+            // Pinned steps have the calling thread wait for them, which would be
+            // one less in the pool if it is of that.
             for at in 0..stage.steps.len() {
                 // SAFETY: every step once, one after another, on the thread
                 // that owns the non-send values.
@@ -224,6 +228,9 @@ impl Running<'_> {
         mishaps.sort_by_key(|(at, _)| *at);
         let mut panics = mishaps.iter();
         let panicked = panics.any(|(_, mishap)| matches!(mishap, Mishap::Panic(_)));
+        if panicked {
+            self.forget();
+        }
         if self.stage.lanes > 0 {
             self.settle(panicked, world);
         }
@@ -231,6 +238,19 @@ impl Running<'_> {
             match mishap {
                 Mishap::Error(error) => failures.push(error),
                 Mishap::Panic(panic) => resume_unwind(panic),
+            }
+        }
+    }
+
+    /// Has the systems whose commands are about to be discarded look back as far
+    /// again next time, and the conditions, which may have led to those.
+    fn forget(&self) {
+        for step in &self.stage.steps {
+            // SAFETY: the step is over, and each has a node of its own.
+            let node = unsafe { &mut *self.nodes[step.node].get() };
+            let runner = node.system.runner_mut();
+            if node.opens.is_some() || runner.access().commands() > 0 {
+                runner.forget_run(self.first_tick);
             }
         }
     }

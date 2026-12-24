@@ -1,7 +1,9 @@
 //! What happens when components arrive and leave.
 
 use crate::Entity;
+use crate::component::ComponentId;
 use crate::world::DeferredWorld;
+use std::any::TypeId;
 
 /// A moment in the life of a component on an entity.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -129,4 +131,12 @@ impl Reactions {
     pub const fn on_leaving(self) -> bool {
         self.has(Lifecycle::Discard) || self.has(Lifecycle::Remove)
     }
+}
+
+/// What sets off an observer.
+#[doc(hidden)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Trigger {
+    Component(ComponentId, Lifecycle),
+    Signal(TypeId),
 }

@@ -4,7 +4,7 @@ use crate::World;
 use crate::access::SystemAccess;
 use crate::resource::{Resource, ResourceId};
 use crate::system::{ParamError, SystemCx, SystemParam};
-use crate::tick::Tick;
+use crate::tick::Kept;
 use std::collections::VecDeque;
 
 /// The events of type `E` sent lately, oldest first.
@@ -192,10 +192,10 @@ unsafe impl<E: Send + Sync + 'static> SystemParam for EventWriter<'_, E> {
 /// Where an [`EventReader`] is.
 pub struct ReaderState {
     events: ResourceId,
-    next: u64,
-    /// Where the latest run started, and when it was. If that run failed, the
-    /// next one starts there again.
-    started: (u64, Tick),
+    /// The number of the next event to read.
+    next: Kept<u64>,
+    /// How many were gone when the latest run started.
+    missed: u64,
 }
 
 // SAFETY: declares a read of the buffer.
@@ -208,8 +208,8 @@ unsafe impl<E: Send + Sync + 'static> SystemParam for EventReader<'_, '_, E> {
         let next = world.events::<E>().first;
         ReaderState {
             events: init::<E>(world, access, false),
-            next,
-            started: (next, Tick::ZERO),
+            next: Kept::new(next),
+            missed: 0,
         }
     }
 
@@ -220,21 +220,15 @@ unsafe impl<E: Send + Sync + 'static> SystemParam for EventReader<'_, '_, E> {
         // SAFETY: the declared read excludes writers.
         let events = unsafe { cx.world().resources.get::<Events<E>>(state.events) };
         let (events, _) = events.ok_or_else(ParamError::missing::<Events<E>>)?;
-        let (start, tick) = state.started;
         // Within a run, a `ParamSet` may fetch the reader several times.
-        let is_first_fetch = tick != cx.run.this;
-        if is_first_fetch && tick > cx.run.last {
-            state.next = start;
-        }
-        let missed = events.first.saturating_sub(state.next);
-        state.next += missed;
-        if is_first_fetch {
-            state.started = (state.next, cx.run.this);
+        if state.next.begin(cx.run) {
+            state.missed = events.first.saturating_sub(state.next.value);
+            state.next.value += state.missed;
         }
         Ok(EventReader {
             events,
-            next: &mut state.next,
-            missed,
+            next: &mut state.next.value,
+            missed: state.missed,
         })
     }
 }

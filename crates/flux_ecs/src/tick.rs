@@ -26,6 +26,38 @@ pub struct Run {
     pub this: Tick,
 }
 
+/// How far something a system reads by itself has got: the next event, say, or
+/// when it last looked. If a run fails, the next one starts where that one did.
+pub struct Kept<T> {
+    pub value: T,
+    /// The value the latest run started with, and when that was.
+    started: (T, Tick),
+}
+
+impl<T: Copy> Kept<T> {
+    pub const fn new(value: T) -> Self {
+        Self {
+            value,
+            started: (value, Tick::ZERO),
+        }
+    }
+
+    /// Call this whenever a run comes to use the value. Returns whether it is
+    /// the first time in this run.
+    pub fn begin(&mut self, run: Run) -> bool {
+        let (value, tick) = self.started;
+        if tick == run.this {
+            return false;
+        }
+        // A system only remembers runs that did not fail.
+        if tick > run.last {
+            self.value = value;
+        }
+        self.started = (self.value, run.this);
+        true
+    }
+}
+
 /// A tick that several threads may use at once. Nothing else hangs on when they
 /// see each other's writes, so relaxed operations are enough.
 #[derive(Debug, Default)]
@@ -292,6 +324,12 @@ impl<'w, T> Mut<'w, T> {
             **self = value;
         }
         differs
+    }
+
+    /// Records a change without making one, for values that change in ways that
+    /// are not seen, such as behind a lock.
+    pub fn set_changed(&mut self) {
+        self.stamp.set();
     }
 
     /// Mutable access that records nothing.

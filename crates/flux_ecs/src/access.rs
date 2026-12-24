@@ -1,7 +1,7 @@
 //! What a system may touch, and when two of them may not run together.
 
 use crate::component::{ComponentId, Components, Home};
-use crate::observer::Trigger;
+use crate::reaction::Trigger;
 use crate::resource::{ResourceId, Resources};
 
 /// A set of small integers.

@@ -6,9 +6,8 @@ use crate::hash::FastMap;
 use crate::query::{Changed, ChangedAtBest, EvenDisabled, Or, Query, QueryLookup, With, Without};
 use crate::relation::ChildOf;
 use crate::system::{IntoSystem, Local, ParamSet, Sources};
-use crate::threads;
+use crate::threads::{self, Scope};
 use crate::tick::Mut;
-use rayon_core::Scope;
 
 type Roots<'w, 's, L, G> =
     Query<'w, 's, (Entity, &'static L, &'static mut G), (Without<ChildOf>, EvenDisabled)>;
@@ -75,23 +74,32 @@ const FEW: usize = 8;
 /// Entities that are [`Disabled`](crate::Disabled) are kept up to date, too.
 ///
 /// ```
-/// use flux_ecs::{ChildOf, Component, Schedule, World, propagate};
+/// use flux_ecs::{
+///     ChildOf, Component, IntoSystems, Query, Schedule, SystemSet, World, propagate,
+/// };
 ///
 /// #[derive(Component)]
 /// struct Offset(f32);
 /// #[derive(Component, Clone, Debug, PartialEq)]
 /// #[component(tracked)]
 /// struct Position(f32);
+/// #[derive(Debug, PartialEq)]
+/// struct Positions;
+/// impl SystemSet for Positions {}
+///
+/// fn aim(_: Query<&Position>) {}
 ///
 /// let mut world = World::new();
 /// let ship = world.spawn((Offset(10.0), Position(0.0)));
 /// let turret = world.spawn((Offset(2.0), Position(0.0), ChildOf(ship)));
 ///
 /// let mut schedule = Schedule::new();
-/// schedule.add(propagate(
+/// let update = propagate(
 ///     |own: &Offset| Position(own.0),
 ///     |parent: &Position, own: &Offset| Position(parent.0 + own.0),
-/// ));
+/// );
+/// // The system has no name to use with `after`, but a set has.
+/// schedule.add((update.in_set(Positions), aim.after(Positions)));
 /// schedule.run(&mut world).unwrap();
 /// assert_eq!(world.get(turret), Some(&Position(12.0)));
 /// ```

@@ -17,12 +17,12 @@ pub use filter::{
 pub use iter::QueryIter;
 pub use lookup::QueryLookup;
 pub use shape::Shape;
-pub use state::{PreparedQuery, QueryState, prepare};
+pub use state::{PreparedQuery, prepare};
 pub use term::{Row, TableView, Term};
 
 use crate::Entity;
-use crate::World;
 use crate::storage::Table;
+use crate::structure::Structure;
 use crate::tick::Run;
 use iter::{Plans, Spans};
 use std::fmt;
@@ -33,8 +33,8 @@ use std::ptr::NonNull;
 /// The entities that have certain components, and access to those.
 ///
 /// `D` says what to fetch, `F` which entities to leave out. As a system
-/// parameter it is ready to use; with a [`World`] at hand, make one from a
-/// [`QueryState`].
+/// parameter it is ready to use; with a [`World`](crate::World) at hand, make
+/// one from a [`QueryState`](crate::QueryState).
 ///
 /// ```
 /// use flux_ecs::{Component, Query, With, World};
@@ -63,7 +63,7 @@ use std::ptr::NonNull;
 /// can reach the player's position, and one writes it. `Without<Player>` on
 /// the first settles it.
 pub struct Query<'w, 's, D: QueryData, F: QueryFilter = ()> {
-    world: &'w World,
+    structure: &'w Structure,
     /// Borrowed for `'s`. As a plain reference, it would make rustc answer
     /// every mistake in `D` or `F` with "not well-formed" and no reason.
     prepared: NonNull<PreparedQuery<D, F>>,
@@ -126,9 +126,13 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///
     /// While the query is in use, nothing conflicts with the access that was
     /// declared when it was prepared.
-    const unsafe fn new(world: &'w World, prepared: &'s PreparedQuery<D, F>, run: Run) -> Self {
+    const unsafe fn new(
+        structure: &'w Structure,
+        prepared: &'s PreparedQuery<D, F>,
+        run: Run,
+    ) -> Self {
         Self {
-            world,
+            structure,
             prepared: NonNull::from_ref(prepared),
             run,
             _prepared: PhantomData,
@@ -155,7 +159,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
 
     const fn read_only(&self) -> Query<'_, 's, D::ReadOnly, F> {
         Query {
-            world: self.world,
+            structure: self.structure,
             prepared: self.prepared,
             run: self.run,
             _prepared: PhantomData,
@@ -236,7 +240,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     where
         'w: 'a,
     {
-        let Some(at) = self.world.structure.entities.location(entity) else {
+        let Some(at) = self.structure.entities.location(entity) else {
             return Err(QueryError::NoSuchEntity(entity));
         };
         let Some(&Some(plans)) = self.prepared().by_table.get(at.table.index()) else {
@@ -245,7 +249,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         // SAFETY: the plans belong to this table, which holds the row; the
         // caller excludes aliasing.
         unsafe {
-            let columns = self.bind(plans, self.world.structure.tables.get(at.table));
+            let columns = self.bind(plans, self.structure.tables.get(at.table));
             columns.get(entity, at.row as usize)
         }
     }
@@ -424,7 +428,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         'w: 'a,
     {
         let view = TableView {
-            structure: &self.world.structure,
+            structure: self.structure,
             table,
             run: self.run,
         };

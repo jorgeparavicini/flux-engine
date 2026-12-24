@@ -257,6 +257,13 @@ impl<'w, 's> Commands<'w, 's> {
         self.queue.push(|world| world.signal(signal));
     }
 
+    /// Adds an observer; see [`World::observe`].
+    pub fn observe<M, Out: SystemOutput, S: IntoSystem<M, Out> + Send>(&mut self, observer: S) {
+        self.queue.push(|world| {
+            world.observe(observer);
+        });
+    }
+
     /// Removes an observer; see [`World::unobserve`].
     pub fn unobserve(&mut self, observer: ObserverId) {
         self.queue.push(move |world| {

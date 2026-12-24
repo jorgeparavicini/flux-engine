@@ -28,6 +28,8 @@ pub struct Stage {
     pub is_exclusive: bool,
     /// Whether every step has to wait for the previous one.
     pub is_serial: bool,
+    /// Whether some step has to run on the thread that runs the schedule.
+    pub has_pinned: bool,
 }
 
 pub struct Step {
@@ -57,18 +59,7 @@ impl Plan {
     pub fn new(schedule: &Schedule, world: &World) -> Self {
         let nodes = &schedule.nodes;
         let (explicit, gates) = explicit_order(schedule);
-        let (settled, waves) = settled_order(schedule, &gates, &explicit);
-        let inherited = inherited_order(schedule, &gates, &explicit, &settled);
-        let mut constraints = settled;
-        for &(first, condition) in &inherited {
-            constraints[first].push(condition);
-        }
-        let mut order = sort(schedule, &gates, &constraints, &waves);
-        // Nobody wants to know what the conditions of an empty set say.
-        order.retain(|&node| {
-            let answer = nodes[node].opens.as_ref();
-            answer.is_none_or(|answer| gates.iter().any(|gates| has(gates, answer)))
-        });
+        let (order, inherited) = final_order(schedule, &gates, &explicit);
         // Those left out have no place, and nobody asks for it.
         let mut position = vec![usize::MAX; nodes.len()];
         for (at, &node) in order.iter().enumerate() {
@@ -142,6 +133,7 @@ impl Plan {
                 .is_none_or(|previous| stage.steps[previous].followers.last() == Some(&offset));
             stage.is_serial &= follows_previous;
             stage.is_exclusive |= access(at).is_exclusive();
+            stage.has_pinned |= access(at).uses_non_send();
             stage.steps.push(Step {
                 node,
                 followers: Vec::new(),
@@ -197,6 +189,7 @@ impl Stage {
             lanes: 0,
             is_exclusive: false,
             is_serial: true,
+            has_pinned: false,
         }
     }
 }
@@ -385,6 +378,29 @@ fn has(gates: &Gates, answer: &Arc<AtomicBool>) -> bool {
     gates.iter().any(|gate| Arc::ptr_eq(gate, answer))
 }
 
+/// All nodes that anybody needs in the order they take effect in, and what
+/// conditions [inherited](inherited_order).
+fn final_order(
+    schedule: &Schedule,
+    gates: &[Gates],
+    explicit: &[Vec<usize>],
+) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let nodes = &schedule.nodes;
+    let (settled, waves) = settled_order(schedule, gates, explicit);
+    let inherited = inherited_order(schedule, gates, explicit, &settled);
+    let mut constraints = settled;
+    for &(first, condition) in &inherited {
+        constraints[first].push(condition);
+    }
+    let mut order = sort(schedule, gates, &constraints, &waves);
+    // Nobody wants to know what the conditions of an empty set say.
+    order.retain(|&node| {
+        let answer = nodes[node].opens.as_ref();
+        answer.is_none_or(|answer| gates.iter().any(|gates| has(gates, answer)))
+    });
+    (order, inherited)
+}
+
 /// The explicit constraints, and which goes first of two systems to which that
 /// matters. No condition may change that, so it is settled before there is
 /// anything to [inherit](inherited_order). Also returns the wave of each node.
@@ -400,8 +416,25 @@ fn settled_order(
     let mut order = sort(schedule, gates, explicit, &vec![0; nodes.len()]);
     order.retain(|node| !is_condition(node));
     let mut after = explicit.to_vec();
+    // Systems move together with their conditions, so those count as part of
+    // them.
+    let parts: Vec<Vec<usize>> = (0..nodes.len())
+        .map(|node| {
+            let guards = |other: &usize| {
+                let answer = nodes[*other].opens.as_ref();
+                *other == node || answer.is_some_and(|answer| has(&gates[node], answer))
+            };
+            (0..nodes.len()).filter(guards).collect()
+        })
+        .collect();
+    let conflict = |earlier: usize, later: usize| {
+        let mut parts = parts[earlier]
+            .iter()
+            .flat_map(|&one| parts[later].iter().map(move |&other| (one, other)));
+        parts.any(|(one, other)| access(one).rules_out(access(other)).is_some())
+    };
     for (earlier, later) in pairs(&order) {
-        if access(earlier).rules_out(access(later)).is_some() {
+        if conflict(earlier, later) {
             after[earlier].push(later);
         }
     }
@@ -413,6 +446,23 @@ fn settled_order(
         // Whoever is later may see what the commands of the other did.
         if access(earlier).commands() > 0 || access(later).commands() > 0 {
             after[earlier].push(later);
+        }
+    }
+    // A condition belongs right before the first system it guards.
+    for (condition, node) in nodes.iter().enumerate() {
+        let Some(answer) = &node.opens else { continue };
+        let Some(place) = order.iter().position(|&node| has(&gates[node], answer)) else {
+            continue;
+        };
+        for (at, &system) in order.iter().enumerate() {
+            if access(condition).rules_out(access(system)).is_none() {
+                continue;
+            }
+            if at < place {
+                after[system].push(condition);
+            } else {
+                after[condition].push(system);
+            }
         }
     }
     (after, waves)
@@ -531,13 +581,37 @@ fn sort(schedule: &Schedule, gates: &[Gates], after: &[Vec<usize>], waves: &[usi
             }
         }
     }
-    let stuck: Vec<&str> = (0..nodes.len())
-        .filter(|&node| waits_for[node] > 0)
-        .map(|node| nodes[node].system.runner().name())
-        .collect();
-    assert!(
-        stuck.is_empty(),
-        "these systems are ordered in a cycle, or after one: {stuck:?}"
-    );
+    if let Some(stuck) = (0..nodes.len()).find(|&node| waits_for[node] > 0) {
+        let names = cycle_before(stuck, after, &waits_for).into_iter();
+        let names: Vec<_> = names
+            .map(|node| nodes[node].system.runner().name())
+            .collect();
+        panic!(
+            "these systems are ordered in a cycle: {}",
+            names.join(" -> ")
+        );
+    }
     order
+}
+
+/// A cycle that `node` is part of or comes after, first node repeated. All nodes
+/// that still wait for something are.
+fn cycle_before(node: usize, after: &[Vec<usize>], waits_for: &[usize]) -> Vec<usize> {
+    let before = |node: usize| {
+        let mut stuck = (0..after.len()).filter(|&other| waits_for[other] > 0);
+        let first = stuck.find(|&other| after[other].contains(&node));
+        first.expect("it waits for something")
+    };
+    let mut path = vec![node];
+    loop {
+        let next = before(*path.last().expect("it starts with one"));
+        path.push(next);
+        if let Some(start) = path.iter().position(|&node| node == next)
+            && start + 1 < path.len()
+        {
+            path.drain(..start);
+            path.reverse();
+            return path;
+        }
+    }
 }

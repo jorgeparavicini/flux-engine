@@ -2,8 +2,8 @@
 
 use crate::Entity;
 use crate::access::SystemAccess;
-use crate::component::{Component, ComponentId};
-use crate::reaction::Lifecycle;
+use crate::component::Component;
+use crate::reaction::{Lifecycle, Trigger};
 use crate::system::{ParamError, SystemCx, SystemParam};
 use crate::world::{ObserverId, World};
 use std::any::{Any, TypeId};
@@ -73,14 +73,6 @@ macro_rules! moments {
     };
 }
 moments!(Add Insert Discard Remove);
-
-/// What sets off an observer.
-#[doc(hidden)]
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-pub enum Trigger {
-    Component(ComponentId, Lifecycle),
-    Signal(TypeId),
-}
 
 /// What an observer is told about the occasion.
 #[derive(Copy, Clone)]

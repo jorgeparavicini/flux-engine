@@ -96,7 +96,7 @@ impl<'w> Trail<'w> {
         columns: &mut Option<Columns<'w, D, F>>,
     ) -> Option<(usize, Driver)> {
         debug_assert!(Columns::<D, F>::SELECTS_ROWS, "see `Term::sets`");
-        let structure = &query.world.structure;
+        let structure = query.structure;
         for row in self.rows.by_ref() {
             let entity = self.set.table().entities()[row];
             let at = structure.entities.location(entity);
@@ -123,7 +123,7 @@ impl<'w> Trail<'w> {
 
 impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
     pub fn new(query: Query<'w, 's, D, F>) -> Self {
-        let structure = &query.world.structure;
+        let structure = query.structure;
         let sets = query
             .prepared()
             .sets
@@ -159,7 +159,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
     )]
     #[inline(always)]
     pub(super) fn next(&mut self) -> Option<Range<usize>> {
-        let structure = &self.query.world.structure;
+        let structure = self.query.structure;
         let (columns, rows) = match &mut self.source {
             Source::Tables {
                 next_table,
@@ -220,7 +220,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
         if is_picky || D::SELECTS_BLOCKS || F::SELECTS_BLOCKS {
             return None;
         }
-        let tables = &self.query.world.structure.tables;
+        let tables = &self.query.structure.tables;
         Some(match &self.source {
             Source::Tables {
                 next_table,
@@ -256,7 +256,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                 .map(|rows| part(Source::Set(Trail::new(set, rows))))
                 .collect();
         }
-        let tables = &self.query.world.structure.tables;
+        let tables = &self.query.structure.tables;
         let matched = self.query.prepared().matched.iter().enumerate();
         matched
             .flat_map(|(position, &(table, _))| {

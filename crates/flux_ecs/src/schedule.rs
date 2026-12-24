@@ -10,9 +10,9 @@ pub use config::{IntoSystems, SystemSet, Systems};
 use crate::World;
 use crate::condition::IntoCondition;
 use crate::resource::NonSendResources;
+use crate::structure::WorldId;
 use crate::system::{System, SystemError, SystemRunner};
 use crate::threads;
-use crate::world::WorldId;
 use config::Label;
 use plan::Plan;
 use std::fmt;
@@ -58,8 +58,9 @@ use std::sync::atomic::AtomicBool;
 /// ```
 ///
 /// Do not count on seeing, or not seeing, the commands of a system that nothing
-/// orders: that is the same in every run, but any other system may change it. One
-/// that needs what another inserts or spawns must say so.
+/// orders, nor on whose apply first: that is the same in every run, but any other
+/// system may change it. One that needs what another inserts or spawns must say
+/// so, and so must two that insert the same.
 #[derive(Default)]
 pub struct Schedule {
     nodes: Vec<Node>,
@@ -74,12 +75,6 @@ pub struct Schedule {
     world: Option<WorldId>,
     single_threaded: bool,
     around: Option<Box<Around>>,
-}
-
-/// How to run a schedule.
-#[derive(Copy, Clone)]
-struct Mode<'a> {
-    around: Option<&'a Around>,
 }
 
 /// Runs a system, whose name it is told, by calling the function.
@@ -307,10 +302,8 @@ impl Schedule {
     ) -> Result<(), ScheduleError> {
         self.prepare(world);
         let plan = self.plan.as_mut().expect("just prepared");
-        let mode = Mode {
-            around: self.around.as_deref(),
-        };
-        let mut run = || execute::run(&mut self.nodes, plan, world, non_send, mode);
+        let around = self.around.as_deref();
+        let mut run = || execute::run(&mut self.nodes, plan, world, non_send, around);
         if self.single_threaded {
             threads::alone(run)
         } else {

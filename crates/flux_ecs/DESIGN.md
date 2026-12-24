@@ -26,7 +26,9 @@ Each uses only itself and those before it:
 | types | `component`, `requirement`, `bundle`, `relation`, `reaction` |
 | storage | `storage`: columns, tables, flags, sparse sets, and when what is in them changed |
 | structure | `structure`: every change to what entities have |
-| world | `world`, `resource`, `event`, `command`, `query`, `access`, `system`, `observer` |
+| resources | `resource`, `access`: what is not on entities, and who may touch what |
+| query | `query` |
+| world | `world`, `event`, `command`, `system`, `observer` |
 | on top | `schedule`, `hierarchy`, `condition` |
 
 The signature of a hook names the world, which is the one exception.
@@ -175,10 +177,11 @@ and everything below it. If much changed, it visits everything without asking.
 
 Systems are sorted by their explicit constraints, and otherwise by when they
 were added. Of two systems that conflict, the earlier in this sequence goes
-first. Then those that have to wait for fewer rounds of commands move ahead of
-the others, past anything they do not conflict with. So the systems of plugins
-that know nothing of each other share stages, although one plugin was added after
-the other. The plan is a list of *stages*, with commands applied between them:
+first. Then those that have to wait for fewer rounds of commands, the *waves*,
+move ahead of the others, past anything they do not conflict with. In this a
+system and its conditions are one. So the systems of plugins that know nothing of
+each other share stages, although one plugin was added after the other. The plan
+is a list of *stages*, with commands applied between them:
 
 - a system is in a later stage than every system with commands that it goes
   after, whether told to or because of a conflict, so it sees what they did;

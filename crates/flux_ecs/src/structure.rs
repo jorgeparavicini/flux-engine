@@ -20,10 +20,25 @@ use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Tells worlds apart, so that nothing prepared for one is used on another.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct WorldId(u64);
+
+/// Every one is new.
+impl Default for WorldId {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 /// Every entity of a world and every component value.
 #[derive(Default)]
 pub struct Structure {
+    /// The world this belongs to.
+    pub(crate) world: WorldId,
     pub(crate) components: Components,
     pub(crate) entities: Entities,
     pub(crate) tables: Tables,

@@ -5,14 +5,14 @@ use std::fs;
 use std::path::Path;
 
 /// From the bottom up. Modules use those of their own layer and below.
-const LAYERS: [&[&str]; 6] = [
+const LAYERS: [&[&str]; 8] = [
     &["entity", "entity_map", "hash", "threads", "tick"],
     &["bundle", "component", "reaction", "relation", "requirement"],
     &["storage"],
     &["structure"],
-    &[
-        "access", "command", "event", "observer", "query", "resource", "system", "world",
-    ],
+    &["access", "resource"],
+    &["query"],
+    &["command", "event", "observer", "system", "world"],
     &["condition", "hierarchy", "schedule"],
 ];
 
@@ -67,6 +67,19 @@ fn modules_only_use_their_own_layer_and_those_below() {
                 );
             }
         }
+    }
+    let named = |file: &str| {
+        let text = fs::read_to_string(source.join(file)).unwrap();
+        text.contains("rayon_core")
+    };
+    assert!(named("threads.rs"));
+    for file in [
+        "hierarchy.rs",
+        "query/par.rs",
+        "schedule/execute.rs",
+        "schedule/pool.rs",
+    ] {
+        assert!(!named(file), "{file} goes past `threads`");
     }
     let modules = fs::read_dir(&source).unwrap().map(|file| file.unwrap());
     for file in modules.filter(|file| file.path().is_file()) {

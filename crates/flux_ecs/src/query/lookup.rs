@@ -10,7 +10,7 @@ pub struct QueryLookup<'w, D: QueryData, F: QueryFilter = ()> {
 
 impl<'w, D: QueryData, F: QueryFilter> QueryLookup<'w, D, F> {
     pub(super) fn new(query: &Query<'w, '_, D, F>) -> Self {
-        let structure = &query.world.structure;
+        let structure = query.structure;
         let tables = structure.tables.iter_from(0);
         Self {
             entities: &structure.entities,

@@ -24,7 +24,7 @@ use crate::event::EventReader;
 use crate::query::{Query, QueryFilter};
 use crate::resource::{Res, Resource};
 use crate::system::{BoxError, Host, IntoSystem, ParamError, System, Then};
-use crate::tick::{Run, Tick};
+use crate::tick::{Kept, Run, Tick};
 use std::any::type_name;
 use std::marker::PhantomData;
 
@@ -89,6 +89,31 @@ pub fn resource_changed<T: Resource>(resource: Option<Res<'_, T>>) -> bool {
     resource.is_some_and(|resource| resource.is_changed())
 }
 
+/// Whether the resource exists and equals `value`, for states and modes.
+///
+/// ```
+/// use flux_ecs::{IntoSystems, Resource, Schedule, World, condition::resource_equals};
+///
+/// #[derive(Resource, PartialEq)]
+/// enum Screen {
+///     Menu,
+///     Game,
+/// }
+///
+/// fn play() {}
+///
+/// let mut world = World::new();
+/// world.insert_resource(Screen::Menu);
+/// let mut schedule = Schedule::new();
+/// schedule.add(play.run_if(resource_equals(Screen::Game)));
+/// schedule.run(&mut world).unwrap();
+/// ```
+pub fn resource_equals<T: Resource + PartialEq>(
+    value: T,
+) -> impl Fn(Option<Res<'_, T>>) -> bool + Send + Sync + 'static {
+    move |resource| resource.is_some_and(|resource| *resource == value)
+}
+
 /// Whether any entity passes the filter.
 #[must_use]
 pub fn any_with<F: QueryFilter>(query: Query<'_, '_, Entity, F>) -> bool {
@@ -150,14 +175,15 @@ struct Either<A, B> {
 /// asked, as it may fail when others do not.
 struct Asked<S> {
     condition: S,
-    last: Tick,
+    /// When it last answered.
+    last: Kept<Tick>,
 }
 
 impl<S: System<Out = bool>> Asked<S> {
     const fn new(condition: S) -> Self {
         Self {
             condition,
-            last: Tick::ZERO,
+            last: Kept::new(Tick::ZERO),
         }
     }
 
@@ -170,7 +196,7 @@ impl<S: System<Out = bool>> Asked<S> {
             self.condition.name()
         );
         access.merge(&own);
-        self.last = Tick::ZERO;
+        self.last = Kept::new(Tick::ZERO);
     }
 
     /// The answer, or the error that says that the condition cannot be asked.
@@ -182,18 +208,19 @@ impl<S: System<Out = bool>> Asked<S> {
     unsafe fn ask(
         &mut self,
         host: Host<'_>,
-        now: Tick,
+        run: Run,
         first_lane: Lane,
         deferred: &mut [Deferred],
     ) -> Result<Result<bool, BoxError>, BoxError> {
+        self.last.begin(run);
         let run = Run {
-            last: self.last,
-            this: now,
+            last: self.last.value,
+            this: run.this,
         };
         // SAFETY: passed on from the caller.
         match unsafe { self.condition.run(host, run, first_lane, deferred) } {
             Ok(answer) => {
-                self.last = now;
+                self.last.value = run.this;
                 Ok(Ok(answer))
             }
             Err(error) if ParamError::is_benign(&error) => Ok(Err(error)),
@@ -224,9 +251,9 @@ unsafe impl<A: System<Out = bool>, B: System<Out = bool>> System for Either<A, B
         deferred: &mut [Deferred],
     ) -> Result<bool, BoxError> {
         // SAFETY: passed on from the caller.
-        let first = unsafe { self.first.ask(host, run.this, first_lane, deferred) };
+        let first = unsafe { self.first.ask(host, run, first_lane, deferred) };
         // SAFETY: as above.
-        let second = unsafe { self.second.ask(host, run.this, first_lane, deferred) };
+        let second = unsafe { self.second.ask(host, run, first_lane, deferred) };
         if matches!(first, Ok(Ok(true))) || matches!(second, Ok(Ok(true))) {
             return Ok(true);
         }

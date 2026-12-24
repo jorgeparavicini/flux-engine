@@ -6,12 +6,11 @@ use crate::access::{QueryAccess, SystemAccess};
 use crate::command::{Commands, Deferred};
 use crate::component::ComponentId;
 use crate::entity::{Entity, Lane};
-use crate::query::{
-    PreparedQuery, Query, QueryData, QueryFilter, QueryState, SingleError, prepare,
-};
+use crate::query::{PreparedQuery, Query, QueryData, QueryFilter, SingleError, prepare};
 use crate::relation::{Links, Relation};
 use crate::resource::{Resource, ResourceId};
-use crate::tick::{Mut, Ref, Run, Stamp, Tick};
+use crate::tick::{Kept, Mut, Ref, Run, Stamp, Tick};
+use crate::world::QueryState;
 use std::any::type_name;
 use std::cell::UnsafeCell;
 use std::fmt;
@@ -55,6 +54,20 @@ pub unsafe trait SystemParam: Sized {
         state: &'s mut Self::State,
         cx: &SystemCx<'w, 's>,
     ) -> Result<Self::Item<'w, 's>, ParamError>;
+
+    /// Finds out whether [`fetch`](Self::fetch) would fail, without fetching.
+    ///
+    /// # Errors
+    ///
+    /// Those of `fetch`.
+    ///
+    /// # Safety
+    ///
+    /// As for `fetch`.
+    #[doc(hidden)]
+    unsafe fn check(_state: &mut Self::State, _cx: &SystemCx<'_, '_>) -> Result<(), ParamError> {
+        Ok(())
+    }
 }
 
 /// What parameters are fetched from.
@@ -93,6 +106,17 @@ impl ParamError {
         Self {
             message: format!(
                 "`{}` does not exist; was it inserted, and by a system this one is ordered after?",
+                type_name::<T>()
+            ),
+            is_benign: false,
+        }
+    }
+
+    fn missing_non_send<T>() -> Self {
+        Self {
+            message: format!(
+                "`{}` is not among the non-send values; put it in a `NonSendResources`, and pass \
+                 that to `Schedule::run_with` or `World::run_system_with`",
                 type_name::<T>()
             ),
             is_benign: false,
@@ -139,7 +163,7 @@ unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Query<'_, '_, D, F> {
 
     fn init(world: &mut World, access: &mut SystemAccess) -> Self::State {
         let mut query = QueryAccess::default();
-        let state = prepare::<D, F>(world, &mut query);
+        let state = prepare::<D, F>(&mut world.structure, &mut query);
         access.add_query(query);
         state
     }
@@ -149,7 +173,7 @@ unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Query<'_, '_, D, F> {
         cx: &SystemCx<'w, 's>,
     ) -> Result<Query<'w, 's, D, F>, ParamError> {
         // SAFETY: the access was declared.
-        Ok(unsafe { state.query(cx.world(), cx.run) })
+        Ok(unsafe { state.query(&cx.world().structure, cx.run) })
     }
 }
 
@@ -207,6 +231,20 @@ impl<D: QueryData, F: QueryFilter> DerefMut for Single<'_, D, F> {
     }
 }
 
+/// Finds out whether there is a single match, which marks nothing as changed.
+///
+/// # Safety
+///
+/// As for [`SystemParam::fetch`].
+unsafe fn check_single<D: QueryData, F: QueryFilter>(
+    state: &mut PreparedQuery<D, F>,
+    cx: &SystemCx<'_, '_>,
+) -> Result<(), SingleError> {
+    // SAFETY: the access was declared.
+    let query: Query<'_, '_, D, F> = unsafe { state.query(&cx.world().structure, cx.run) };
+    query.single().map(drop)
+}
+
 /// # Safety
 ///
 /// As for [`SystemParam::fetch`].
@@ -214,10 +252,10 @@ unsafe fn fetch_single<'w, D: QueryData, F: QueryFilter>(
     state: &mut PreparedQuery<D, F>,
     cx: &SystemCx<'w, '_>,
 ) -> Result<Single<'w, D, F>, SingleError> {
+    // SAFETY: passed on from the caller.
+    unsafe { check_single::<D, F>(state, cx) }?;
     // SAFETY: the access was declared.
-    let query: Query<'w, '_, D, F> = unsafe { state.query(cx.world(), cx.run) };
-    // Looked at first, so that a failure marks nothing as changed.
-    query.single()?;
+    let query: Query<'w, '_, D, F> = unsafe { state.query(&cx.world().structure, cx.run) };
     let item = query.into_iter_mut().next().expect("just matched");
     Ok(Single {
         item,
@@ -242,6 +280,12 @@ unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Single<'_, D, F> {
         let single = unsafe { fetch_single(state, cx) };
         single.map_err(ParamError::unmatched::<Self>)
     }
+
+    unsafe fn check(state: &mut Self::State, cx: &SystemCx<'_, '_>) -> Result<(), ParamError> {
+        // SAFETY: passed on from the caller.
+        let single = unsafe { check_single::<D, F>(state, cx) };
+        single.map_err(ParamError::unmatched::<Self>)
+    }
 }
 
 // SAFETY: declares what the query declares.
@@ -264,11 +308,19 @@ unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Option<Single<'_, D, F
             Err(error @ SingleError::SeveralMatches) => Err(ParamError::unmatched::<Self>(error)),
         }
     }
+
+    unsafe fn check(state: &mut Self::State, cx: &SystemCx<'_, '_>) -> Result<(), ParamError> {
+        // SAFETY: passed on from the caller.
+        match unsafe { check_single::<D, F>(state, cx) } {
+            Ok(()) | Err(SingleError::NoMatch) => Ok(()),
+            Err(error @ SingleError::SeveralMatches) => Err(ParamError::unmatched::<Self>(error)),
+        }
+    }
 }
 
 /// Implements a resource parameter, and `Option` of it.
 macro_rules! resource_param {
-    ($name:ident, $bound:path, $declare:ident, $write:expr, |$state:ident, $cx:ident| $fetch:expr) => {
+    ($name:ident, $bound:path, $declare:ident, $write:expr, $missing:ident, |$state:ident, $cx:ident| $fetch:expr) => {
         // SAFETY: declares the use of `T`.
         unsafe impl<T: $bound> SystemParam for $name<'_, T> {
             type State = ResourceId;
@@ -284,7 +336,15 @@ macro_rules! resource_param {
             ) -> Result<$name<'w, T>, ParamError> {
                 // SAFETY: passed on from the caller.
                 let value: Option<$name<'w, T>> = unsafe { <Option<Self>>::fetch(state, cx) }?;
-                value.ok_or_else(ParamError::missing::<T>)
+                value.ok_or_else(ParamError::$missing::<T>)
+            }
+
+            unsafe fn check(
+                state: &mut ResourceId,
+                cx: &SystemCx<'_, '_>,
+            ) -> Result<(), ParamError> {
+                // SAFETY: passed on from the caller. To fetch it leaves no trace.
+                unsafe { <Self as SystemParam>::fetch(state, cx) }.map(drop)
             }
         }
 
@@ -309,13 +369,13 @@ macro_rules! resource_param {
     };
 }
 
-resource_param!(Ref, Resource, add_resource, false, |id, cx| {
+resource_param!(Ref, Resource, add_resource, false, missing, |id, cx| {
     // SAFETY: the declared read excludes writers.
     let found = unsafe { cx.world().resources.get::<T>(id) };
     found.map(|(value, ticks)| Ref::new(value, ticks.by_ref(), cx.run))
 });
 
-resource_param!(Mut, Resource, add_resource, true, |id, cx| {
+resource_param!(Mut, Resource, add_resource, true, missing, |id, cx| {
     // SAFETY: the declared write excludes every other use.
     let found = unsafe { cx.world().resources.get_mut::<T>(id) };
     found.map(|(value, ticks)| Mut::new(value, Stamp::of_resource(ticks, cx.run)))
@@ -355,21 +415,35 @@ impl<T> DerefMut for NonSendMut<'_, T> {
 pub trait Any: 'static {}
 impl<T: 'static> Any for T {}
 
-resource_param!(NonSend, Any, add_non_send, false, |_id, cx| {
-    // SAFETY: the declared read excludes writers.
-    cx.host
-        .non_send
-        .and_then(|values| unsafe { values.get_unchecked::<T>() })
-        .map(NonSend)
-});
+resource_param!(
+    NonSend,
+    Any,
+    add_non_send,
+    false,
+    missing_non_send,
+    |_id, cx| {
+        // SAFETY: the declared read excludes writers.
+        cx.host
+            .non_send
+            .and_then(|values| unsafe { values.get_unchecked::<T>() })
+            .map(NonSend)
+    }
+);
 
-resource_param!(NonSendMut, Any, add_non_send, true, |_id, cx| {
-    // SAFETY: the declared write excludes every other use.
-    cx.host
-        .non_send
-        .and_then(|values| unsafe { values.get_mut_unchecked::<T>() })
-        .map(NonSendMut)
-});
+resource_param!(
+    NonSendMut,
+    Any,
+    add_non_send,
+    true,
+    missing_non_send,
+    |_id, cx| {
+        // SAFETY: the declared write excludes every other use.
+        cx.host
+            .non_send
+            .and_then(|values| unsafe { values.get_mut_unchecked::<T>() })
+            .map(NonSendMut)
+    }
+);
 
 // SAFETY: touches nothing but its own queue, and entities' ids, which do not
 // change while systems run.
@@ -572,12 +646,10 @@ unsafe impl SystemParam for &mut World {
     }
 }
 
-/// A [`QueryState`] that a system keeps.
+/// A [`QueryState`] that a system keeps, and when that last ran.
 pub struct KeptQuery<D: QueryData, F: QueryFilter> {
     query: QueryState<D, F>,
-    /// Where the latest run looked back to, and when it was. If that run
-    /// failed, the next one looks back as far.
-    started: (Tick, Tick),
+    last: Kept<Tick>,
 }
 
 // SAFETY: touches only its own state. Using that takes a world.
@@ -590,22 +662,17 @@ unsafe impl<D: QueryData + 'static, F: QueryFilter + 'static> SystemParam
     fn init(world: &mut World, _access: &mut SystemAccess) -> Self::State {
         KeptQuery {
             query: QueryState::new(world),
-            started: (Tick::ZERO, Tick::ZERO),
+            last: Kept::new(Tick::ZERO),
         }
     }
 
     unsafe fn fetch<'s>(
-        KeptQuery { query, started }: &'s mut Self::State,
+        KeptQuery { query, last }: &'s mut Self::State,
         cx: &SystemCx<'_, 's>,
     ) -> Result<&'s mut QueryState<D, F>, ParamError> {
-        let (last, tick) = *started;
-        // Within a run, a `ParamSet` may fetch it several times.
-        if tick != cx.run.this {
-            if tick > cx.run.last {
-                query.rewind(last);
-            }
-            *started = (query.last(), cx.run.this);
-        }
+        last.value = query.last();
+        last.begin(cx.run);
+        query.rewind(last.value);
         Ok(query)
     }
 }
@@ -629,6 +696,15 @@ macro_rules! tuple_param {
             ) -> Result<Self::Item<'w, 's>, ParamError> {
                 // SAFETY: passed on from the caller.
                 Ok(($(unsafe { $p::fetch(&mut state.$i, cx) }?,)*))
+            }
+
+            unsafe fn check(
+                state: &mut Self::State,
+                cx: &SystemCx<'_, '_>,
+            ) -> Result<(), ParamError> {
+                // SAFETY: passed on from the caller.
+                $(unsafe { $p::check(&mut state.$i, cx) }?;)*
+                Ok(())
             }
         }
     };
@@ -688,7 +764,18 @@ macro_rules! param_set {
                 state: &'s mut Self::State,
                 cx: &SystemCx<'w, 's>,
             ) -> Result<Self::Item<'w, 's>, ParamError> {
+                // SAFETY: passed on from the caller.
+                unsafe { Self::check(state, cx) }?;
                 Ok(ParamSet { state, cx: SystemCx { ..*cx } })
+            }
+
+            unsafe fn check(
+                state: &mut Self::State,
+                cx: &SystemCx<'_, '_>,
+            ) -> Result<(), ParamError> {
+                // SAFETY: passed on from the caller, one after the other.
+                $(unsafe { $p::check(&mut state.$i, cx) }?;)*
+                Ok(())
             }
         }
 
@@ -698,7 +785,9 @@ macro_rules! param_set {
                 ///
                 /// # Panics
                 ///
-                /// If it is not available, such as a missing resource.
+                /// If it was there when the system started and no longer is: a
+                /// [`Single`] that stopped matching because of what the system
+                /// wrote through another parameter.
                 pub fn $method(&mut self) -> $p::Item<'_, '_> {
                     // SAFETY: the item borrows the set mutably, so no other
                     // element is in use.

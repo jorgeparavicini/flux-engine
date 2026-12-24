@@ -14,7 +14,7 @@ pub fn derive(input: DeriveInput) -> syn::Result<TokenStream> {
             param
         })
         .collect();
-    let positions = (0..params.len()).map(syn::Index::from);
+    let positions: Vec<_> = (0..params.len()).map(syn::Index::from).collect();
 
     let mut impl_generics = input.generics.clone();
     impl_generics.params = impl_generics
@@ -51,6 +51,15 @@ pub fn derive(input: DeriveInput) -> syn::Result<TokenStream> {
                         <#params as ::flux_ecs::SystemParam>::fetch(&mut state.#positions, cx)
                     }?,)*
                 })
+            }
+
+            unsafe fn check(
+                state: &mut Self::State,
+                cx: &::flux_ecs::__private::SystemCx<'_, '_>,
+            ) -> ::core::result::Result<(), ::flux_ecs::__private::ParamError> {
+                // SAFETY: passed on from the caller.
+                #(unsafe { <#params as ::flux_ecs::SystemParam>::check(&mut state.#positions, cx) }?;)*
+                ::core::result::Result::Ok(())
             }
         }
     })

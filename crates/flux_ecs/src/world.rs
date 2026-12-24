@@ -2,9 +2,11 @@
 //! them with exclusive access.
 
 mod deferred;
+mod query_state;
 mod reactions;
 
 pub use deferred::DeferredWorld;
+pub use query_state::QueryState;
 pub use reactions::{ObserverId, WORLD_REPLACED};
 
 use reactions::{Observers, UnderWay};
@@ -14,26 +16,14 @@ use crate::component::{Component, ComponentId, ComponentRef, WritesInPlace};
 use crate::entity::{Entity, Ties};
 use crate::event::Events;
 use crate::hash::FastSet;
-use crate::query::{QueryData, QueryFilter, QueryState};
+use crate::query::{QueryData, QueryFilter};
 use crate::relation::{OnTargetDespawn, Relation};
 use crate::resource::{Resource, Resources};
 use crate::storage::Place;
-use crate::structure::Structure;
+use crate::structure::{Structure, WorldId};
 use crate::tick::{Mut, Run, Stamp, Tick};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Tells worlds apart, so that nothing prepared for one is used on another.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct WorldId(u64);
-
-impl WorldId {
-    fn next() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
-    }
-}
 
 /// Entities with their components, and resources.
 ///
@@ -56,7 +46,6 @@ impl WorldId {
 /// }
 /// ```
 pub struct World {
-    id: WorldId,
     observers: Observers,
     /// Where commands wait to be applied.
     under_way: UnderWay,
@@ -89,7 +78,6 @@ impl World {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            id: WorldId::next(),
             observers: Observers::default(),
             under_way: UnderWay::default(),
             tick: Tick::ZERO.after(1),
@@ -100,7 +88,7 @@ impl World {
     }
 
     pub(crate) const fn id(&self) -> WorldId {
-        self.id
+        self.structure.world
     }
 
     /// Creates an entity with the bundle's components.
@@ -457,6 +445,14 @@ impl World {
     /// Stores the world's `T`, and returns the one it replaces.
     pub fn insert_resource<T: Resource>(&mut self, value: T) -> Option<T> {
         self.resources.insert(value, self.tick)
+    }
+
+    /// Stores a default `T` unless there is a `T` already, for plugins that must
+    /// not overwrite what the program has set.
+    pub fn init_resource<T: Resource + Default>(&mut self) {
+        if self.resource::<T>().is_none() {
+            self.insert_resource(T::default());
+        }
     }
 
     /// Removes the world's `T` and returns it.

@@ -2,7 +2,7 @@
 //!
 //! Random schedules run for real, on the pool and on one thread. The oracle
 //! below replays them the simplest way possible: one system after another, in
-//! an order derived from the documentation rather than from the planner.
+//! the order that DESIGN.md describes, worked out without looking at the planner.
 
 use flux_ecs::{
     BoxError, Commands, Component, Entity, IntoSystems, Query, QueryState, ResMut, Resource,
@@ -199,10 +199,10 @@ fn add(schedule: &mut Schedule, n: usize, plan: &Plan, reports: &Reports) {
     let asked = Reports::clone(&reports);
     let answer = condition.is_none_or(|condition| condition.answer);
     let (fails_later, answer_later) = plan.second_run[n];
-    let ask = move |entities: Query<&SpawnedBy>| {
+    let ask = move |entities: Query<&SpawnedBy>, cell: flux_ecs::Res<Cell<0>>| {
         let mut notes = asked.lock().unwrap();
         notes.reports[SYSTEMS + n] = Some(Report {
-            read: Vec::new(),
+            read: cell.0.clone(),
             seen: seen(&entities),
         });
         if notes.is_second_run {
@@ -348,7 +348,15 @@ fn sequence(plan: &Plan) -> Vec<usize> {
             let is_exclusive = [first, second]
                 .iter()
                 .any(|system| system.reach == Reach::World);
-            if is_exclusive || conflict(first, second) {
+            // So does what their conditions read.
+            let is_watched = |watcher: &Behaviour, writer: &Behaviour| {
+                watcher.condition.is_some() && cells(writer).is_some_and(|(cell, _)| cell == 0)
+            };
+            if is_exclusive
+                || conflict(first, second)
+                || is_watched(first, second)
+                || is_watched(second, first)
+            {
                 order.push((earlier, later));
             }
         }
@@ -393,6 +401,17 @@ fn check(plan: &Plan, reports: &[Option<Report>], left: &BTreeSet<usize>) {
     // comes later than the system.
     for (n, report) in reports[SYSTEMS..].iter().enumerate() {
         let Some(report) = report else { continue };
+        if plan.order.is_empty() {
+            // It counts as added right before its system, and goes after those
+            // that write what it reads and were added before.
+            let writers = (0..n)
+                .filter(|&w| ran[w] && cells(&plan.systems[w]).is_some_and(|(cell, _)| cell == 0));
+            assert_eq!(
+                report.read,
+                writers.collect::<Vec<_>>(),
+                "what condition {n} read"
+            );
+        }
         for spawner in (0..SYSTEMS).filter(|&s| plan.systems[s].spawns()) {
             let took_effect = ran[spawner] && plan.systems[spawner].takes_effect();
             let sees = report.seen.contains(&spawner);

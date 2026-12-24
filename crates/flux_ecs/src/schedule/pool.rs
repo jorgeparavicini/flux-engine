@@ -3,7 +3,7 @@
 use super::execute::Running;
 use crate::World;
 use crate::resource::NonSendResources;
-use rayon_core::Scope;
+use crate::threads::{self, Scope};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Sender, channel};
 
@@ -34,8 +34,8 @@ pub fn run(running: &Running<'_>, world: &World, non_send: &NonSendResources) {
     }
     let stage = Pooled { running, world };
     let ready = (0..steps.len()).filter(|&at| steps[at].waits_for == 0);
-    rayon_core::in_place_scope(|scope| {
-        if !steps.iter().any(|step| step.is_pinned) {
+    threads::scope(|scope| {
+        if !running.stage.has_pinned {
             if let Some(first) = stage.hand_out(ready, scope, &None) {
                 stage.run_from(first, scope, &None);
             }

@@ -139,8 +139,8 @@ pub use hierarchy::propagate;
 pub use observer::{Add, Discard, Insert, Observable, On, Remove, Signal};
 pub use query::{
     Added, Changed, ChangedAtBest, Contiguous, Disabled, EvenDisabled, Has, MaybeChanged, Or,
-    Query, QueryData, QueryError, QueryFilter, QueryIter, QueryLookup, QueryState,
-    ReadOnlyQueryData, SingleError, With, Without,
+    Query, QueryData, QueryError, QueryFilter, QueryIter, QueryLookup, ReadOnlyQueryData,
+    SingleError, With, Without,
 };
 pub use reaction::{Hook, Hooks, Lifecycle};
 pub use relation::{ChildOf, OnTargetDespawn, Relation};
@@ -152,7 +152,7 @@ pub use system::{
     SystemParam,
 };
 pub use tick::{Mut, Ref};
-pub use world::{DeferredWorld, ObserverId, World};
+pub use world::{DeferredWorld, ObserverId, QueryState, World};
 
 /// What the derives expand to; not for direct use.
 #[doc(hidden)]

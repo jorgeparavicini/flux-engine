@@ -1,7 +1,7 @@
-//! When to share work with the threads of the pool. Nobody else asks it for help
-//! with the parts of one piece of work.
+//! When and how to share work with the threads of the pool, which nobody else
+//! deals with.
 
-use rayon_core::Scope;
+pub use rayon_core::Scope;
 use std::cell::Cell;
 
 thread_local! {
@@ -45,11 +45,16 @@ pub fn join<A: Send, B: Send>(
     }
 }
 
-/// Runs `work` with a scope to leave some of it to others, or with `None` if
-/// there is no help. Returns once all of it is done.
+/// Runs `work` with a scope to leave some of it to others. Returns once all of
+/// it is done.
+pub fn scope<'scope>(work: impl FnOnce(&Scope<'scope>)) {
+    rayon_core::in_place_scope(work);
+}
+
+/// [`scope`], or `None` in place of it if there is no help.
 pub fn share<'scope>(work: impl FnOnce(Option<&Scope<'scope>>)) {
     if have_help() {
-        rayon_core::in_place_scope(|scope| work(Some(scope)));
+        scope(|scope| work(Some(scope)));
     } else {
         work(None);
     }

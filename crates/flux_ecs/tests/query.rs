@@ -252,6 +252,17 @@ fn a_query_refuses_another_world() {
     let mut other = World::new();
     assert!(catch_unwind(AssertUnwindSafe(|| state.on(&mut other).count())).is_err());
     assert_eq!(state.on(&mut first).count(), 1);
+
+    // Nor does it note down when that was, by a clock that is ahead.
+    let mut changed = first.query_filtered::<&A, MaybeChanged<A>>();
+    assert_eq!(changed.on(&mut first).count(), 1);
+    let mut any = other.query::<&A>();
+    for _ in 0..100 {
+        any.on(&mut other);
+    }
+    assert!(catch_unwind(AssertUnwindSafe(|| changed.on(&mut other).count())).is_err());
+    first.spawn(A(2));
+    assert_eq!(changed.on(&mut first).count(), 2);
 }
 
 #[test]

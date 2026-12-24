@@ -104,6 +104,8 @@ fn sets_can_be_ordered_before_they_have_members() {
 
 #[test]
 fn faulty_schedules_are_explained() {
+    fn upstream() {}
+    fn downstream() {}
     fn aliasing(_: Query<&mut A>, _: Query<&A, With<B>>) {}
     fn writes(_: ResMut<Counter>) -> bool {
         true
@@ -115,6 +117,13 @@ fn faulty_schedules_are_explained() {
         let _ = schedule((one.after(two), two.after(one))).run(&mut world);
     });
     assert!(cycle.contains("cycle") && cycle.contains("one"), "{cycle}");
+    let cycle = panic_message(|| {
+        let looped = (one.after(two), two.after(one).after(upstream));
+        let mut schedule = schedule((downstream.after(two), looped, upstream));
+        let _ = schedule.run(&mut World::new());
+    });
+    assert!(!cycle.contains("stream"), "{cycle}");
+    assert_eq!(cycle.matches(" -> ").count(), 2, "{cycle}");
     let missing = panic_message(|| {
         let _ = schedule(one.after(two)).run(&mut world);
     });
@@ -1713,4 +1722,184 @@ fn a_single_threaded_schedule_keeps_to_its_thread() {
     schedule.single_threaded(true);
     schedule.run(&mut world).unwrap();
     assert!(world.query::<&A>().on(&mut world).iter().all(|a| a.0 == 1));
+}
+
+/// A condition is a system, too: a writer that was added after it does not
+/// overtake it, although it could run in an earlier stage.
+#[test]
+fn a_writer_added_later_does_not_overtake_a_condition() {
+    #[derive(Resource)]
+    struct Armed(bool);
+    fn prepare(mut commands: Commands) {
+        commands.spawn(A(0));
+    }
+    fn fire(mut shots: ResMut<Counter>) {
+        shots.0 += 1;
+    }
+    fn is_armed(armed: Res<Armed>) -> bool {
+        armed.0
+    }
+    fn disarm(mut armed: ResMut<Armed>) {
+        armed.0 = false;
+    }
+    for single_threaded in [true, false] {
+        let mut world = World::new();
+        world.insert_resource(Counter(0));
+        world.insert_resource(Armed(true));
+        let mut schedule = schedule((prepare, fire.after(prepare).run_if(is_armed), disarm));
+        schedule.single_threaded(single_threaded);
+        schedule.run(&mut world).unwrap();
+        schedule.run(&mut world).unwrap();
+        assert_eq!(world.resource(), Some(&Counter(1)));
+    }
+}
+
+/// If a system panics, the commands of its whole stage are discarded. Whoever
+/// recorded them gets to see the same again.
+#[test]
+fn whoever_loses_commands_to_a_panic_can_record_them_again() {
+    #[derive(Component)]
+    #[component(tracked)]
+    struct Order;
+    fn serve(orders: Query<Entity, Changed<Order>>, mut commands: Commands) {
+        for _ in &orders {
+            commands.spawn(A(1));
+        }
+    }
+    fn answer(mut pings: EventReader<u8>, mut commands: Commands) {
+        for _ in pings.read() {
+            commands.spawn(A(2));
+        }
+    }
+    fn greet(mut commands: Commands) {
+        commands.spawn(A(3));
+    }
+    fn stumble(mut runs: Local<u32>) {
+        *runs += 1;
+        assert!(*runs != 1, "stumbled");
+    }
+    for single_threaded in [true, false] {
+        let mut world = World::new();
+        world.spawn(Order);
+        world.send_event(1_u8);
+        let guarded = greet.run_if(condition::or(condition::on_event::<u8>, || false));
+        let mut schedule = schedule((serve, answer, guarded, stumble));
+        schedule.single_threaded(single_threaded);
+        catch_unwind(AssertUnwindSafe(|| schedule.run(&mut world))).unwrap_err();
+        assert_eq!(world.len(), 1);
+        for _ in 0..2 {
+            schedule.run(&mut world).unwrap();
+            let mut served: Vec<_> = world
+                .query::<&A>()
+                .on(&mut world)
+                .iter()
+                .map(|a| a.0)
+                .collect();
+            served.sort_unstable();
+            assert_eq!(served, [1, 2, 3], "neither lost nor repeated");
+        }
+    }
+}
+
+#[test]
+fn a_param_set_can_ask_for_missed_events_twice() {
+    fn read(mut set: ParamSet<(EventReader<u8>, Res<Counter>)>, mut runs: Local<u32>) {
+        *runs += 1;
+        let expected = u64::from(*runs == 2);
+        assert_eq!(set.p0().missed(), expected);
+        assert_eq!(set.p0().missed(), expected);
+    }
+    let mut world = World::new();
+    world.insert_resource(Counter(0));
+    let mut schedule = schedule(read);
+    schedule.run(&mut world).unwrap();
+    world.send_event(1_u8);
+    world.end_frame();
+    world.end_frame();
+    schedule.run(&mut world).unwrap();
+    schedule.run(&mut world).unwrap();
+}
+
+#[test]
+fn a_param_set_is_not_there_if_a_part_of_it_is_not() {
+    type Camera<'w> = Single<'w, &'static mut A, With<Tag>>;
+    fn follow(mut set: ParamSet<(Camera, Query<&A>)>, mut runs: ResMut<Counter>) {
+        let nearest = set.p1().iter().map(|a| a.0).min().unwrap();
+        set.p0().0 = nearest;
+        runs.0 += 1;
+    }
+    fn needs(_: ParamSet<(Res<Counter>, ResMut<Counter>)>) {}
+    let mut world = World::new();
+    let error = world.run_system(needs).unwrap_err().to_string();
+    assert!(
+        error.contains("needs") && error.contains("Counter"),
+        "{error}"
+    );
+    world.insert_resource(Counter(0));
+    let mut schedule = schedule(follow);
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.resource(), Some(&Counter(0)), "it was skipped");
+    world.spawn((A(5), Tag));
+    world.spawn(A(3));
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.resource(), Some(&Counter(1)));
+}
+
+#[test]
+fn a_missing_non_send_value_is_told_from_a_missing_resource() {
+    fn draw(_: NonSend<Window>) {}
+    struct Window;
+    let error = World::new().run_system(draw).unwrap_err().to_string();
+    assert!(error.contains("NonSendResources"), "{error}");
+}
+
+/// Waiting on a thread of the pool does not take it away from the pool.
+#[test]
+fn a_schedule_on_the_pool_uses_the_pool() {
+    if cfg!(miri) {
+        // Rayon breaks the aliasing rules with more than one thread.
+        return;
+    }
+    let pool = rayon_core::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    let both = std::sync::Barrier::new(2);
+    let both: &'static std::sync::Barrier = Box::leak(Box::new(both));
+    let meet = move || {
+        both.wait();
+    };
+    pool.install(|| {
+        schedule((meet, move || meet()))
+            .run(&mut World::new())
+            .unwrap();
+    });
+}
+
+#[test]
+fn small_helpers_do_what_they_say() {
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Level(u32);
+    let mut world = World::new();
+    world.init_resource::<Level>();
+    world.resource_mut::<Level>().unwrap().0 = 3;
+    world.init_resource::<Level>();
+    assert_eq!(world.resource(), Some(&Level(3)));
+    let is = |world: &mut World, level| {
+        world
+            .run_system(condition::resource_equals(Level(level)))
+            .unwrap()
+    };
+    assert!(is(&mut world, 3) && !is(&mut world, 4));
+
+    world.insert_resource(Counter(0));
+    let mut schedule = Schedule::new();
+    schedule.add(
+        (|mut runs: ResMut<Counter>| runs.0 += 1).run_if(condition::resource_changed::<Level>),
+    );
+    schedule.run(&mut world).unwrap();
+    schedule.run(&mut world).unwrap();
+    world.resource_mut::<Level>().unwrap().set_changed();
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.resource(), Some(&Counter(2)));
 }

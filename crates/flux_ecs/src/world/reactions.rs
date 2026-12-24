@@ -1,16 +1,17 @@
 //! Calling hooks and observers, and applying what they recorded.
 
-use super::{DeferredWorld, World, WorldId};
+use super::{DeferredWorld, World};
 use crate::Entity;
 use crate::bundle::BundleId;
 use crate::command::{CommandQueue, Deferred};
 use crate::component::ComponentId;
 use crate::entity::{Lane, Ties};
 use crate::hash::FastMap;
-use crate::observer::{Cause, Signal, Trigger};
-use crate::reaction::Lifecycle;
+use crate::observer::{Cause, Signal};
+use crate::reaction::{Lifecycle, Trigger};
 use crate::relation::OnTargetDespawn;
 use crate::structure::Positions;
+use crate::structure::WorldId;
 use crate::system::{Host, IntoSystem, SystemError, SystemOutput, SystemRunner, fallible};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
