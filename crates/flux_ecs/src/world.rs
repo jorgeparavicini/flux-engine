@@ -1,6 +1,7 @@
 //! The world: entities, components and resources, and what may be done to
 //! them with exclusive access.
 
+mod attempts;
 mod deferred;
 mod query_state;
 mod reactions;
@@ -9,6 +10,7 @@ pub use deferred::DeferredWorld;
 pub use query_state::QueryState;
 pub use reactions::{ObserverId, WORLD_REPLACED};
 
+use attempts::Attempts;
 use reactions::{Observers, UnderWay};
 
 use crate::bundle::{Bundle, BundleId};
@@ -153,17 +155,22 @@ impl World {
     /// [`Relation::ON_TARGET_DESPAWN`] says, sources first.
     ///
     /// Returns false if it was dead already.
+    ///
+    /// If a hook or an observer panics, or a value when it is dropped, all that is
+    /// to be destroyed is, before the panic goes on.
     pub fn despawn(&mut self, entity: Entity) -> bool {
         let Some((location, ties)) = self.structure.entities.whereabouts(entity) else {
             return false;
         };
         if self.structure.may_react_to_despawn(location, ties) {
             self.reacting(|world| {
+                let mut attempts = Attempts::new();
                 if ties.intersects(Ties::TARGET) {
-                    world.despawn_with_sources(entity);
+                    world.despawn_with_sources(entity, &mut attempts);
                 } else {
-                    world.despawn_one(entity);
+                    world.despawn_one(entity, &mut attempts);
                 }
+                attempts.finish();
             });
         } else {
             self.structure.despawn(entity);
@@ -171,7 +178,7 @@ impl World {
         true
     }
 
-    fn despawn_with_sources(&mut self, entity: Entity) {
+    fn despawn_with_sources(&mut self, entity: Entity, attempts: &mut Attempts) {
         // Depth first, noting each entity once all its sources are.
         let mut doomed = Vec::new();
         let mut seen = FastSet::default();
@@ -199,22 +206,29 @@ impl World {
         // Even those of entities that are about to die, which would outlive
         // their target otherwise.
         for (source, relation) in unlinked {
-            self.remove_component(source, relation);
+            let structure = &mut self.structure;
+            let bundle = structure
+                .bundles
+                .register_single(relation, &structure.components);
+            attempts.attempt(|| self.leaving(source, bundle, true));
+            attempts.attempt(|| {
+                self.structure.remove(source, bundle, self.tick);
+            });
         }
         for entity in doomed {
-            self.despawn_one(entity);
+            self.despawn_one(entity, attempts);
         }
     }
 
-    fn despawn_one(&mut self, entity: Entity) {
+    fn despawn_one(&mut self, entity: Entity, attempts: &mut Attempts) {
         for id in self.structure.reacting_to_despawn(entity) {
-            self.notify_leaving(id, entity, true);
+            attempts.attempt(|| self.notify_leaving(id, entity, true));
         }
         let is_observed = self.structure.entities.ties(entity);
         let is_observed = is_observed.intersects(Ties::OBSERVED);
         let observers = is_observed.then(|| self.forget_observers_of(entity));
-        self.structure.despawn(entity);
-        drop(observers);
+        attempts.attempt(|| self.structure.despawn(entity));
+        attempts.attempt(|| drop(observers));
     }
 
     /// Destroys all entities there are now, as [`despawn`](Self::despawn) does.
@@ -222,9 +236,13 @@ impl World {
     pub fn despawn_all(&mut self) {
         let entities: Vec<Entity> = self.entities().collect();
         self.reacting(|world| {
+            let mut attempts = Attempts::new();
             for entity in entities {
-                world.despawn(entity);
+                attempts.attempt(|| {
+                    world.despawn(entity);
+                });
             }
+            attempts.finish();
         });
     }
 
@@ -534,9 +552,9 @@ impl World {
     /// Marks the end of a frame: events sent before the previous call are
     /// dropped, read or not. Call it once per frame.
     ///
-    /// If some schedules run in fixed steps, call it only after frames in which
-    /// all of them ran. Otherwise events may be gone before the next step gets to
-    /// read them:
+    /// If some schedules run in fixed steps, call it only once each of them has run
+    /// since the previous call. Otherwise events may be gone before the next step
+    /// gets to read them:
     ///
     /// ```
     /// use flux_ecs::{EventReader, EventWriter, ResMut, Resource, Schedule, World};

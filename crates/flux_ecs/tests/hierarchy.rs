@@ -310,3 +310,59 @@ fn a_panic_at_a_root_costs_no_other_tree() {
         assert_eq!((&*message, paths), ("at 1007", [8, 1009, 308, 1309, 600]));
     }
 }
+
+#[test]
+fn a_hierarchy_can_be_walked_both_ways() {
+    fn check(parts: flux_ecs::Sources<ChildOf>, all: flux_ecs::Query<(Entity, Option<&ChildOf>)>) {
+        let parent = |entity: Entity| all.get(entity).unwrap().1.map(|parent| parent.0);
+        for (entity, _) in &all {
+            let above: Vec<Entity> = parts.above(entity).collect();
+            let mut expected = Vec::new();
+            let mut next = parent(entity);
+            while let Some(up) = next.filter(|up| *up != entity && !expected.contains(up)) {
+                expected.push(up);
+                next = parent(up);
+            }
+            assert_eq!(above, expected);
+
+            let below: Vec<Entity> = parts.below(entity).collect();
+            for (at, &part) in below.iter().enumerate() {
+                let up = parent(part).unwrap();
+                assert!(up == entity || below[..at].contains(&up), "too early");
+                assert!(!below[..at].contains(&part), "twice");
+            }
+            let count = all
+                .iter()
+                .filter(|(part, _)| *part != entity && parts.above(*part).any(|up| up == entity));
+            assert_eq!(below.len(), count.count());
+        }
+    }
+    let mut world = World::new();
+    let root = world.spawn(());
+    let mut last = root;
+    for n in 0..20 {
+        let next = world.spawn(ChildOf(last));
+        world.spawn(ChildOf(next));
+        if n % 3 != 0 {
+            last = next;
+        }
+    }
+    // A cycle, with something hanging off it.
+    let a = world.spawn(());
+    let b = world.spawn(ChildOf(a));
+    let c = world.spawn(ChildOf(b));
+    world.insert(a, ChildOf(c));
+    world.spawn(ChildOf(b));
+    world.run_system(check).unwrap();
+
+    // The handle of a dead entity finds nothing, whoever has its slot now.
+    let old = world.spawn(ChildOf(root));
+    world.despawn(old);
+    let new = world.spawn(ChildOf(root));
+    world
+        .run_system(move |parts: flux_ecs::Sources<ChildOf>| {
+            assert_eq!(parts.above(old).count(), 0);
+            assert_eq!(parts.above(new).collect::<Vec<_>>(), [root]);
+        })
+        .unwrap();
+}

@@ -115,6 +115,14 @@ impl Links {
         self.sources.get(&target).map_or(&[], Vec::as_slice)
     }
 
+    /// Where `source` points, if it does.
+    pub fn target(&self, source: Entity) -> Option<Entity> {
+        let (target, position) = self.by_source.get(source.index()).target?;
+        // The slot may belong to another entity by now.
+        let is_listed = self.sources(target).get(position as usize) == Some(&source);
+        is_listed.then_some(target)
+    }
+
     pub const fn last_unlinked(&self) -> Tick {
         self.last_unlinked
     }

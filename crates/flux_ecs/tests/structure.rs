@@ -1155,6 +1155,7 @@ fn a_hook_may_replace_what_was_just_inserted() {
 /// Cleaning up after a panic goes on past the next, and tells about the first.
 #[test]
 fn a_second_panic_leaves_nobody_behind() {
+    static BUILT: Mutex<Vec<Entity>> = Mutex::new(Vec::new());
     #[derive(Component)]
     #[component(on_remove = protest)]
     struct Guarded;
@@ -1164,19 +1165,84 @@ fn a_second_panic_leaves_nobody_behind() {
     fn build(mut late: Commands, mut early: Commands) {
         early.queue(|_| panic!("first"));
         let parent = early.spawn(Health(1)).id();
-        early.spawn(Health(2));
-        late.spawn((Guarded, ChildOf(parent)));
+        let sibling = early.spawn(Health(2)).id();
+        let child = late.spawn((Guarded, ChildOf(parent))).id();
+        BUILT.lock().unwrap().extend([parent, sibling, child]);
     }
     let mut world = World::new();
     let run = AssertUnwindSafe(|| world.run_system(build).unwrap());
     let panic = catch_unwind(run).unwrap_err();
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"first"));
-    let known: Vec<Entity> = world.entities().collect();
-    let hidden = |index: u64| {
-        let entity = Entity::from_bits((1 << 32) | index).unwrap();
-        world.is_alive(entity) && !known.contains(&entity)
+    let built = BUILT.lock().unwrap().clone();
+    assert_eq!(built.len(), 3);
+    for &entity in &built {
+        assert!(!world.is_alive(entity), "{entity:?} is left");
+    }
+    assert!(world.is_empty());
+}
+
+/// Whatever is to be destroyed is, although hooks, observers and destructors
+/// panic on the way.
+#[test]
+fn despawning_goes_through_with_it() {
+    #[derive(Component)]
+    #[component(on_remove = protest)]
+    struct Guarded;
+    fn protest(_: &mut DeferredWorld<'_>, entities: &[Entity]) {
+        panic!("hook of {:?}", entities[0]);
+    }
+    #[derive(Component)]
+    struct Explosive;
+    impl Drop for Explosive {
+        fn drop(&mut self) {
+            assert!(std::thread::panicking(), "destructor");
+        }
+    }
+    #[derive(Component)]
+    #[component(relation, on_remove = protest)]
+    struct Likes(Entity);
+    let build = |world: &mut World| {
+        let root = world.spawn(Health(1));
+        let first = world.spawn((Guarded, ChildOf(root)));
+        let second = world.spawn((Explosive, ChildOf(root)));
+        let below = world.spawn((Guarded, ChildOf(second)));
+        let friend = world.spawn((Health(2), Likes(root)));
+        world.observe_at(first, |on: On<Remove, Guarded>| {
+            assert!(on.entities().is_empty(), "observer");
+        });
+        ([root, first, second, below], friend)
     };
-    assert!(!(0..64).any(hidden), "alive, but nowhere");
+    let mut world = World::new();
+    let (doomed, friend) = build(&mut world);
+    catch_unwind(AssertUnwindSafe(|| world.despawn(doomed[0]))).unwrap_err();
+    assert!(doomed.iter().all(|&entity| !world.is_alive(entity)));
+    assert_eq!(world.entities().collect::<Vec<_>>(), [friend]);
+    assert!(!world.has::<Likes>(friend) && world.sources::<Likes>(doomed[0]).is_empty());
+    // And everything still works.
+    build(&mut world);
+    catch_unwind(AssertUnwindSafe(|| world.despawn_all())).unwrap_err();
+    assert!(world.is_empty());
+    let root = world.spawn(Health(1));
+    let child = world.spawn(ChildOf(root));
+    assert!(world.despawn(root) && !world.is_alive(child));
+}
+
+#[test]
+fn an_immutable_component_is_only_replaced() {
+    #[derive(Component, PartialEq, Debug)]
+    #[component(immutable, on_insert = count, on_discard = count)]
+    struct Key(u32);
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Calls(u32);
+    fn count(world: &mut DeferredWorld<'_>, _: &[Entity]) {
+        world.resource_mut::<Calls>().unwrap().0 += 1;
+    }
+    let mut world = World::new();
+    world.insert_resource(Calls::default());
+    let entity = world.spawn(Key(1));
+    world.insert(entity, Key(2));
+    assert_eq!(world.get(entity), Some(&Key(2)));
+    assert_eq!(world.resource(), Some(&Calls(3)));
 }
 
 #[test]

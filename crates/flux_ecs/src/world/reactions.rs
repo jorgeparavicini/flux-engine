@@ -1,5 +1,6 @@
 //! Calling hooks and observers, and applying what they recorded.
 
+use super::attempts::Attempts;
 use super::{DeferredWorld, World};
 use crate::Entity;
 use crate::bundle::BundleId;
@@ -306,6 +307,10 @@ impl World {
     /// If something panics, with the first panic. That costs only the system
     /// whose command it was the rest of its commands.
     pub(crate) fn settle(&mut self, systems: &mut [(&mut [Deferred], bool)]) -> thread::Result<()> {
+        let mut all = systems.iter().flat_map(|(deferred, _)| deferred.iter());
+        if all.all(|deferred| deferred.reserved == 0 && deferred.queue.is_empty()) {
+            return Ok(());
+        }
         let (mut taken, mut failed) = (Vec::new(), Vec::new());
         // What of the reserved entities each system took.
         let mut shares = Vec::with_capacity(systems.len());
@@ -324,12 +329,12 @@ impl World {
         }
         let reserved = self.structure.adopt_reserved(&taken, failed);
 
-        let mut result = Ok(());
+        let mut attempts = Attempts::new();
         let id = self.id();
         for ((deferred, succeeded), share) in systems.iter_mut().zip(shares) {
             // Whatever was meant for another world is as good as failed.
             let applies = *succeeded && self.id() == id;
-            let settled = catch_unwind(AssertUnwindSafe(|| {
+            attempts.attempt(|| {
                 if applies {
                     self.reacting(|world| {
                         world.under_way.spawned.extend_from_slice(&reserved[share]);
@@ -342,10 +347,9 @@ impl World {
                     let queues = deferred.iter_mut().map(|deferred| &mut deferred.queue);
                     drop(queues.map(std::mem::take).collect::<Vec<_>>());
                 }
-            }));
-            result = result.and(settled);
+            });
         }
-        result
+        attempts.result()
     }
 
     /// Runs `run`, which runs systems, as if nothing else was under way: what

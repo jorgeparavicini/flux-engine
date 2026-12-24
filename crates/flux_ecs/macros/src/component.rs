@@ -5,9 +5,14 @@ use syn::{DeriveInput, Expr, Ident, Member, Token, Type, parenthesized};
 
 /// The contents of `#[component(..)]`.
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one per word of the attribute"
+)]
 struct Options {
     sparse: bool,
     tracked: bool,
+    immutable: bool,
     debug: bool,
     /// What happens to the sources, for relations.
     relation: Option<TokenStream>,
@@ -45,6 +50,7 @@ impl Options {
                 match name.as_deref() {
                     Some("sparse") => options.sparse = true,
                     Some("tracked") => options.tracked = true,
+                    Some("immutable") => options.immutable = true,
                     Some("debug") => options.debug = true,
                     Some("relation") if meta.input.peek(syn::Token![=]) => {
                         let policy: Ident = meta.value()?.parse()?;
@@ -68,20 +74,24 @@ impl Options {
                     Some("on_remove") => options.on_remove = Some(meta.value()?.parse()?),
                     _ => {
                         return Err(meta.error(
-                            "expected `sparse`, `tracked`, `relation`, `requires`, `debug`, `on_add`, `on_insert`, `on_discard` or `on_remove`",
+                            "expected `sparse`, `tracked`, `immutable`, `relation`, `requires`, `debug`, `on_add`, `on_insert`, `on_discard` or `on_remove`",
                         ));
                     }
                 }
                 Ok(())
             })?;
         }
-        if options.tracked && options.relation.is_some() {
-            return Err(syn::Error::new_spanned(
-                &input.ident,
-                "relations are always tracked; remove `tracked`",
-            ));
-        }
-        Ok(options)
+        let conflict = match (
+            options.relation.is_some(),
+            options.immutable,
+            options.tracked,
+        ) {
+            (true, _, true) => "relations are always tracked; remove `tracked`",
+            (true, true, _) => "relations are always immutable; remove `immutable`",
+            (_, true, true) => "immutable components are always tracked; remove `tracked`",
+            _ => return Ok(options),
+        };
+        Err(syn::Error::new_spanned(&input.ident, conflict))
     }
 }
 
@@ -96,10 +106,12 @@ pub fn derive(mut input: DeriveInput) -> syn::Result<TokenStream> {
     } else {
         quote!(Table)
     };
-    let writes = match (&options.relation, options.tracked) {
-        (Some(_), _) => quote!(Immutable),
-        (None, true) => quote!(Tracked),
-        (None, false) => quote!(Untracked),
+    let writes = if options.relation.is_some() || options.immutable {
+        quote!(Immutable)
+    } else if options.tracked {
+        quote!(Tracked)
+    } else {
+        quote!(Untracked)
     };
     let hook = |hook: &Option<Expr>| {
         hook.as_ref().map_or_else(

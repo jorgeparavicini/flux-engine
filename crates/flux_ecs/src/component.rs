@@ -16,6 +16,7 @@ use std::ops::DerefMut;
 ///
 /// - `#[component(sparse)]`: see [`Storage::Sparse`];
 /// - `#[component(tracked)]`: see [`Tracked`];
+/// - `#[component(immutable)]`: see [`Immutable`];
 /// - `#[component(requires(A, B = value))]`: see [`require`](Self::require);
 /// - `#[component(debug)]`: see [`debug`](Self::debug);
 /// - `#[component(on_add = f, on_insert = f, on_discard = f, on_remove = f)]`:
@@ -124,7 +125,7 @@ pub trait Writes: 'static {
 /// A way of writing that allows writing in place.
 #[diagnostic::on_unimplemented(
     message = "this component cannot be changed in place",
-    note = "relations are replaced instead, by inserting a new value"
+    note = "relations and `immutable` components are replaced instead, by inserting a new value"
 )]
 pub trait WritesInPlace: Writes {
     /// What `&mut T` in a query yields.
@@ -145,7 +146,8 @@ pub struct Untracked;
 /// [`Mut`], which marks a value only when it is actually written.
 pub struct Tracked;
 
-/// Values are only ever replaced as a whole; arrivals are tracked per entity.
+/// Values are only ever replaced as a whole; arrivals are tracked per entity. So
+/// whoever goes by [`Hooks`] or observers misses nothing, which an index needs.
 pub struct Immutable;
 
 impl Writes for Untracked {

@@ -32,7 +32,8 @@ pub type Hook = fn(&mut DeferredWorld<'_>, &[Entity]);
 /// The [`Hook`]s of one component type, one per moment in its life.
 ///
 /// `on_insert` and `on_discard` come in pairs around every value, which makes
-/// them the place to maintain an index. `on_add` and `on_remove` come in pairs
+/// them the place to maintain an index. Writing in place calls neither, so a
+/// component with an index should be [`Immutable`](crate::Immutable). `on_add` and `on_remove` come in pairs
 /// around the time an entity has the component.
 ///
 /// ```
@@ -40,7 +41,7 @@ pub type Hook = fn(&mut DeferredWorld<'_>, &[Entity]);
 /// use std::collections::HashMap;
 ///
 /// #[derive(Component)]
-/// #[component(on_insert = list, on_discard = unlist)]
+/// #[component(immutable, on_insert = list, on_discard = unlist)]
 /// struct Name(&'static str);
 ///
 /// #[derive(Resource, Default)]

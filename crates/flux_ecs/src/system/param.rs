@@ -570,6 +570,69 @@ impl<'w, R: Relation> Sources<'w, R> {
         self.links.sources(target)
     }
 
+    /// Everything below `target`: its sources, theirs, and so on. Each comes once,
+    /// after the entity it points at.
+    ///
+    /// ```
+    /// use flux_ecs::{ChildOf, Component, Entity, Query, Sources, With, World};
+    ///
+    /// #[derive(Component)]
+    /// struct Model;
+    /// #[derive(Component, Debug, PartialEq)]
+    /// struct Tint(u32);
+    ///
+    /// fn redden(
+    ///     models: Query<Entity, With<Model>>,
+    ///     parts: Sources<ChildOf>,
+    ///     mut tints: Query<&mut Tint>,
+    /// ) {
+    ///     for part in models.iter().flat_map(|model| parts.below(model)) {
+    ///         if let Ok(tint) = tints.get_mut(part) {
+    ///             tint.0 = 0xFF_00_00;
+    ///         }
+    ///     }
+    /// }
+    /// # let mut world = World::new();
+    /// # let model = world.spawn(Model);
+    /// # let arm = world.spawn(ChildOf(model));
+    /// # let hand = world.spawn((ChildOf(arm), Tint(0)));
+    /// # world.run_system(redden).unwrap();
+    /// # assert_eq!(world.get(hand), Some(&Tint(0xFF_00_00)));
+    /// ```
+    pub fn below(self, target: Entity) -> impl Iterator<Item = Entity> + use<'w, R> {
+        let mut open = vec![self.of(target).iter()];
+        std::iter::from_fn(move || {
+            loop {
+                match open.last_mut()?.next() {
+                    // An entity points at one other, so the start of a cycle is
+                    // the only one to be met again.
+                    Some(&source) if source != target => {
+                        open.push(self.of(source).iter());
+                        return Some(source);
+                    }
+                    Some(_) => {}
+                    None => {
+                        open.pop();
+                    }
+                }
+            }
+        })
+    }
+
+    /// Everything above `source`: the entity it points at, the one that points at,
+    /// and so on. Ends before anything comes again.
+    pub fn above(self, source: Entity) -> impl Iterator<Item = Entity> + use<'w, R> {
+        let mut seen = vec![source];
+        std::iter::from_fn(move || {
+            let target = self.links.target(*seen.last()?)?;
+            if seen.contains(&target) {
+                return None;
+            }
+            seen.push(target);
+            Some(target)
+        })
+    }
+
     /// Whether `source`, which is alive, lost its `R` since this system last
     /// ran, and has not got another. For entities whose `R` changed there is
     /// [`Changed`](crate::Changed).
