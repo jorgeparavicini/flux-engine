@@ -222,7 +222,7 @@ impl World {
                 if std::thread::panicking() {
                     let entities = &mut self.world.structure.entities;
                     for &entity in &self.reserved {
-                        if entities.location(entity).is_none() {
+                        if entities.is_alive(entity) && entities.location(entity).is_none() {
                             entities.free(entity);
                         }
                     }

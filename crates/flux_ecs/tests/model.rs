@@ -3,7 +3,7 @@
 
 use flux_ecs::{Changed, ChildOf, Component, Entity, Has, Query, With, Without, World};
 use proptest::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Component, Copy, Clone, PartialEq, Debug)]
 struct Plain(u32);
@@ -82,6 +82,8 @@ struct Model {
     world: World,
     expected: BTreeMap<Entity, Expected>,
     log: Vec<Entity>,
+    /// The entities whose `Owned` was written since the last look.
+    written: BTreeSet<Entity>,
 }
 
 impl Model {
@@ -124,6 +126,7 @@ impl Model {
         match op {
             Op::Spawn(v) => {
                 let entity = self.world.spawn((Plain(v), Owned(v.to_string())));
+                self.written.insert(entity);
                 self.born(
                     entity,
                     Expected {
@@ -174,33 +177,39 @@ impl Model {
                 |world, entity| world.insert(entity, Plain(v)),
                 |e| e.plain = Some(v),
             ),
-            Op::InsertBoth(i, v) => self.change(
-                i,
-                |world, entity| world.insert(entity, (Owned(v.to_string()), Marker)),
-                |e| {
-                    e.owned = Some(v.to_string());
-                    e.marker = true;
-                },
-            ),
+            Op::InsertBoth(i, v) => {
+                self.written.extend(self.pick(i));
+                self.change(
+                    i,
+                    |world, entity| world.insert(entity, (Owned(v.to_string()), Marker)),
+                    |e| {
+                        e.owned = Some(v.to_string());
+                        e.marker = true;
+                    },
+                );
+            }
             Op::InsertSparse(i, v) => self.change(
                 i,
                 |world, entity| world.insert(entity, Fleeting(v)),
                 |e| e.fleeting = Some(v),
             ),
-            Op::ReplaceMany(i, v) => self.change(
-                i,
-                |world, entity| {
-                    world.insert(
-                        entity,
-                        ((Plain(v), Owned(format!("{v}!"))), Fleeting(v.into())),
-                    )
-                },
-                |e| {
-                    e.plain = Some(v);
-                    e.owned = Some(format!("{v}!"));
-                    e.fleeting = Some(v.into());
-                },
-            ),
+            Op::ReplaceMany(i, v) => {
+                self.written.extend(self.pick(i));
+                self.change(
+                    i,
+                    |world, entity| {
+                        world.insert(
+                            entity,
+                            ((Plain(v), Owned(format!("{v}!"))), Fleeting(v.into())),
+                        )
+                    },
+                    |e| {
+                        e.plain = Some(v);
+                        e.owned = Some(format!("{v}!"));
+                        e.fleeting = Some(v.into());
+                    },
+                );
+            }
             Op::RemovePlain(i) => {
                 self.change(i, flux_ecs::World::remove::<Plain>, |e| e.plain = None);
             }
@@ -251,6 +260,7 @@ impl Model {
                 let Some(entity) = self.pick(i) else { return };
                 if let Some(mut owned) = self.world.get_mut::<Owned>(entity) {
                     owned.0 = v.to_string();
+                    self.written.insert(entity);
                     let expected = self.expected.get_mut(&entity).expect("alive");
                     expected.owned = Some(v.to_string());
                 }
@@ -365,27 +375,24 @@ proptest! {
         }
     }
 
-    /// `Changed` reports exactly the entities written since the last look.
+    /// `Changed` reports exactly the entities written since the last look, no
+    /// matter how they moved about in between.
     #[test]
     fn exact_change_detection_is_exact(
         ops in prop::collection::vec((op(), any::<bool>()), 1..if cfg!(miri) { 15 } else { 100 }),
     ) {
         let mut model = Model::default();
         let mut changed = model.world.query_filtered::<(Entity, &Owned), Changed<Owned>>();
-        let mut before: BTreeMap<Entity, Option<String>> = BTreeMap::new();
         for (op, look) in ops {
             model.apply(op);
-            if !look {
-                continue;
+            if look {
+                let query = changed.on(&mut model.world);
+                let found: BTreeSet<Entity> = query.iter().map(|(entity, _)| entity).collect();
+                let has_value = |e: &Entity| model.expected.get(e).is_some_and(|e| e.owned.is_some());
+                let written = std::mem::take(&mut model.written);
+                let expected: BTreeSet<Entity> = written.into_iter().filter(has_value).collect();
+                prop_assert_eq!(found, expected);
             }
-            let found: Vec<Entity> = changed.on(&mut model.world).iter().map(|(e, _)| e).collect();
-            for (&entity, expected) in &model.expected {
-                let differs = expected.owned.is_some()
-                    && before.get(&entity).is_none_or(|owned| *owned != expected.owned);
-                prop_assert!(!differs || found.contains(&entity), "missed {:?}", entity);
-            }
-            before = model.expected.iter().map(|(&e, x)| (e, x.owned.clone())).collect();
-            prop_assert_eq!(changed.on(&mut model.world).iter().count(), 0, "seen twice");
         }
     }
 }

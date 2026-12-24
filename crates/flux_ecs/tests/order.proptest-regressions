@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6a69a448225a3588cc11b8a7021ffc99e794527b91f92626f83829982a9bbb4c # shrinks to plan = Plan { systems: [Behaviour { writes: None, reads: None, spawns: true, fails: false }, Behaviour { writes: None, reads: None, spawns: false, fails: false }, Behaviour { writes: None, reads: None, spawns: false, fails: false }, Behaviour { writes: None, reads: None, spawns: false, fails: false }, Behaviour { writes: None, reads: None, spawns: false, fails: false }, Behaviour { writes: None, reads: None, spawns: true, fails: false }], order: [(0, 1)] }
+cc e1060458c0f521c272730f1fb22836b38fb2ca8595ab6a3204396d25bfb2cd0b # shrinks to plan = Plan { systems: [Behaviour { writes: None, reads: None, spawns: false, fails: false }, Behaviour { writes: None, reads: None, spawns: false, fails: false }, Behaviour { writes: Some(1), reads: Some(0), spawns: true, fails: false }, Behaviour { writes: None, reads: None, spawns: false, fails: false }, Behaviour { writes: Some(1), reads: Some(0), spawns: false, fails: false }, Behaviour { writes: None, reads: None, spawns: false, fails: false }], order: [] }
+cc a5d6e639caeae1f94a79ca2336c2ccd8ef8459d6a50aeaa711f20181cd6590e9 # shrinks to plan = Plan { systems: [Behaviour { writes: None, reads: None, spawns: false, fails: false }, Behaviour { writes: None, reads: None, spawns: false, fails: false }, Behaviour { writes: None, reads: None, spawns: false, fails: false }, Behaviour { writes: None, reads: None, spawns: false, fails: false }, Behaviour { writes: None, reads: None, spawns: false, fails: false }, Behaviour { writes: None, reads: None, spawns: false, fails: true }], order: [(1, 3), (5, 1)] }

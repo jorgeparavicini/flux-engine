@@ -80,24 +80,24 @@ pub struct QueryAccess {
 }
 
 impl QueryAccess {
-    pub fn read(&mut self, id: ComponentId) {
+    pub(crate) fn read(&mut self, id: ComponentId) {
         self.components.add(id.index(), false);
     }
 
-    pub fn write(&mut self, id: ComponentId) {
+    pub(crate) fn write(&mut self, id: ComponentId) {
         self.components.add(id.index(), true);
     }
 
-    pub fn require(&mut self, id: ComponentId) {
+    pub(crate) fn require(&mut self, id: ComponentId) {
         self.with.insert(id.index());
     }
 
-    pub fn exclude(&mut self, id: ComponentId) {
+    pub(crate) fn exclude(&mut self, id: ComponentId) {
         self.without.insert(id.index());
     }
 
     /// Takes over what `other` touches, but not its limits.
-    pub fn touch_like(&mut self, other: &Self) {
+    pub(crate) fn touch_like(&mut self, other: &Self) {
         for id in other.components.all.iter() {
             self.components
                 .add(id, other.components.writes.contains(id));

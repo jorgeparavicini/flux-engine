@@ -73,6 +73,12 @@ jobs:
         env:
           RUST_LOG: info
 
+      # Optimised, without debug assertions: what the ECS promises must not
+      # depend on them.
+      - run: cargo test -p flux_ecs --release
+
+      - run: cargo run -p flux_ecs --example asteroids
+
       # The Rust shaders as ordinary Rust, on the CPU.
       - run: cargo test --workspace
         working-directory: shaders
@@ -85,3 +91,31 @@ jobs:
         env:
           RUST_LOG: info
           FLUX_DISABLED_CAPABILITIES: shader_object
+
+  # The ECS under Miri, which finds undefined behaviour.
+  miri:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tests: --test structure
+          - tests: --test model
+          # The thread pool's dependencies break the rules of the default
+          # aliasing model, but not those of its successor.
+          - tests: --test query
+            flags: -Zmiri-tree-borrows
+          - tests: --test schedule --test order
+            flags: -Zmiri-tree-borrows
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: rustup component add miri
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo miri test -p flux_ecs ${{ matrix.tests }}
+        env:
+          # The pool's threads outlive the tests, and its dependencies turn
+          # integers into pointers.
+          MIRIFLAGS: >-
+            -Zmiri-ignore-leaks -Zmiri-permissive-provenance
+            -Zmiri-disable-isolation ${{ matrix.flags }}

@@ -7,13 +7,18 @@ use std::any::TypeId;
 /// `(&T, &mut T)`, before the program runs. Whether two *different* queries
 /// conflict depends on their filters and is decided at run time.
 pub enum Shape {
+    /// One component, and whether it is written.
+    #[expect(missing_docs, reason = "said above")]
     Component { id: TypeId, write: bool },
+    /// Several parts, fetched together.
     All(&'static [&'static Self]),
 }
 
 impl Shape {
+    /// Nothing.
     pub const EMPTY: &'static Self = &Self::All(&[]);
 
+    /// Just `T`.
     #[must_use]
     pub const fn of<T: Component>(write: bool) -> Self {
         Self::Component {

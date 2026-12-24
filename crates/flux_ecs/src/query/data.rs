@@ -36,6 +36,8 @@ pub unsafe trait QueryData: Term {
     #[inline]
     fn touch(_columns: &Self::Columns<'_>, _rows: Range<usize>) {}
 
+    /// Fetches from one entity.
+    ///
     /// # Safety
     ///
     /// The row exists and was selected, and no other item of the same entity
@@ -63,6 +65,8 @@ pub unsafe trait Contiguous: QueryData {
     /// What each run of rows yields.
     type Slice<'w>;
 
+    /// Fetches a run of rows.
+    ///
     /// # Safety
     ///
     /// The rows exist and are all selected, and no other slice or item

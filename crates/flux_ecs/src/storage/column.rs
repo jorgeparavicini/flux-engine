@@ -44,26 +44,28 @@ impl Column {
         self.item.repeat(rows).ok().map(|(layout, _)| layout)
     }
 
-    /// Moves the values to a larger allocation.
+    /// Moves the values to a new allocation.
     ///
     /// # Safety
     ///
-    /// `layout` is [`layout_for`](Self::layout_for) more than `old` rows, and
-    /// `old` is the number of rows there was room for so far.
-    pub unsafe fn grow(&mut self, old: usize, layout: Layout) {
-        if layout.size() == 0 {
-            return;
-        }
+    /// `capacity` is the number of rows there was room for so far, of which
+    /// `len` are initialised. `layout` is [`layout_for`](Self::layout_for) at
+    /// least that many.
+    pub unsafe fn resize(&mut self, capacity: usize, len: usize, layout: Layout) {
         // Not `realloc`: remapping the pages of a large column measured
         // slower than copying it.
-        // SAFETY: the size is not zero.
-        let data = unsafe { std::alloc::alloc(layout) };
-        let data = NonNull::new(data).unwrap_or_else(|| handle_alloc_error(layout));
-        // SAFETY: both allocations hold `old` values, and the old one was made
-        // here for that many.
+        let data = if layout.size() == 0 {
+            self.item.dangling_ptr()
+        } else {
+            // SAFETY: the size is not zero.
+            let data = unsafe { std::alloc::alloc(layout) };
+            NonNull::new(data).unwrap_or_else(|| handle_alloc_error(layout))
+        };
+        // SAFETY: both allocations have room for `len` values, and the old one
+        // was made here for `capacity`.
         unsafe {
-            data.copy_from_nonoverlapping(self.data, old * self.item.size());
-            self.release(old);
+            data.copy_from_nonoverlapping(self.data, len * self.item.size());
+            self.release(capacity);
         }
         self.data = data;
     }
@@ -72,8 +74,8 @@ impl Column {
     ///
     /// # Safety
     ///
-    /// `capacity` is the capacity of the last [`grow`](Self::grow), and the
-    /// column is not used again.
+    /// `capacity` is what the column was last [resized](Self::resize) for, and
+    /// its data is not used again.
     pub unsafe fn release(&mut self, capacity: usize) {
         if self.item.size() != 0 && capacity != 0 {
             let layout = self.layout_for(capacity).expect("was allocated");

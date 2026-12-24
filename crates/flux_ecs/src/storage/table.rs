@@ -8,6 +8,9 @@ use std::alloc::Layout;
 /// Marks a component that a table does not have.
 const NO_COLUMN: u16 = u16::MAX;
 
+/// What to say if a table cannot grow.
+const TOO_LARGE: &str = "table exceeds memory";
+
 /// Rows of entities with identical components. Rows are contiguous: removing
 /// one moves the last into its place.
 pub struct Table {
@@ -31,7 +34,8 @@ impl Table {
     ///
     /// If `components` is not sorted and free of duplicates, or has 65,536
     /// elements.
-    pub fn new(components: Box<[ComponentId]>, infos: &Components) -> Self {
+    #[must_use]
+    pub(crate) fn new(components: Box<[ComponentId]>, infos: &Components) -> Self {
         assert!(
             components.is_sorted_by(|a, b| a < b),
             "a table's components are sorted and unique"
@@ -64,49 +68,57 @@ impl Table {
     }
 
     /// Catches up with reactions added since the table was made.
-    pub fn update_reactions(&mut self, infos: &Components) {
+    pub(crate) fn update_reactions(&mut self, infos: &Components) {
         let reacts = |id: &ComponentId| infos.info(*id).reactions.on_leaving();
         self.reacting_to_leaving = self.components.iter().copied().filter(reacts).collect();
     }
 
-    pub const fn len(&self) -> usize {
+    #[must_use]
+    pub(crate) const fn len(&self) -> usize {
         self.entities.len()
     }
 
-    pub fn entities(&self) -> &[Entity] {
+    #[must_use]
+    pub(crate) fn entities(&self) -> &[Entity] {
         &self.entities
     }
 
-    pub const fn components(&self) -> &[ComponentId] {
+    #[must_use]
+    pub(crate) const fn components(&self) -> &[ComponentId] {
         &self.components
     }
 
     #[inline]
-    pub fn column_index(&self, id: ComponentId) -> Option<usize> {
+    #[must_use]
+    pub(crate) fn column_index(&self, id: ComponentId) -> Option<usize> {
         match self.lookup.get(id.index()) {
             Some(&column) if column != NO_COLUMN => Some(usize::from(column)),
             _ => None,
         }
     }
 
-    pub fn has(&self, id: ComponentId) -> bool {
+    #[must_use]
+    pub(crate) fn has(&self, id: ComponentId) -> bool {
         self.column_index(id).is_some()
     }
 
     #[inline]
-    pub const fn column(&self, index: usize) -> &Column {
+    #[must_use]
+    pub(crate) const fn column(&self, index: usize) -> &Column {
         &self.columns[index]
     }
 
-    pub const fn column_mut(&mut self, index: usize) -> &mut Column {
+    pub(crate) const fn column_mut(&mut self, index: usize) -> &mut Column {
         &mut self.columns[index]
     }
 
-    pub const fn drops(&self) -> &[usize] {
+    #[must_use]
+    pub(crate) const fn drops(&self) -> &[usize] {
         &self.drops
     }
 
-    pub const fn reacting_to_leaving(&self) -> &[ComponentId] {
+    #[must_use]
+    pub(crate) const fn reacting_to_leaving(&self) -> &[ComponentId] {
         &self.reacting_to_leaving
     }
 
@@ -116,30 +128,42 @@ impl Table {
     ///
     /// If they cannot fit into memory. The table is unchanged then.
     #[inline]
-    pub fn reserve(&mut self, additional: usize) {
+    pub(crate) fn reserve(&mut self, additional: usize) {
         if additional > self.capacity - self.len() {
             self.grow(additional);
         }
     }
 
+    /// Gives back the room for rows there are not.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        if self.len() < self.capacity {
+            self.resize(self.len());
+            self.entities.shrink_to_fit();
+        }
+    }
+
     #[cold]
     fn grow(&mut self, additional: usize) {
-        const TOO_LARGE: &str = "table exceeds memory";
         let needed = self.len().checked_add(additional).expect(TOO_LARGE);
         let capacity = needed.max(self.capacity.saturating_mul(2)).max(4);
+        self.resize(capacity);
+        self.entities.reserve(self.capacity - self.len());
+    }
+
+    /// Changes how many rows there is room for, which is no less than there
+    /// are.
+    fn resize(&mut self, capacity: usize) {
         // Everything that can fail comes first, so that the columns always
         // agree on their capacity.
-        let layouts = self
-            .columns
-            .iter()
-            .map(|column| column.layout_for(capacity));
-        let layouts: Option<Vec<Layout>> = layouts.collect();
+        let columns = self.columns.iter();
+        let layouts: Option<Vec<Layout>> =
+            columns.map(|column| column.layout_for(capacity)).collect();
         let layouts = layouts.expect(TOO_LARGE);
-        self.entities.reserve(capacity - self.len());
+        let len = self.len();
         for (column, layout) in self.columns.iter_mut().zip(layouts) {
-            // SAFETY: the layout is this column's for more rows than the
-            // `self.capacity` it was last grown to.
-            unsafe { column.grow(self.capacity, layout) };
+            // SAFETY: the layout is this column's for at least `len` rows, and
+            // `self.capacity` is what it was last resized to.
+            unsafe { column.resize(self.capacity, len, layout) };
         }
         self.capacity = capacity;
     }
@@ -151,7 +175,7 @@ impl Table {
     /// Before anything else uses the table, every column of the row is
     /// initialised and its ticks entered.
     #[inline]
-    pub unsafe fn push(&mut self, entity: Entity) -> usize {
+    pub(crate) unsafe fn push(&mut self, entity: Entity) -> usize {
         self.reserve(1);
         self.entities.push(entity);
         self.len() - 1
@@ -168,7 +192,7 @@ impl Table {
     ///
     /// `row` is an existing row.
     #[inline]
-    pub unsafe fn detach(&mut self, row: usize) -> Option<Entity> {
+    pub(crate) unsafe fn detach(&mut self, row: usize) -> Option<Entity> {
         let last = self.len() - 1;
         for column in &mut self.columns {
             // SAFETY: both rows exist.
@@ -184,7 +208,7 @@ impl Table {
     ///
     /// A row was just detached, and its value in `column` was neither moved
     /// out nor dropped.
-    pub unsafe fn drop_detached(&self, column: usize) {
+    pub(crate) unsafe fn drop_detached(&self, column: usize) {
         // SAFETY: the detached row sits right after the last one.
         unsafe { self.columns[column].drop_values(self.len(), 1) };
     }
@@ -201,7 +225,7 @@ impl Drop for Table {
             unsafe { column.drop_values(0, len) };
         }
         for column in &mut self.columns {
-            // SAFETY: all columns were last grown to `capacity`.
+            // SAFETY: all columns were last resized to `capacity`.
             unsafe { column.release(self.capacity) };
         }
     }

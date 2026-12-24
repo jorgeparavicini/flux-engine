@@ -1,122 +1,165 @@
 # flux_ecs design
 
-What the crate is built on, and why. Code comments explain the local; this
-file explains the choices that span modules.
+What the crate is built on, and why. Comments in the code explain what is local
+to it; this file explains the choices that span modules.
 
 ## Rules everything follows
 
 1. **Safe code cannot cause undefined behaviour**, in any build profile.
-2. **User code never runs while storage is inconsistent.** Destructors, hooks
-   and closures run only after rows, lengths and entity locations agree.
+2. **User code never runs while storage is inconsistent.** Destructors, hooks,
+   observers and iterators run only when rows, entity locations and relation
+   links agree.
 3. **Each fact is declared once.** Access is declared where a parameter is
-   initialised, entity locations are written by one module, and a query
-   selects rows in one place for every form of iteration.
-4. **Thread count never changes a result.** Serial and pooled execution run
-   the same plan.
+   initialised, `structure.rs` alone moves rows and writes locations, and
+   `query/iter.rs` alone decides which rows a query visits.
+4. **Thread count never changes a result.** Serial and pooled execution run the
+   same plan; only the side effects that user code hides from the ECS, such as
+   writing through a lock, can tell them apart.
+
+## Layers
+
+Each uses only those before it:
+
+| Layer | Modules |
+|---|---|
+| ids and time | `entity`, `entity_map`, `hash`, `tick` |
+| types | `component`, `bundle`, `relation`, `reaction` |
+| storage | `storage` (columns, tables, sparse sets) |
+| structure | `structure`: every change to what entities have |
+| world | `world`, `resource`, `event`, `command` |
+| queries | `query` |
+| systems | `access`, `system`, `schedule`, and `hierarchy` and `condition` on top |
+
+The types of a layer may name `World` in the signatures of callbacks.
 
 ## Storage
 
-**A table per component set, one growable array per component.** An entity's
-location is `(table, row)`; removal swaps the last row in, so a table never has
-holes. A table with one row costs a few dozen bytes, and a system sees a whole
-table as one slice.
+**A table per set of components, one growable array per component.** An entity's
+location is a table and a row. Removal moves the last row into the gap, so
+tables have no holes, and a system sees a whole table as one slice.
 
-*Not fixed-size chunks.* Chunks bound the pause of a growing table and keep
+*Not fixed-size chunks.* Chunks bound the pause when a table grows and keep
 addresses stable, but cost a partly filled block per component set, a directory
-of holes, and an extra hop per lookup. What chunks are good for (skipping
-unchanged data, splitting work) needs only *logical* blocks: `BLOCK_ROWS`
-consecutive rows that share change ticks and are the unit of parallel work.
+of holes, and a hop per lookup. What they are otherwise good for needs only
+*logical* blocks: 256 consecutive rows that share change ticks. Work is divided
+among threads by rows, independently of blocks.
 
 **Sparse sets for components that come and go.** `#[component(sparse)]` keeps a
 component out of the table, so adding or removing it moves nothing. A sparse
-marker is also how a component is switched on and off; there is no separate
-enable bit. A query that requires a sparse component iterates the smallest such
-set instead of the tables.
+marker is also how something is switched on and off; there is no enable bit. A
+query that needs a sparse component follows the smallest such set if that is
+cheaper than scanning the tables.
 
-**Moves are planned once.** The table reached by inserting or removing a bundle,
-and the column copies that takes, are cached per (table, bundle).
+**Changes are planned once.** The table reached by inserting or removing a
+bundle, and the column copies that takes, are kept per table and bundle.
+
+**Memory** is kept at its peak until `World::shrink_to_fit`. Entity indices are
+handed out in pages, so arrays indexed by entity are paged too.
 
 ## Identity and threads
 
-`TypeId` is the runtime identity of a component; `ComponentId(u32)` is its dense
-index in one world. Every cached state carries the `WorldId` it was made for and
-refuses another.
+`TypeId` is a component's identity at run time; `ComponentId` is its dense index
+in one world. Every prepared query and schedule knows its world. A query refuses
+another; a schedule starts over.
 
-`Component` and `Resource` require `Send + Sync`. Values bound to a thread are
-`NonSend` resources: `World` itself is `!Send`, and a system that names one runs
-on the thread that called the schedule.
+`World` is `Send + Sync`, because components and resources are. Values bound to
+a thread live in `NonSendResources` beside the world. They are lent to
+`Schedule::run_with`, and systems that use them run on the calling thread.
 
 ## Change detection
 
-The world has one clock. A system run takes a tick; its writes carry it, and
-whatever is applied afterwards carries a later one. A reader sees ticks after
-its own last run.
+The world has one clock, a `u64` that never wraps. A run of a system takes a
+tick and its writes carry it. Whatever is applied afterwards carries a later
+one. A reader sees ticks after its own last run.
 
-Every column keeps ticks per block. `#[component(track_rows)]` adds ticks per
-row, making `Added` and `Changed` exact for that component; without it they are
-exact per block and may report neighbours. `&mut T` says "I write these rows";
-`Mut<T>` marks a row only when it is dereferenced mutably.
+Every column keeps ticks per block, which `MaybeChanged` compares: it may report
+neighbours. `#[component(tracked)]` adds ticks per entity, which `Added` and
+`Changed` need, and makes mutable access yield `Mut`, which marks a value only
+when it is written through. Using the exact filters on an untracked component
+does not compile, so neither ever surprises.
 
-Moving an entity between tables is neither `Added` nor `Changed` for the
-components it keeps, except that a block takes the newest tick of what enters it.
+Sparse components always have ticks per entity: neighbours in a sparse set may
+belong to different tables, which systems may write at the same time.
+
+Moving between tables is no change. An entity takes its ticks along.
 
 ## Queries
 
-`QueryData` and `QueryFilter` resolve in two steps: `plan` once per table (column
-indices, cached in `QueryState`), `bind` once per visit (pointers). Iteration is a
-sequence of *spans*, contiguous selected rows of one table; `iter`, `for_each`,
-`par_for_each`, `chunks` and `get` are all built on spans.
+A `Term`, something fetched or filtered by, resolves in steps, each as early as
+possible: `init` once, `plan` once per table (kept), `bind` once per visit of a
+table, and the rest per block or row. Iteration is a sequence of *spans*, runs
+of rows of one table; `iter`, `chunks_mut` and the parallel methods differ only
+in what they do with them.
 
-A query that aliases itself (`(&T, &mut T)`) does not compile. Two parameters
-that alias are rejected when the system is added, unless `With`/`Without` proves
-them disjoint.
+A query that aliases itself, such as `(&T, &mut T)`, does not compile. Two
+parameters of a system that alias are rejected when the schedule prepares it,
+which is at its first run, unless `With` and `Without` of a *table* component
+prove them disjoint. Sparse components cannot: they tell entities apart, but not
+the memory that is shared by rows of a block.
 
 ## Resources, relations, events
 
-**Resources** are not entities. They drop in reverse order of insertion.
+**Resources** are not entities. A world drops its entities first, then its
+resources, the last inserted first.
 
 **A relation is a component that holds its target**, such as `ChildOf(Entity)`.
-The world keeps the reverse index, so relating entities creates no tables. A
-relation states what happens to its sources when the target dies: they lose the
-relation, or are despawned with it. Relation components cannot be mutated in
-place, only replaced.
+The world keeps the reverse index, so relating entities creates no tables. When
+the target dies, its sources lose the relation or die with it. Relations are
+replaced, never written in place, which keeps the index right. Pointing at a
+dead entity is treated as if it had died just after. Cycles are allowed; they
+are despawned as a whole, and `propagate` does not reach them.
 
-**Events** live in a resource per type and are dropped two `World::end_frame`
-calls after they were sent, read or not.
+**Events** are resources. They are dropped at the second `World::end_frame`
+after they were sent, read or not. A reader that comes too late is told how many
+it missed.
 
-## Deferred work
+## Reactions
 
-`Commands` record into a byte arena. Entity ids are real as soon as they are
-reserved: each `Commands` in a stage owns every *n*-th free id, which is
-deterministic without atomics. Ids are committed before the first command is
-applied, so nothing can take them.
+A component has four moments: `Add` and `Remove` around the time an entity has
+it, `Insert` and `Discard` around each value. Its author reacts with hooks,
+everyone else with observers, which are systems.
 
-Hooks and observers receive a `DeferredWorld`: they may read, write values and
-queue commands, never change structure under a running operation. Queued work is
-applied when the triggering operation is complete, iteratively.
+Both see a consistent world and cannot change its structure, only queue
+commands. Those are applied when the operation that caused them is complete, and
+what follows from one command comes before the next. The outermost operation
+does all the work, so chains of reactions do not nest.
+
+## Commands
+
+Recorded as closures in one buffer per `Commands` parameter. Entity ids are real
+at once: the `Commands` of a stage deal out free slots one by one and then whole
+pages, each its own, so they need no synchronisation and ids do not depend on
+timing. Ids of failed systems are never used again, as they may have escaped.
 
 ## Schedule
 
-Systems are ordered by insertion, refined by `before`, `after` and `chain`.
-Compiling yields *stages*:
+Systems are sorted by their explicit constraints, and otherwise by when they
+were added. Of two systems that conflict, the earlier in this sequence goes
+first. The plan is a list of *stages*, with commands applied between them:
 
-- a system starts after every system it is ordered after, and after every
-  earlier system whose access conflicts with its own;
-- commands of a system are applied before any system ordered after it starts,
-  and at the end of the schedule otherwise; that boundary is a stage;
-- a system with `&mut World` is a stage of its own;
-- a run condition is a read-only system whose access joins its target's.
+- a system is in a later stage than every system with commands that it goes
+  after, whether told to or because of a conflict, so it sees what they did;
+- a system with commands is in no earlier stage than any system before it in the
+  sequence, so nobody sees the work of a later system;
+- a system with `&mut World` has a stage to itself.
 
-Within a stage systems run on a persistent work-stealing pool, shared with
-`par_for_each`. A failed system publishes no commands; the stage finishes, and
-`Schedule::run` returns the first failure in order.
+Within a stage, a system starts as soon as those it waits for are done, on
+whichever thread finished the last of them.
 
-## Trade-offs taken
+A run condition is a system too, placed before those it guards.
+
+A failed system cancels those that were *told* to go after it. A system without
+its `Single` entity is merely skipped. Neither moves on its last run, so it
+misses nothing.
+
+## What was traded
 
 | Choice | Gives up |
 |---|---|
-| contiguous growable columns | bounded pause when a huge table doubles; stable addresses |
-| non-fragmenting relations | children of one parent being adjacent in memory |
-| component-level conflicts with `With`/`Without` | parallelism between queries disjoint only by accident |
-| stages for command visibility | a system waiting for a flush it does not need |
-| `World: !Send` | moving a world between threads |
+| contiguous growable columns | a bounded pause when a huge table doubles; stable addresses |
+| relations as data | children of one parent being adjacent; several targets per relation; queries by target |
+| conflicts by component, with `With` and `Without` | parallelism between queries that are disjoint only by accident |
+| stages | a system waiting for commands it does not need |
+| ids that do not depend on timing | commands inside `par_for_each`; use `par_filter_map` |
+| ties per entity, not a list of its sparse sets | despawning an entity with sparse components asks every sparse set |
+| checked handles everywhere | about a nanosecond per lookup |

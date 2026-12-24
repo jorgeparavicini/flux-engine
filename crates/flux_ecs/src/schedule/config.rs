@@ -172,10 +172,19 @@ pub trait IntoSystems<Marker>: Sized {
     }
 
     /// Runs only if `condition` returns true. The condition is a system that
-    /// changes nothing. It is asked once, before the first of these systems.
+    /// changes nothing. It is asked once, before the first of these systems,
+    /// and sees everything done by those they go after.
     fn run_if<M>(self, condition: impl IntoSystem<M, bool>) -> Systems {
         let mut systems = self.into_systems();
-        let (gate, is_open) = Node::gate(condition);
+        let (mut gate, is_open) = Node::gate(condition);
+        // It sees what its systems would see: whatever they go after, except
+        // each other, comes before it too.
+        let is_member = |label: &&Label| {
+            let mut nodes = systems.nodes.iter();
+            nodes.any(|node| node.labels.contains(label))
+        };
+        let after = systems.nodes.iter().flat_map(|node| &node.after);
+        gate.after = after.filter(|label| !is_member(label)).cloned().collect();
         let members = 0..systems.nodes.len();
         for node in &mut systems.nodes {
             node.gates.push(Arc::clone(&is_open));

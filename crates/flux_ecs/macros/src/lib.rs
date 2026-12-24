@@ -3,6 +3,7 @@
 
 mod bundle;
 mod component;
+mod query_data;
 mod system_param;
 
 use proc_macro::TokenStream;
@@ -32,6 +33,32 @@ pub fn derive_resource(input: TokenStream) -> TokenStream {
             impl #impl_generics ::flux_ecs::Resource for #name #type_generics #where_clause {}
         })
     })
+}
+
+/// Derives `QueryData` for a struct of query data, so that what is fetched
+/// has names.
+///
+/// References are written with the lifetime `'static`. The derive adds a
+/// struct called like this one plus `Item`, with the same fields, for what
+/// the query yields, and `ReadOnlyItem` for what it yields when it only
+/// reads:
+///
+/// ```ignore
+/// #[derive(QueryData)]
+/// struct Body {
+///     position: &'static mut Position,
+///     velocity: &'static Velocity,
+/// }
+///
+/// fn integrate(mut bodies: Query<Body>) {
+///     for body in &mut bodies {
+///         body.position.0 += body.velocity.0;
+///     }
+/// }
+/// ```
+#[proc_macro_derive(QueryData)]
+pub fn derive_query_data(input: TokenStream) -> TokenStream {
+    expand(input, query_data::derive)
 }
 
 /// Derives `SystemParam` for a struct of

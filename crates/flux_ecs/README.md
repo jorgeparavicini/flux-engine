@@ -1,0 +1,68 @@
+# flux_ecs
+
+The entity component system of the Flux engine.
+
+```rust
+use flux_ecs::{Commands, Component, Entity, IntoSystems, Query, Res, Resource, Schedule, World};
+
+#[derive(Component)]
+struct Position(f32);
+#[derive(Component)]
+struct Velocity(f32);
+#[derive(Resource)]
+struct Time { delta: f32 }
+
+fn integrate(time: Res<Time>, mut bodies: Query<(&mut Position, &Velocity)>) {
+    for (position, velocity) in &mut bodies {
+        position.0 += velocity.0 * time.delta;
+    }
+}
+
+fn despawn_far(bodies: Query<(Entity, &Position)>, mut commands: Commands) {
+    for (entity, position) in &bodies {
+        if position.0 > 100.0 {
+            commands.entity(entity).despawn();
+        }
+    }
+}
+
+let mut world = World::new();
+world.insert_resource(Time { delta: 0.5 });
+world.spawn_batch((0..100).map(|n| (Position(0.0), Velocity(n as f32))));
+
+let mut schedule = Schedule::new();
+schedule.add((integrate, despawn_far).chain());
+schedule.run(&mut world)?;
+# Ok::<(), flux_ecs::ScheduleError>(())
+```
+
+`cargo run -p flux_ecs --example asteroids` is a small game without graphics
+that uses most of what there is.
+
+## What to expect
+
+- **The outcome never depends on threads.** Systems run in parallel where
+  nobody can tell, entity ids included.
+- **Ordering is explicit or reported.** `Schedule::implicit_order` lists the
+  pairs of systems that only the order of setup code keeps apart.
+- **A system sees everything done by those it goes after**, commands included.
+  There are no sync points to place.
+- **A failing system cancels what was told to go after it**, not the frame, and
+  misses no change or event when it runs again.
+- **Two kinds of storage.** Tables for speed; `#[component(sparse)]` for what
+  comes and goes.
+- **Change detection you can choose.** `#[component(tracked)]` is exact per
+  entity; everything else is tracked per 256 rows for next to nothing.
+- **Relations** such as `ChildOf(parent)` are components with an index and a
+  policy for when the target dies.
+- **Mistakes are compile errors** where that is possible: a query that aliases
+  itself, `Changed` on an untracked component, writing a relation in place.
+
+## What it does not do
+
+- No components defined at run time, and no reflection.
+- One target per relation and source; no wildcard queries over relations.
+- It needs the nightly compiler that the engine pins.
+
+[DESIGN.md](DESIGN.md) explains how it works and what was traded for what.
+[comparison](comparison) measures it against bevy, hecs, shipyard and flecs.

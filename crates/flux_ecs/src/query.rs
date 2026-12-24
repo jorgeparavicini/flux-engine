@@ -3,6 +3,8 @@
 mod data;
 mod filter;
 mod iter;
+mod lookup;
+mod par;
 mod shape;
 mod state;
 mod term;
@@ -10,6 +12,8 @@ mod term;
 pub use data::{Contiguous, Has, QueryData, ReadOnlyQueryData};
 pub use filter::{Added, Changed, MaybeChanged, Or, QueryFilter, With, Without};
 pub use iter::QueryIter;
+pub use lookup::QueryLookup;
+pub use shape::Shape;
 pub use state::{PreparedQuery, QueryState, prepare};
 pub use term::{Row, TableView, Term};
 
@@ -138,19 +142,19 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// Visits every match, reading only.
     #[must_use]
     pub fn iter(&self) -> QueryIter<'_, 's, D::ReadOnly, F> {
-        QueryIter::new(self.read_only())
+        Spans::new(self.read_only()).into()
     }
 
     /// Visits every match.
     pub fn iter_mut(&mut self) -> QueryIter<'_, 's, D, F> {
         // SAFETY: `self` stays mutably borrowed.
-        QueryIter::new(unsafe { self.duplicate() })
+        Spans::new(unsafe { self.duplicate() }).into()
     }
 
     /// Visits every match, for as long as the world is borrowed.
     #[must_use]
     pub fn into_iter_mut(self) -> QueryIter<'w, 's, D, F> {
-        QueryIter::new(self)
+        Spans::new(self).into()
     }
 
     /// What the query fetches from `entity`, reading only.
@@ -215,22 +219,21 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         let Some(&Some(plans)) = self.by_table.get(at.table.index()) else {
             return Err(QueryError::NoMatch(entity));
         };
-        let row = Row {
-            entity,
-            index: at.row as usize,
-        };
         // SAFETY: the plans belong to this table, which holds the row; the
         // caller excludes aliasing.
         unsafe {
             let columns = self.bind(plans, self.world.structure.tables.get(at.table));
-            if columns.next_blocks(row.index, row.index + 1).is_empty() {
-                return Err(QueryError::NoMatch(entity));
-            }
-            if !Columns::<D, F>::SELECTS_ROWS {
-                columns.touch(row.index..row.index + 1);
-            }
-            columns.visit(row).ok_or(QueryError::NoMatch(entity))
+            columns.get(entity, at.row as usize)
         }
+    }
+
+    /// Prepares for looking up many entities, reading only.
+    ///
+    /// [`get`](Self::get) finds everything out anew each time. This does it
+    /// once per table up front, which pays off from a few dozen lookups on.
+    #[must_use]
+    pub fn lookup(&self) -> QueryLookup<'_, D::ReadOnly, F> {
+        QueryLookup::new(&self.read_only())
     }
 
     /// The only match, reading only.
@@ -287,7 +290,44 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     pub fn par_for_each_batched(&mut self, rows: usize, visit: impl Fn(D::Item<'_>) + Send + Sync) {
         // SAFETY: `self` stays mutably borrowed.
         let query = unsafe { self.duplicate() };
-        iter::par_for_each(query, rows.max(1), &visit);
+        par::visit(Spans::new(query).split(rows), &|batch| {
+            batch.for_each(&visit);
+        });
+    }
+
+    /// Calls `map` with every match, on several threads, and collects what it
+    /// returns in the order in which [`iter`](Self::iter) visits.
+    ///
+    /// The outcome does not depend on the number of threads, which makes this
+    /// the way to spawn, despawn or send events based on parallel work:
+    /// collect first, then go through the result.
+    ///
+    /// ```
+    /// # use flux_ecs::{Commands, Component, Entity, Query, World};
+    /// #[derive(Component)]
+    /// struct Health(i32);
+    ///
+    /// fn bury(mut healths: Query<(Entity, &Health)>, mut commands: Commands) {
+    ///     let dead = healths.par_filter_map(256, |(entity, health)| (health.0 <= 0).then_some(entity));
+    ///     for entity in dead {
+    ///         commands.entity(entity).despawn();
+    ///     }
+    /// }
+    /// # let mut world = World::new();
+    /// # world.spawn_batch((-2..3).map(Health));
+    /// # world.run_system(bury).unwrap();
+    /// # assert_eq!(world.len(), 2);
+    /// ```
+    pub fn par_filter_map<T: Send>(
+        &mut self,
+        rows: usize,
+        map: impl Fn(D::Item<'_>) -> Option<T> + Send + Sync,
+    ) -> Vec<T> {
+        // SAFETY: `self` stays mutably borrowed.
+        let query = unsafe { self.duplicate() };
+        par::collect(Spans::new(query).split(rows), &|batch| {
+            batch.filter_map(&map).collect()
+        })
     }
 
     /// Visits every match as slices of consecutive entities, one per

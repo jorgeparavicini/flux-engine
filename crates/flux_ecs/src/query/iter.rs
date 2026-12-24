@@ -1,4 +1,4 @@
-use super::{Columns, Query, QueryData, QueryFilter, ReadOnlyQueryData, Row, Term};
+use super::{Columns, Query, QueryData, QueryError, QueryFilter, ReadOnlyQueryData, Row, Term};
 use crate::Entity;
 use crate::storage::BLOCK_ROWS;
 use std::iter::FusedIterator;
@@ -38,7 +38,9 @@ enum Source<'w> {
         /// The first row of the current table not yet looked at.
         next_row: usize,
     },
-    /// Go through the entities of a small sparse set.
+    /// Go through some rows of the matched table at `position`.
+    Rows { position: usize, rows: Range<usize> },
+    /// Go through the entities of a small sparse set, or part of it.
     Set(std::slice::Iter<'w, Entity>),
 }
 
@@ -71,7 +73,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
 
     /// The next span: a table's columns, and rows of it.
     #[inline]
-    pub fn next(&mut self) -> Option<(Columns<'w, D, F>, Range<usize>)> {
+    pub(super) fn next(&mut self) -> Option<(Columns<'w, D, F>, Range<usize>)> {
         let structure = &self.query.world.structure;
         let (columns, rows) = match &mut self.source {
             Source::Tables {
@@ -80,6 +82,10 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
             } => loop {
                 let &(table, plans) = self.query.matched.get(*next_table)?;
                 let table = structure.tables.get(table);
+                if table.len() == 0 {
+                    *next_table += 1;
+                    continue;
+                }
                 // SAFETY: the items of different spans never alias, and the
                 // query's user vouches for everything else.
                 let columns = unsafe { self.query.bind(plans, table) };
@@ -93,12 +99,21 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                     break (columns, rows);
                 }
             },
+            Source::Rows { position, rows } => {
+                if rows.start == rows.end {
+                    return None;
+                }
+                let (table, plans) = self.query.matched[*position];
+                // SAFETY: as above; no other part of the query has the rows.
+                let columns = unsafe { self.query.bind(plans, structure.tables.get(table)) };
+                let selected = columns.next_blocks(rows.start, rows.end);
+                rows.start = selected.end;
+                (columns, selected)
+            }
             Source::Set(entities) => loop {
                 let &entity = entities.next()?;
-                let at = structure
-                    .entities
-                    .location(entity)
-                    .expect("has a component");
+                let at = structure.entities.location(entity);
+                let at = at.expect("it has a component");
                 if let Some(plans) = self.query.by_table[at.table.index()] {
                     let table = structure.tables.get(at.table);
                     // SAFETY: as above; every entity is in a set only once.
@@ -115,6 +130,38 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
             columns.touch(rows.clone());
         }
         Some((columns, rows))
+    }
+
+    /// Divides what is to be visited into parts of at most `rows` rows, which
+    /// different threads may visit. Together they visit the same in the same
+    /// order.
+    pub fn split(self, rows: usize) -> Vec<QueryIter<'w, 's, D, F>> {
+        let rows = rows.max(1);
+        let part = |source| {
+            QueryIter::from(Self {
+                // SAFETY: the parts have no entity in common.
+                query: unsafe { self.query.duplicate() },
+                source,
+            })
+        };
+        if let Source::Set(entities) = &self.source {
+            let chunks = entities.as_slice().chunks(rows);
+            return chunks
+                .map(|chunk| part(Source::Set(chunk.iter())))
+                .collect();
+        }
+        let tables = &self.query.world.structure.tables;
+        let matched = self.query.matched.iter().enumerate();
+        matched
+            .flat_map(|(position, &(table, _))| {
+                let len = tables.get(table).len();
+                (0..len).step_by(rows).map(move |start| Source::Rows {
+                    position,
+                    rows: start..len.min(start.saturating_add(rows)),
+                })
+            })
+            .map(part)
+            .collect()
     }
 }
 
@@ -144,7 +191,7 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
     ///
     /// The row is part of a span of these columns, and is visited once.
     #[inline]
-    pub unsafe fn visit(&self, row: Row) -> Option<D::Item<'w>> {
+    unsafe fn visit(&self, row: Row) -> Option<D::Item<'w>> {
         if Self::SELECTS_ROWS {
             if !self.selects(row) {
                 return None;
@@ -154,6 +201,25 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
         // SAFETY: the row exists and is selected; the caller excludes
         // aliasing.
         Some(unsafe { D::item(&self.data, row) })
+    }
+
+    /// The item of one entity, looked up by itself.
+    ///
+    /// # Safety
+    ///
+    /// The entity is in the table that these columns are of, at `index`, and
+    /// the item does not alias others.
+    #[inline]
+    pub unsafe fn get(&self, entity: Entity, index: usize) -> Result<D::Item<'w>, QueryError> {
+        if self.next_blocks(index, index + 1).is_empty() {
+            return Err(QueryError::NoMatch(entity));
+        }
+        if !Self::SELECTS_ROWS {
+            self.touch(index..index + 1);
+        }
+        // SAFETY: passed on from the caller.
+        let item = unsafe { self.visit(Row { entity, index }) };
+        item.ok_or(QueryError::NoMatch(entity))
     }
 
     /// [`visit`](Self::visit), by row number.
@@ -181,10 +247,10 @@ pub struct QueryIter<'w, 's, D: QueryData, F: QueryFilter = ()> {
     rows: Range<usize>,
 }
 
-impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
-    pub(super) fn new(query: Query<'w, 's, D, F>) -> Self {
+impl<'w, 's, D: QueryData, F: QueryFilter> From<Spans<'w, 's, D, F>> for QueryIter<'w, 's, D, F> {
+    fn from(spans: Spans<'w, 's, D, F>) -> Self {
         Self {
-            spans: Spans::new(query),
+            spans,
             columns: None,
             rows: 0..0,
         }
@@ -237,47 +303,6 @@ impl<D: ReadOnlyQueryData, F: QueryFilter> Clone for QueryIter<'_, '_, D, F> {
             spans: self.spans.clone(),
             columns: self.columns,
             rows: self.rows.clone(),
-        }
-    }
-}
-
-/// Rows of one table, visited by one thread.
-type Batch<'w, D, F> = (Columns<'w, D, F>, Range<usize>);
-
-/// See [`Query::par_for_each_batched`].
-pub fn par_for_each<D: QueryData, F: QueryFilter>(
-    query: Query<'_, '_, D, F>,
-    batch: usize,
-    visit: &(impl Fn(D::Item<'_>) + Send + Sync),
-) {
-    let mut spans = Spans::new(query);
-    let mut batches = Vec::new();
-    while let Some((columns, rows)) = spans.next() {
-        let starts = rows.clone().step_by(batch);
-        batches.extend(starts.map(|start| (columns, start..rows.end.min(start + batch))));
-    }
-    split(&batches, batch, visit);
-}
-
-/// Halves the work until a part is no more than one batch, which matters when
-/// batches are single rows.
-fn split<D: QueryData, F: QueryFilter>(
-    batches: &[Batch<'_, D, F>],
-    batch: usize,
-    visit: &(impl Fn(D::Item<'_>) + Send + Sync),
-) {
-    let rows: usize = batches.iter().map(|(_, rows)| rows.len()).sum();
-    if batches.len() > 1 && rows > batch {
-        let (left, right) = batches.split_at(batches.len() / 2);
-        rayon_core::join(|| split(left, batch, visit), || split(right, batch, visit));
-        return;
-    }
-    for (columns, rows) in batches {
-        for row in rows.clone() {
-            // SAFETY: batches are disjoint ranges of selected spans.
-            if let Some(item) = unsafe { columns.visit_at(row) } {
-                visit(item);
-            }
         }
     }
 }

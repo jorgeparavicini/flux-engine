@@ -1,8 +1,8 @@
 //! Queries, filters and change detection.
 
 use flux_ecs::{
-    Added, Changed, Component, Entity, MaybeChanged, Mut, Or, Query, QueryError, QueryFilter,
-    QueryState, SingleError, With, Without, World,
+    Added, Changed, Component, Entity, Has, MaybeChanged, Mut, Or, Query, QueryData, QueryError,
+    QueryFilter, QueryState, SingleError, With, Without, World,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -275,4 +275,87 @@ fn queries_can_be_nested_when_they_only_read() {
         pairs.sum::<u32>()
     });
     assert_eq!(products.unwrap(), 36);
+}
+
+#[test]
+fn a_prepared_lookup_finds_what_get_finds() {
+    let mut world = World::new();
+    let entities = world.spawn_batch((0..50).map(A));
+    for &entity in entities.iter().step_by(3) {
+        world.insert(entity, S(1));
+    }
+    world.despawn(entities[0]);
+    world.insert(entities[1], Tag);
+    let mut state = world.query_filtered::<(&A, Option<&S>), Without<Tag>>();
+    let query = state.read(&world);
+    let lookup = query.lookup();
+    for &entity in &entities {
+        assert_eq!(lookup.get(entity), query.get(entity));
+    }
+}
+
+#[test]
+fn parallel_results_come_in_visiting_order() {
+    let mut world = World::new();
+    let n = if cfg!(miri) { 100 } else { 10_000 };
+    let entities = world.spawn_batch((0..n).map(|n| (A(n), T(n))));
+    for (position, &entity) in entities.iter().enumerate() {
+        if position % 7 == 0 {
+            world.insert(entity, S(0));
+        }
+        if position % 2 == 0 {
+            world.insert(entity, Tag);
+        }
+    }
+    let mut all = world.query::<&mut A>();
+    let mut few = world.query_filtered::<&mut A, With<S>>();
+    let map = |a: &mut A| (!a.0.is_multiple_of(5)).then_some(a.0);
+    let expected: Vec<u32> = all.on(&mut world).iter_mut().filter_map(map).collect();
+    assert_eq!(all.on(&mut world).par_filter_map(13, map), expected);
+    let expected: Vec<u32> = few.on(&mut world).iter_mut().filter_map(map).collect();
+    assert_eq!(few.on(&mut world).par_filter_map(3, map), expected);
+}
+
+#[test]
+fn shrinking_changes_nothing_but_memory() {
+    let mut world = World::new();
+    let entities = world.spawn_batch((0..100).map(|n| (A(n), S(n))));
+    world.despawn_batch(entities.iter().copied().skip(3));
+    world.shrink_to_fit();
+    world.insert_batch([(entities[0], Tag), (entities[2], Tag)]);
+    world.shrink_to_fit();
+    world.spawn((A(100), S(100)));
+    let mut state = world.query::<(&A, &S)>();
+    let mut found: Vec<_> = state
+        .on(&mut world)
+        .iter()
+        .map(|(a, s)| (a.0, s.0))
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, [(0, 0), (1, 1), (2, 2), (100, 100)]);
+}
+
+#[test]
+fn derived_query_data_has_names() {
+    #[derive(QueryData)]
+    struct Unit {
+        entity: Entity,
+        health: &'static mut T,
+        shield: Option<&'static S>,
+        armour: (&'static A, Has<Tag>),
+    }
+
+    let mut world = World::new();
+    let bare = world.spawn((T(10), A(1)));
+    let shielded = world.spawn((T(10), A(2), S(5), Tag));
+    world.spawn(T(10));
+    let mut units = world.query::<Unit>();
+    for mut unit in &mut units.on(&mut world) {
+        let (armour, is_tagged) = unit.armour;
+        assert_eq!(is_tagged, unit.entity == shielded);
+        unit.health.0 -= 5 - unit.shield.map_or(0, |shield| shield.0) + armour.0;
+    }
+    let units = units.on(&mut world);
+    let healths = [bare, shielded].map(|entity| units.get(entity).unwrap().health.0);
+    assert_eq!(healths, [4, 8]);
 }

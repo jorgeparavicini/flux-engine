@@ -13,6 +13,7 @@ impl Engine for Flecs {
     type Entity = Entity;
     type Moving = Query<(&'static mut Position, &'static Velocity)>;
     type Fragmented = Query<&'static mut Data>;
+    type Reading = ();
 
     fn world() -> World {
         let world = World::new();
@@ -22,23 +23,34 @@ impl Engine for Flecs {
         world
     }
 
+    /// Deferred, so that each entity goes straight to its final table.
     fn spawn_each(world: &mut World, count: usize) -> Vec<Entity> {
         (0..count)
             .map(|_| {
                 let (transform, position, rotation, velocity) = body();
-                world
+                world.defer_begin();
+                let entity = world
                     .entity()
                     .set(transform)
                     .set(position)
                     .set(rotation)
                     .set(velocity)
-                    .id()
+                    .id();
+                world.defer_end();
+                entity
             })
             .collect()
     }
 
     fn spawn_bulk(world: &mut World, count: usize) {
-        Self::spawn_each(world, count);
+        let (transform, position, rotation, velocity) = body();
+        world
+            .entity_bulk(u32::try_from(count).expect("a benchmark's worth"))
+            .set(&vec![transform; count])
+            .set(&vec![position; count])
+            .set(&vec![rotation; count])
+            .set(&vec![velocity; count])
+            .build();
     }
 
     fn spawn_fragments(world: &mut World, count: usize) {
@@ -95,7 +107,9 @@ impl Engine for Flecs {
         }
     }
 
-    fn lookup(world: &mut World, entities: &[Entity]) -> f32 {
+    fn reading(_world: &mut World) -> Self::Reading {}
+
+    fn lookup(world: &mut World, (): &mut (), entities: &[Entity]) -> f32 {
         entities
             .iter()
             .map(|&entity| {

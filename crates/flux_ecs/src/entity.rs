@@ -194,14 +194,17 @@ impl Entities {
         record(&mut self.slots.get_mut(entity.index()).ties);
     }
 
-    /// Ends `entity`'s life. Returns false if it was not alive.
-    pub fn free(&mut self, entity: Entity) -> bool {
-        if !self.is_alive(entity) {
-            return false;
-        }
+    /// Ends the life of `entity`, which is alive, and returns where it was and
+    /// what it was tied to.
+    #[inline]
+    pub fn free(&mut self, entity: Entity) -> (Option<Location>, Ties) {
+        debug_assert!(self.is_alive(entity), "freed a dead entity");
         let slot = self.slots.get_mut(entity.index());
-        slot.state = State::Free;
-        slot.ties = Ties::default();
+        let ties = std::mem::take(&mut slot.ties);
+        let location = match std::mem::take(&mut slot.state) {
+            State::Placed(location) => Some(location),
+            State::Free | State::Pending => None,
+        };
         self.alive -= 1;
         // A slot whose generations are used up is retired rather than
         // wrapped, so an old handle can never come back to life.
@@ -209,7 +212,7 @@ impl Entities {
             slot.generation = next;
             self.free.push(entity.index);
         }
-        true
+        (location, ties)
     }
 
     /// The entity a free `index` would produce.
@@ -375,13 +378,11 @@ mod tests {
         let mut entities = Entities::default();
         let old = entities.alloc();
         entities.place(old, HERE);
-        assert!(entities.free(old));
+        assert_eq!(entities.free(old), (Some(HERE), Ties::default()));
         let new = entities.alloc();
         assert_eq!(new.index(), old.index());
         assert!(entities.is_alive(new) && !entities.is_alive(old));
         assert_eq!(entities.location(old), None);
-        assert!(!entities.free(old), "a stale handle frees nothing");
-        assert!(entities.is_alive(new));
     }
 
     #[test]
@@ -403,7 +404,7 @@ mod tests {
             generation: NonZeroU32::MAX,
             ..first
         };
-        assert!(entities.free(last));
+        entities.free(last);
         assert!(!entities.is_alive(last));
         assert!((0..2 * PAGE).all(|_| entities.alloc().index() != first.index()));
     }
@@ -446,7 +447,10 @@ mod tests {
                     }
                     1 | 2 if !log.is_empty() => {
                         let entity = log[pick % log.len()];
-                        prop_assert_eq!(entities.free(entity), live.remove(&entity));
+                        prop_assert_eq!(entities.is_alive(entity), live.contains(&entity));
+                        if live.remove(&entity) {
+                            entities.free(entity);
+                        }
                     }
                     _ => {
                         let taken = [pick % 7, 0, pick % 3 * 700, pick % 2];

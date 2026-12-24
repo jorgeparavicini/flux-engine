@@ -11,6 +11,7 @@ impl Engine for Hecs {
     type Entity = Entity;
     type Moving = PreparedQuery<(&'static mut Position, &'static Velocity)>;
     type Fragmented = PreparedQuery<&'static mut Data>;
+    type Reading = ();
 
     fn world() -> World {
         World::new()
@@ -84,7 +85,9 @@ impl Engine for Hecs {
         }
     }
 
-    fn lookup(world: &mut World, entities: &[Entity]) -> f32 {
+    fn reading(_world: &mut World) -> Self::Reading {}
+
+    fn lookup(world: &mut World, (): &mut (), entities: &[Entity]) -> f32 {
         let view = world.view_mut::<&Position>();
         entities
             .iter()

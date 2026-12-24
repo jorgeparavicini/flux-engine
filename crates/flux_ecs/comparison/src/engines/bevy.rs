@@ -19,6 +19,7 @@ impl Engine for Bevy {
     type Entity = Entity;
     type Moving = QueryState<(&'static mut Position, &'static Velocity)>;
     type Fragmented = QueryState<&'static mut Data>;
+    type Reading = QueryState<&'static Position>;
 
     fn world() -> World {
         World::new()
@@ -86,10 +87,15 @@ impl Engine for Bevy {
         }
     }
 
-    fn lookup(world: &mut World, entities: &[Entity]) -> f32 {
+    fn reading(world: &mut World) -> Self::Reading {
+        world.query()
+    }
+
+    fn lookup(world: &mut World, reading: &mut Self::Reading, entities: &[Entity]) -> f32 {
+        let positions = reading.query(world);
         entities
             .iter()
-            .filter_map(|&entity| world.get::<Position>(entity))
+            .filter_map(|&entity| positions.get(entity).ok())
             .map(|position| position.0[0])
             .sum()
     }

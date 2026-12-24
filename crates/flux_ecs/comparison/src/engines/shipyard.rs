@@ -14,6 +14,7 @@ impl Engine for Shipyard {
     type Entity = EntityId;
     type Moving = ();
     type Fragmented = ();
+    type Reading = ();
 
     fn world() -> World {
         World::new()
@@ -83,7 +84,9 @@ impl Engine for Shipyard {
         }
     }
 
-    fn lookup(world: &mut World, entities: &[EntityId]) -> f32 {
+    fn reading(_world: &mut World) -> Self::Reading {}
+
+    fn lookup(world: &mut World, (): &mut (), entities: &[EntityId]) -> f32 {
         world.run(|positions: View<Position>| {
             entities
                 .iter()

@@ -636,6 +636,28 @@ fn a_condition_for_a_group_is_asked_once() {
 }
 
 #[test]
+fn a_condition_sees_what_its_systems_go_after() {
+    fn insert(mut commands: Commands) {
+        commands.insert_resource(Counter(0));
+    }
+    fn exists(counter: Option<Res<Counter>>) -> bool {
+        counter.is_some()
+    }
+    fn count(mut counter: ResMut<Counter>) {
+        counter.0 += 1;
+    }
+    fn count_again(mut counter: ResMut<Counter>) {
+        counter.0 += 10;
+    }
+    let group = (count.after(insert), count_again.after(count));
+    let mut world = World::new();
+    schedule((group.run_if(exists), insert))
+        .run(&mut world)
+        .unwrap();
+    assert_eq!(world.resource(), Some(&Counter(11)));
+}
+
+#[test]
 fn a_system_without_its_single_entity_is_skipped_quietly() {
     fn follow(_player: Single<&A, With<Tag>>, mut counter: ResMut<Counter>) {
         counter.0 += 1;

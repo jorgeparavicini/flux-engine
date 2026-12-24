@@ -129,6 +129,20 @@ impl World {
         bundles.map(|bundle| spawner.spawn(bundle)).collect()
     }
 
+    /// Destroys many entities; see [`despawn`](Self::despawn). Those that are
+    /// dead already are ignored.
+    pub fn despawn_batch(&mut self, entities: impl IntoIterator<Item = Entity>) {
+        for entity in entities {
+            self.despawn(entity);
+        }
+    }
+
+    /// Returns memory that storage does not need for the entities there are.
+    /// Without this it keeps what it needed at its peak.
+    pub fn shrink_to_fit(&mut self) {
+        self.structure.shrink_to_fit();
+    }
+
     /// Makes room for `count` more entities with exactly the components of
     /// `B`, so that spawning them does not have to grow storage.
     pub fn reserve<B: Bundle>(&mut self, count: usize) {
@@ -229,6 +243,14 @@ impl World {
         let replaced = self.structure.insert(entity, id, bundle, self.tick);
         self.arrived(id, &[entity], replaced);
         true
+    }
+
+    /// Adds a bundle to each of many entities; see [`insert`](Self::insert).
+    /// Those that are dead are ignored.
+    pub fn insert_batch<B: Bundle>(&mut self, bundles: impl IntoIterator<Item = (Entity, B)>) {
+        for (entity, bundle) in bundles {
+            self.insert(entity, bundle);
+        }
     }
 
     /// Removes and drops those of the bundle's components that `entity` has.

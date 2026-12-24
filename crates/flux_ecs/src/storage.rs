@@ -64,6 +64,10 @@ impl Tables {
         &mut self.list[id.index()]
     }
 
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Table> {
+        self.list.iter_mut()
+    }
+
     /// Two different tables at once.
     ///
     /// # Panics
@@ -83,13 +87,8 @@ impl Tables {
         }
     }
 
-    /// Tables are only ever added, so a reader that remembers this number
-    /// knows which ones it has not seen.
-    pub const fn len(&self) -> usize {
-        self.list.len()
-    }
-
-    /// The tables from the `first`-th on, with their ids.
+    /// The tables from the `first`-th on, with their ids. Tables are only ever
+    /// added, so whoever remembers how many there were can ask for the rest.
     pub fn iter_from(&self, first: usize) -> impl Iterator<Item = (TableId, &Table)> {
         let first_id = u32::try_from(first).expect("table ids fit");
         (first_id..).map(TableId).zip(&self.list[first..])

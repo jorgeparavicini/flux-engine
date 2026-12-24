@@ -48,6 +48,11 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 #![warn(missing_docs)]
 
+/// Compiles the examples in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 // Lets the derives, which name this crate, be used inside it.
 extern crate self as flux_ecs;
 
@@ -78,6 +83,7 @@ mod access;
 mod bundle;
 mod command;
 mod component;
+pub mod condition;
 mod entity;
 mod entity_map;
 mod event;
@@ -99,7 +105,7 @@ pub use command::{Commands, EntityCommands};
 pub use component::{Component, Immutable, Storage, Tracked, Untracked};
 pub use entity::Entity;
 pub use event::{EventReader, EventWriter};
-pub use flux_ecs_macros::{Bundle, Component, Resource, SystemParam};
+pub use flux_ecs_macros::{Bundle, Component, QueryData, Resource, SystemParam};
 pub use hierarchy::propagate;
 pub use query::{
     Added, Changed, Contiguous, Has, MaybeChanged, Or, Query, QueryData, QueryError, QueryFilter,
@@ -119,9 +125,12 @@ pub use world::{DeferredWorld, World};
 /// What the derives expand to; not for direct use.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::access::SystemAccess;
+    pub use crate::access::{QueryAccess, SystemAccess};
     pub use crate::bundle::Visitor;
     pub use crate::component::{ComponentId, Components};
+    pub use crate::query::{Row, Shape, TableView, Term};
     pub use crate::relation::RelationKind;
+    pub use crate::storage::Table;
+    pub use crate::structure::Structure;
     pub use crate::system::{ParamError, SystemCx};
 }

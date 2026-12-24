@@ -1,0 +1,247 @@
+//! The scheduler against an independent account of what it promises.
+//!
+//! Random schedules run for real, on the pool and on one thread. The oracle
+//! below replays them the simplest way possible: one system after another, in
+//! an order derived from the documentation rather than from the planner.
+
+use flux_ecs::{
+    BoxError, Commands, Component, Entity, IntoSystems, Query, ResMut, Resource, Schedule,
+    SystemSet, World,
+};
+use proptest::prelude::*;
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+/// Which systems there are is fixed; what they do is not.
+const SYSTEMS: usize = 6;
+const CELLS: usize = 3;
+
+#[derive(Debug, Clone)]
+struct Plan {
+    systems: Vec<Behaviour>,
+    /// Pairs of which the first goes before the second.
+    order: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone)]
+struct Behaviour {
+    /// The cell it appends its number to.
+    writes: Option<usize>,
+    reads: Option<usize>,
+    /// Whether it takes `Commands`, and spawns something.
+    spawns: bool,
+    fails: bool,
+}
+
+fn plan() -> impl Strategy<Value = Plan> {
+    let cell = || prop::option::of(0..CELLS);
+    let behaviour = (cell(), cell(), any::<bool>(), prop::bool::weighted(0.15)).prop_map(
+        |(writes, reads, spawns, fails)| Behaviour {
+            writes,
+            reads,
+            spawns,
+            fails,
+        },
+    );
+    (
+        prop::collection::vec(behaviour, SYSTEMS),
+        prop::collection::vec((0..SYSTEMS, 0..SYSTEMS), 0..5),
+        Just((0..SYSTEMS).collect::<Vec<_>>()).prop_shuffle(),
+    )
+        .prop_map(|(systems, pairs, rank)| Plan {
+            systems,
+            // Ranked at random, so that constraints often go against the
+            // order of insertion but never form a cycle.
+            order: pairs
+                .into_iter()
+                .filter(|(a, b)| rank[*a] < rank[*b])
+                .collect(),
+        })
+}
+
+/// What a system noted about its run.
+#[derive(Debug, Clone, PartialEq)]
+struct Report {
+    /// The numbers it found in the cell it reads.
+    read: Vec<usize>,
+    /// Which systems' entities it saw.
+    seen: BTreeSet<usize>,
+}
+
+#[derive(Resource)]
+struct Cell<const C: usize>(Vec<usize>);
+#[derive(Component)]
+struct SpawnedBy(usize);
+#[derive(Debug, PartialEq, Clone, Copy)]
+struct Nth(usize);
+impl SystemSet for Nth {}
+
+type Reports = std::sync::Arc<Mutex<Vec<Option<Report>>>>;
+
+/// Adds system `n` to the schedule. What it touches has to be in its type, so
+/// there is one closure per combination.
+fn add(schedule: &mut Schedule, n: usize, plan: &Plan, reports: &Reports) {
+    let Behaviour {
+        writes,
+        reads,
+        spawns,
+        fails,
+    } = plan.systems[n].clone();
+    let reports = Reports::clone(reports);
+    let note = move |read: &[usize], entities: &Query<&SpawnedBy>| -> Result<(), BoxError> {
+        reports.lock().unwrap()[n] = Some(Report {
+            read: read.to_vec(),
+            seen: entities.iter().map(|spawned| spawned.0).collect(),
+        });
+        if fails {
+            Err("as planned".into())
+        } else {
+            Ok(())
+        }
+    };
+    let before = plan.order.iter().filter(|(first, _)| *first == n);
+    let before: Vec<usize> = before.map(|(_, second)| *second).collect();
+    let constrain = |mut systems: flux_ecs::Systems| {
+        systems = systems.in_set(Nth(n));
+        for &second in &before {
+            systems = systems.before(Nth(second));
+        }
+        systems
+    };
+
+    macro_rules! with_cells {
+        ($(($w:tt, $r:tt))*) => {
+            match (writes, reads, spawns) {
+                $(
+                    (Some($w), Some($r), true) => constrain((
+                        move |mut w: ResMut<Cell<$w>>, r: flux_ecs::Res<Cell<$r>>, e: Query<&SpawnedBy>, mut c: Commands| {
+                            w.0.push(n);
+                            c.spawn(SpawnedBy(n));
+                            note(&r.0, &e)
+                        },
+                    ).in_set(Nth(n))),
+                    (Some($w), Some($r), false) => constrain((
+                        move |mut w: ResMut<Cell<$w>>, r: flux_ecs::Res<Cell<$r>>, e: Query<&SpawnedBy>| {
+                            w.0.push(n);
+                            note(&r.0, &e)
+                        },
+                    ).in_set(Nth(n))),
+                )*
+                (_, _, true) => constrain((move |e: Query<&SpawnedBy>, mut c: Commands| {
+                    c.spawn(SpawnedBy(n));
+                    note(&[], &e)
+                },).in_set(Nth(n))),
+                _ => constrain((move |e: Query<&SpawnedBy>| note(&[], &e),).in_set(Nth(n))),
+            }
+        };
+    }
+    schedule.add(with_cells!((0, 1)(0, 2)(1, 0)(1, 2)(2, 0)(2, 1)));
+}
+
+/// What a system touches once the combinations without a closure of their own
+/// are mapped to those that have one.
+fn cells(behaviour: &Behaviour) -> Option<(usize, usize)> {
+    let (writes, reads) = (behaviour.writes?, behaviour.reads?);
+    (writes != reads).then_some((writes, reads))
+}
+
+fn conflict(a: &Behaviour, b: &Behaviour) -> bool {
+    match (cells(a), cells(b)) {
+        (Some((w1, r1)), Some((w2, r2))) => w1 == w2 || w1 == r2 || w2 == r1,
+        _ => false,
+    }
+}
+
+/// The order of insertion, refined by the constraints: always the earliest
+/// system whose predecessors are done.
+fn sequence(plan: &Plan) -> Vec<usize> {
+    let mut sequence = Vec::new();
+    while sequence.len() < SYSTEMS {
+        let next = (0..SYSTEMS).find(|n| {
+            let mut order = plan.order.iter();
+            !sequence.contains(n)
+                && order.all(|(first, second)| second != n || sequence.contains(first))
+        });
+        sequence.push(next.expect("no cycle"));
+    }
+    sequence
+}
+
+/// Checks one run's reports, and which entities are left, against what the
+/// documentation promises.
+fn check(plan: &Plan, reports: &[Option<Report>], left: &BTreeSet<usize>) {
+    let sequence = sequence(plan);
+    let position = |n: usize| sequence.iter().position(|&at| at == n).unwrap();
+    let is_ordered = |a: usize, b: usize| plan.order.contains(&(a, b));
+
+    // Whatever was told to go after a failure does not run; all else does.
+    let mut cancelled = [false; SYSTEMS];
+    let mut ran = [false; SYSTEMS];
+    for &n in &sequence {
+        ran[n] = !(0..SYSTEMS).any(|first| is_ordered(first, n) && cancelled[first]);
+        cancelled[n] = !ran[n] || plan.systems[n].fails;
+        assert_eq!(reports[n].is_some(), ran[n], "whether {n} ran");
+    }
+
+    for (n, report) in reports.iter().enumerate() {
+        let Some(report) = report else { continue };
+        // Of systems that conflict, the earlier goes first: a reader finds
+        // exactly what earlier writers wrote.
+        if let Some((_, reads)) = cells(&plan.systems[n]) {
+            let writers = sequence[..position(n)].iter().copied();
+            let expected: Vec<usize> = writers
+                .filter(|&w| {
+                    ran[w] && cells(&plan.systems[w]).is_some_and(|(cell, _)| cell == reads)
+                })
+                .collect();
+            assert_eq!(report.read, expected, "what {n} read");
+        }
+        for spawner in (0..SYSTEMS).filter(|&s| plan.systems[s].spawns && s != n) {
+            let took_effect = ran[spawner] && !plan.systems[spawner].fails;
+            let sees = report.seen.contains(&spawner);
+            // It sees all commands of those it goes after, and none of those
+            // that failed or are later in the sequence.
+            let goes_after = is_ordered(spawner, n)
+                || (position(spawner) < position(n)
+                    && conflict(&plan.systems[spawner], &plan.systems[n]));
+            assert!(!goes_after || sees == took_effect, "{n} after {spawner}");
+            assert!(!sees || took_effect, "{n} saw the work of a failure");
+            assert!(
+                !sees || position(spawner) < position(n),
+                "{n} saw the future"
+            );
+        }
+    }
+    let expected = (0..SYSTEMS)
+        .filter(|&n| plan.systems[n].spawns && ran[n] && !plan.systems[n].fails)
+        .collect();
+    assert_eq!(*left, expected);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 4 } else { 400 }))]
+    #[test]
+    fn schedules_keep_their_promises(plan in plan()) {
+        let run = |single_threaded| {
+            let mut world = World::new();
+            world.insert_resource(Cell::<0>(Vec::new()));
+            world.insert_resource(Cell::<1>(Vec::new()));
+            world.insert_resource(Cell::<2>(Vec::new()));
+            let reports = Reports::new(Mutex::new(vec![None; SYSTEMS]));
+            let mut schedule = Schedule::new();
+            schedule.single_threaded(single_threaded);
+            for n in 0..SYSTEMS {
+                add(&mut schedule, n, &plan, &reports);
+            }
+            let _ = schedule.run(&mut world);
+            let mut left = world.query::<(Entity, &SpawnedBy)>();
+            let left: Vec<(Entity, usize)> =
+                left.on(&mut world).iter().map(|(entity, by)| (entity, by.0)).collect();
+            let reports = reports.lock().unwrap().clone();
+            (reports, left)
+        };
+        let on_pool = run(false);
+        check(&plan, &on_pool.0, &on_pool.1.iter().map(|(_, by)| *by).collect());
+        prop_assert_eq!(on_pool, run(true), "threads make a difference");
+    }
+}

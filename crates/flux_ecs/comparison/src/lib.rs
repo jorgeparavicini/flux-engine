@@ -119,6 +119,8 @@ pub trait Engine {
     type Moving;
     /// A prepared `&mut Data` query.
     type Fragmented;
+    /// Whatever [`lookup`](Self::lookup) can prepare.
+    type Reading;
 
     fn world() -> Self::World;
     /// Spawns `count` bodies one call at a time.
@@ -138,8 +140,13 @@ pub trait Engine {
     fn remove_each(world: &mut Self::World, entities: &[Self::Entity]);
     /// Marks every entity, then none, by whatever is cheapest.
     fn toggle_each(world: &mut Self::World, entities: &[Self::Entity]);
+    fn reading(world: &mut Self::World) -> Self::Reading;
     /// Sums one position lane over `entities`, looked up one by one.
-    fn lookup(world: &mut Self::World, entities: &[Self::Entity]) -> f32;
+    fn lookup(
+        world: &mut Self::World,
+        reading: &mut Self::Reading,
+        entities: &[Self::Entity],
+    ) -> f32;
 }
 
 /// An engine with a scheduler.

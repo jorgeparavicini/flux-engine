@@ -19,15 +19,15 @@ use std::mem::ManuallyDrop;
 /// Every entity of a world and every component value.
 #[derive(Default)]
 pub struct Structure {
-    pub components: Components,
-    pub entities: Entities,
-    pub tables: Tables,
+    pub(crate) components: Components,
+    pub(crate) entities: Entities,
+    pub(crate) tables: Tables,
     /// By component id; `None` for components kept in tables.
     sparse: Vec<Option<SparseSet>>,
     /// The components kept in sparse sets.
     sparse_ids: Vec<ComponentId>,
     relations: Vec<RelationIndex>,
-    pub bundles: Bundles,
+    pub(crate) bundles: Bundles,
     inserts: Plans<InsertPlan>,
     removals: Plans<RemovePlan>,
 }
@@ -123,14 +123,14 @@ impl Replaced {
 
 impl Structure {
     /// `T`'s id, with the storage it needs in place.
-    pub fn register<T: Component>(&mut self) -> ComponentId {
+    pub(crate) fn register<T: Component>(&mut self) -> ComponentId {
         let id = self.components.register::<T>();
         self.prepare_storage();
         id
     }
 
     /// `B`'s id, with the storage its components need in place.
-    pub fn register_bundle<B: Bundle>(&mut self) -> BundleId {
+    pub(crate) fn register_bundle<B: Bundle>(&mut self) -> BundleId {
         let id = self.bundles.register::<B>(&mut self.components);
         self.prepare_storage();
         id
@@ -163,12 +163,19 @@ impl Structure {
         }
     }
 
-    pub fn sparse(&self, id: ComponentId) -> Option<&SparseSet> {
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.tables.iter_mut().for_each(Table::shrink_to_fit);
+        let sets = self.sparse.iter_mut().flatten();
+        sets.for_each(|set| set.table_mut().shrink_to_fit());
+    }
+
+    #[must_use]
+    pub(crate) fn sparse(&self, id: ComponentId) -> Option<&SparseSet> {
         self.sparse[id.index()].as_ref()
     }
 
     /// The sparse components that `entity` has.
-    pub fn sparse_of(&self, entity: Entity) -> impl Iterator<Item = ComponentId> {
+    pub(crate) fn sparse_of(&self, entity: Entity) -> impl Iterator<Item = ComponentId> {
         let has_any = self.entities.is_alive(entity) && self.entities.ties(entity).sparse;
         let candidates = if has_any { &*self.sparse_ids } else { &[] };
         candidates
@@ -179,42 +186,46 @@ impl Structure {
 
     /// The components of `entity` that something reacts to when they leave.
     #[inline]
-    pub fn reacting_to_despawn(&self, entity: Entity) -> Vec<ComponentId> {
+    #[must_use]
+    pub(crate) fn reacting_to_despawn(&self, entity: Entity) -> Vec<ComponentId> {
         let Some(at) = self.entities.location(entity) else {
             return Vec::new();
         };
+        let in_table = self.tables.get(at.table).reacting_to_leaving();
+        if in_table.is_empty() && !self.entities.ties(entity).sparse {
+            return Vec::new();
+        }
         let reacts = |id: &ComponentId| self.components.info(*id).reactions.on_leaving();
-        let in_table = self
-            .tables
-            .get(at.table)
-            .reacting_to_leaving()
-            .iter()
-            .copied();
         in_table
+            .iter()
+            .copied()
             .chain(self.sparse_of(entity).filter(reacts))
             .collect()
     }
 
     /// Records that `lifecycle` of component `id` is observed from now on.
-    pub fn observe(&mut self, id: ComponentId, lifecycle: Lifecycle) {
+    pub(crate) fn observe(&mut self, id: ComponentId, lifecycle: Lifecycle) {
         self.components.info_mut(id).reactions.add(lifecycle);
         self.bundles.update_reactions(&self.components);
         self.tables.update_reactions(&self.components);
     }
 
-    pub fn relations(&self) -> &[RelationIndex] {
+    #[must_use]
+    pub(crate) fn relations(&self) -> &[RelationIndex] {
         &self.relations
     }
 
     /// The links of relation `id`.
-    pub fn links(&self, id: ComponentId) -> Option<&Links> {
+    #[must_use]
+    pub(crate) fn links(&self, id: ComponentId) -> Option<&Links> {
         let index = self.relations.iter().find(|index| index.id == id)?;
         Some(&index.links)
     }
 
     /// The table and row that hold `entity`'s value of component `id`.
     #[inline]
-    pub fn find(&self, entity: Entity, id: ComponentId) -> Option<(&Table, usize, usize)> {
+    #[must_use]
+    pub(crate) fn find(&self, entity: Entity, id: ComponentId) -> Option<(&Table, usize, usize)> {
         let location = self.entities.location(entity)?;
         if let Some(set) = &self.sparse[id.index()] {
             return Some((set.table(), 0, set.row(entity)?));
@@ -224,7 +235,7 @@ impl Structure {
     }
 
     /// The components of a live entity.
-    pub fn components_of(&self, entity: Entity) -> impl Iterator<Item = ComponentId> {
+    pub(crate) fn components_of(&self, entity: Entity) -> impl Iterator<Item = ComponentId> {
         let table = self
             .entities
             .location(entity)
@@ -286,7 +297,7 @@ impl Structure {
     /// Gets ready to spawn entities with exactly the components of bundle
     /// `id`.
     #[inline]
-    pub fn spawner(&mut self, id: BundleId, tick: Tick) -> Spawner<'_> {
+    pub(crate) fn spawner(&mut self, id: BundleId, tick: Tick) -> Spawner<'_> {
         let plan = self.insert_plan(TableId::EMPTY, id);
         let plan = &self.inserts.list[plan];
         Spawner {
@@ -300,7 +311,7 @@ impl Structure {
 
     /// Inserts `bundle`, whose id is `id`, into `entity`, which is alive. An
     /// entity without a location gets one. Replaced values are dropped last.
-    pub fn insert<B: Bundle>(
+    pub(crate) fn insert<B: Bundle>(
         &mut self,
         entity: Entity,
         id: BundleId,
@@ -373,7 +384,8 @@ impl Structure {
     }
 
     /// The entity that `entity`'s relation `id` points at.
-    pub fn target_of(&self, entity: Entity, id: ComponentId) -> Option<Entity> {
+    #[must_use]
+    pub(crate) fn target_of(&self, entity: Entity, id: ComponentId) -> Option<Entity> {
         let kind = self.components.info(id).relation?;
         let (table, column, row) = self.find(entity, id)?;
         // SAFETY: the row exists and the column holds the relation `kind`
@@ -383,7 +395,7 @@ impl Structure {
 
     /// Brings the links of `entity` up to date with the relations in bundle
     /// `id`, which it just received.
-    pub fn link(&mut self, entity: Entity, id: BundleId) {
+    pub(crate) fn link(&mut self, entity: Entity, id: BundleId) {
         for position in 0..self.bundles.info(id).relations.len() {
             let relation = self.bundles.info(id).relations[position];
             let target = self.target_of(entity, relation).expect("just received");
@@ -399,7 +411,7 @@ impl Structure {
 
     /// Removes the components of bundle `id` that `entity` has, and drops
     /// their values last.
-    pub fn remove(&mut self, entity: Entity, id: BundleId) {
+    pub(crate) fn remove(&mut self, entity: Entity, id: BundleId) {
         let Some(location) = self.entities.location(entity) else {
             return;
         };
@@ -449,7 +461,7 @@ impl Structure {
     }
 
     /// Takes `T`, whose id is `id` and whose bundle is `bundle`, off `entity`.
-    pub fn take<T: Component>(
+    pub(crate) fn take<T: Component>(
         &mut self,
         entity: Entity,
         id: ComponentId,
@@ -483,15 +495,10 @@ impl Structure {
         Some(value)
     }
 
-    /// Ends `entity`'s life and drops its values last. Its links are gone
+    /// Ends the life of `entity`, which is alive, and drops its values last. Its links are gone
     /// afterwards; links *to* it are the caller's business.
-    pub fn despawn(&mut self, entity: Entity) {
-        if !self.entities.is_alive(entity) {
-            return;
-        }
-        let location = self.entities.location(entity);
-        let ties = self.entities.ties(entity);
-        self.entities.free(entity);
+    pub(crate) fn despawn(&mut self, entity: Entity) {
+        let (location, ties) = self.entities.free(entity);
         if ties.source {
             for index in &mut self.relations {
                 index.links.unlink(entity);

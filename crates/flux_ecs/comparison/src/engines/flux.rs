@@ -15,6 +15,7 @@ impl Engine for Flux {
     type Entity = Entity;
     type Moving = QueryState<(&'static mut Position, &'static Velocity)>;
     type Fragmented = QueryState<&'static mut Data>;
+    type Reading = QueryState<&'static Position>;
 
     fn world() -> World {
         World::new()
@@ -83,9 +84,13 @@ impl Engine for Flux {
         }
     }
 
-    fn lookup(world: &mut World, entities: &[Entity]) -> f32 {
-        let mut state = world.query::<&Position>();
-        let positions = state.read(world);
+    fn reading(world: &mut World) -> Self::Reading {
+        world.query()
+    }
+
+    fn lookup(world: &mut World, reading: &mut Self::Reading, entities: &[Entity]) -> f32 {
+        let positions = reading.read(world);
+        let positions = positions.lookup();
         entities
             .iter()
             .filter_map(|&entity| positions.get(entity).ok())

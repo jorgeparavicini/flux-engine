@@ -94,8 +94,9 @@ fn contest<E: Engine>(c: &mut Criterion) {
     });
 
     let scattered = shuffled(&entities);
+    let mut reading = E::reading(&mut world);
     bench("lookup_10k", &mut |b| {
-        b.iter(|| black_box(E::lookup(&mut world, &scattered)));
+        b.iter(|| black_box(E::lookup(&mut world, &mut reading, &scattered)));
     });
 }
 

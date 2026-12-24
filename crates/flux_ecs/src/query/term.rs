@@ -26,15 +26,21 @@ pub unsafe trait Term {
     /// [`selects_block`](Self::selects_block).
     const SELECTS_BLOCKS: bool = false;
 
+    /// What the term resolved to in one world, such as component ids.
     type State: Send + Sync + 'static;
+    /// How to serve one table, such as column indices.
     type Plan: Copy + Send + Sync + 'static;
+    /// Pointers into one table, for one run.
     type Columns<'w>: Copy + Send + Sync;
 
+    /// Resolves the term and declares what it touches.
     fn init(structure: &mut Structure, access: &mut QueryAccess) -> Self::State;
 
     /// How to serve a table, or `None` if none of its entities match.
     fn plan(state: &Self::State, table: &Table) -> Option<Self::Plan>;
 
+    /// Turns a plan into pointers.
+    ///
     /// # Safety
     ///
     /// `plan` was made for this table with this state.
@@ -44,11 +50,13 @@ pub unsafe trait Term {
         view: TableView<'w>,
     ) -> Self::Columns<'w>;
 
+    /// Whether any entity in a block of rows may match.
     #[inline]
     fn selects_block(_columns: &Self::Columns<'_>, _block: usize) -> bool {
         true
     }
 
+    /// Whether the entity at `row` matches, given that its table does.
     #[inline]
     fn selects(_columns: &Self::Columns<'_>, _row: Row) -> bool {
         true
