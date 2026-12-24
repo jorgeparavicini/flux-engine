@@ -99,32 +99,37 @@ impl State {
     }
 }
 
-/// Something to look at when an entity dies, besides its table. Once set it
-/// stays set for life, even if the reason is gone.
-#[derive(Copy, Clone, Debug)]
-pub enum Tie {
-    /// It was in a sparse set.
-    Sparse,
-    /// It had a relation to another entity.
-    Source,
-    /// Another entity had a relation to it.
-    Target,
-    /// Someone observed it in particular.
-    Observed,
-}
-
-/// The [`Tie`]s of one entity.
+/// What to look at when an entity dies, besides its table. Once set, a tie
+/// stays for life, even if the reason is gone.
 #[derive(Copy, Clone, PartialEq, Eq, Default, Debug)]
-pub struct Ties(u8);
+pub struct Ties(u32);
 
 impl Ties {
-    #[inline]
-    pub const fn has(self, tie: Tie) -> bool {
-        self.0 & (1 << tie as u8) != 0
+    pub const NONE: Self = Self(0);
+    /// It had a relation to another entity.
+    pub const SOURCE: Self = Self(1);
+    /// Another entity had a relation to it.
+    pub const TARGET: Self = Self(1 << 1);
+    /// Someone observed it in particular.
+    pub const OBSERVED: Self = Self(1 << 2);
+    const OTHERS: u32 = 3;
+
+    /// It was in the sparse set at this position in the list of all, or in
+    /// one of the few that share its bit.
+    pub const fn set(position: usize) -> Self {
+        let bits = (u32::BITS - Self::OTHERS) as usize;
+        Self(1 << Self::OTHERS << (position % bits))
     }
 
-    const fn add(&mut self, tie: Tie) {
-        self.0 |= 1 << tie as u8;
+    /// Whether the two have any in common.
+    #[inline]
+    pub const fn meet(self, others: Self) -> bool {
+        self.0 & others.0 != 0
+    }
+
+    #[must_use]
+    pub const fn and(self, others: Self) -> Self {
+        Self(self.0 | others.0)
     }
 }
 
@@ -275,9 +280,10 @@ impl Entities {
 
     /// Records a tie of a live entity.
     #[inline]
-    pub fn tie(&mut self, entity: Entity, tie: Tie) {
+    pub fn tie(&mut self, entity: Entity, ties: Ties) {
         debug_assert!(self.is_alive(entity), "tied a dead entity");
-        self.slots.get_mut(entity.index()).ties.add(tie);
+        let slot = self.slots.get_mut(entity.index());
+        slot.ties = slot.ties.and(ties);
     }
 
     /// Ends the life of `entity`, which is alive, and returns where it was and

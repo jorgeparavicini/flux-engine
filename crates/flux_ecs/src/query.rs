@@ -465,9 +465,13 @@ impl<D: QueryData, F: QueryFilter> Columns<'_, D, F> {
     /// Whether rows of a span may be rejected 64 at a time.
     const SELECTS_BITS: bool = D::SELECTS_BITS || F::SELECTS_BITS;
 
+    /// # Safety
+    ///
+    /// As for [`Term::selects`](term::Term::selects).
     #[inline]
-    fn selects(&self, row: Row) -> bool {
-        D::selects(&self.data, row) && F::selects(&self.filter, row)
+    unsafe fn selects(&self, row: Row) -> bool {
+        // SAFETY: passed on from the caller.
+        unsafe { D::selects(&self.data, row) && F::selects(&self.filter, row) }
     }
 
     /// Records that the rows may be written.

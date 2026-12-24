@@ -12,7 +12,7 @@ use reactions::{Observers, UnderWay};
 use crate::bundle::{Bundle, BundleId};
 use crate::component::{Component, ComponentId, ComponentInfo, WritesInPlace};
 use crate::entity::Entity;
-use crate::entity::Tie;
+use crate::entity::Ties;
 use crate::event::Events;
 use crate::hash::FastSet;
 use crate::query::{QueryData, QueryFilter, QueryState};
@@ -164,7 +164,7 @@ impl World {
         };
         if self.structure.may_react_to_despawn(location, ties) {
             self.reacting(|world| {
-                if ties.has(Tie::Target) {
+                if ties.meet(Ties::TARGET) {
                     world.despawn_with_sources(entity);
                 } else {
                     world.despawn_one(entity);
@@ -215,7 +215,7 @@ impl World {
         for id in self.structure.reacting_to_despawn(entity) {
             self.notify_leaving(id, entity, true);
         }
-        if self.structure.entities.ties(entity).has(Tie::Observed) {
+        if self.structure.entities.ties(entity).meet(Ties::OBSERVED) {
             self.forget_observers_of(entity);
         }
         self.structure.despawn(entity);

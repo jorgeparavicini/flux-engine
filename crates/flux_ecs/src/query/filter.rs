@@ -52,8 +52,9 @@ unsafe impl<T: Component> Term for With<T> {
     }
 
     #[inline]
-    fn selects(values: &Values<'_, T>, row: Row) -> bool {
-        <&T>::selects(values, row)
+    unsafe fn selects(values: &Values<'_, T>, row: Row) -> bool {
+        // SAFETY: passed on from the caller.
+        unsafe { <&T>::selects(values, row) }
     }
 
     fn sparse(id: &ComponentId, out: &mut Vec<ComponentId>) {
@@ -105,7 +106,7 @@ unsafe impl<T: Component> Term for Without<T> {
     }
 
     #[inline]
-    fn selects(values: &Option<Values<'_, T>>, row: Row) -> bool {
+    unsafe fn selects(values: &Option<Values<'_, T>>, row: Row) -> bool {
         values.is_none_or(|values| values.row(row).is_none())
     }
 }
@@ -186,13 +187,16 @@ macro_rules! tick_filter {
             }
 
             #[inline]
-            fn selects(ticks: &TickColumn<'_, T>, row: Row) -> bool {
+            unsafe fn selects(ticks: &TickColumn<'_, T>, row: Row) -> bool {
                 let Some(row) = ticks.values.row(row) else {
                     return false;
                 };
                 // Sparse sets have ticks per row whether tracked or not.
                 let is_precise = $precise || Home::of::<T>() == Home::Set;
-                !is_precise || ticks.rows[row].get() > ticks.values.run.last
+                // SAFETY: the caller vouches for the row, and a column that is
+                // judged row by row has ticks for each.
+                let tick = || unsafe { ticks.rows.get_unchecked(row) };
+                !is_precise || tick().get() > ticks.values.run.last
             }
 
             fn sparse(id: &ComponentId, out: &mut Vec<ComponentId>) {
@@ -358,10 +362,11 @@ macro_rules! or_filter {
             }
 
             #[inline]
-            fn selects(columns: &Self::Columns<'_>, row: Row) -> bool {
+            unsafe fn selects(columns: &Self::Columns<'_>, row: Row) -> bool {
                 false $(|| columns.$i.is_some_and(|columns| {
                     $t::selects_block(&columns, row.index / crate::storage::BLOCK_ROWS)
-                        && $t::selects(&columns, row)
+                        // SAFETY: passed on from the caller.
+                        && unsafe { $t::selects(&columns, row) }
                 }))*
             }
         }

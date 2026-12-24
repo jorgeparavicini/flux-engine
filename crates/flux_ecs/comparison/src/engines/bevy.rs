@@ -3,7 +3,7 @@ use crate::{
     integrate_row,
 };
 use bevy_ecs::prelude::{
-    Component, Entity, IntoScheduleConfigs, Query, QueryState, Schedule, With, World,
+    Commands, Component, Entity, IntoScheduleConfigs, Query, QueryState, Schedule, With, World,
 };
 use bevy_ecs::query::Changed;
 use bevy_ecs::schedule::SingleThreadedExecutor;
@@ -178,6 +178,20 @@ impl Scheduled for Bevy {
         if single_threaded {
             schedule.set_executor(SingleThreadedExecutor::new());
         }
+        schedule
+    }
+
+    fn churn(world: &mut World) -> Schedule {
+        fn replace(bodies: Query<Entity, With<Velocity>>, mut commands: Commands) {
+            for body in &bodies {
+                commands.entity(body).despawn();
+                commands.spawn(crate::body());
+            }
+        }
+        Self::spawn_bulk(world, 1_000);
+        let mut schedule = Schedule::default();
+        schedule.add_systems(replace);
+        schedule.set_executor(SingleThreadedExecutor::new());
         schedule
     }
 

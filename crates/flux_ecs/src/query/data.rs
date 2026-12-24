@@ -119,7 +119,7 @@ unsafe impl<T: Component> Term for &T {
     }
 
     #[inline]
-    fn selects(values: &Values<'_, T>, row: Row) -> bool {
+    unsafe fn selects(values: &Values<'_, T>, row: Row) -> bool {
         values.row(row).is_some()
     }
 
@@ -187,8 +187,9 @@ unsafe impl<T: Component<Writes: TracksRows>> Term for Ref<'_, T> {
     }
 
     #[inline]
-    fn selects(values: &Values<'_, T>, row: Row) -> bool {
-        <&T>::selects(values, row)
+    unsafe fn selects(values: &Values<'_, T>, row: Row) -> bool {
+        // SAFETY: passed on from the caller.
+        unsafe { <&T>::selects(values, row) }
     }
 
     fn sparse(id: &ComponentId, out: &mut Vec<ComponentId>) {
@@ -242,8 +243,9 @@ unsafe impl<T: Component<Writes: WritesInPlace>> Term for &mut T {
     }
 
     #[inline]
-    fn selects(values: &Values<'_, T>, row: Row) -> bool {
-        <&T>::selects(values, row)
+    unsafe fn selects(values: &Values<'_, T>, row: Row) -> bool {
+        // SAFETY: passed on from the caller.
+        unsafe { <&T>::selects(values, row) }
     }
 
     fn sparse(id: &ComponentId, out: &mut Vec<ComponentId>) {
@@ -378,7 +380,8 @@ unsafe impl<D: QueryData> QueryData for Option<D> {
     unsafe fn item<'w>(columns: &Self::Columns<'w>, row: Row) -> Self::Item<'w> {
         let columns = columns
             .as_ref()
-            .filter(|columns| D::selects(columns, row))?;
+            // SAFETY: passed on from the caller.
+            .filter(|columns| unsafe { D::selects(columns, row) })?;
         // SAFETY: `D` selected the row; the rest is the caller's promise.
         Some(unsafe { D::item(columns, row) })
     }
@@ -511,8 +514,9 @@ macro_rules! tuple_term {
             }
 
             #[inline]
-            fn selects(columns: &Self::Columns<'_>, row: Row) -> bool {
-                true $(&& $t::selects(&columns.$i, row))*
+            unsafe fn selects(columns: &Self::Columns<'_>, row: Row) -> bool {
+                // SAFETY: passed on from the caller.
+                true $(&& unsafe { $t::selects(&columns.$i, row) })*
             }
 
             fn sparse(state: &Self::State, out: &mut Vec<ComponentId>) {

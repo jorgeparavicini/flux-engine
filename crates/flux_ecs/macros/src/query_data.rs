@@ -148,11 +148,12 @@ impl Query<'_> {
                 }
 
                 #[inline]
-                fn selects(
+                unsafe fn selects(
                     columns: &Self::Columns<'_>,
                     row: ::flux_ecs::__private::Row,
                 ) -> bool {
-                    <#fields as ::flux_ecs::__private::Term>::selects(columns, row)
+                    // SAFETY: passed on from the caller.
+                    unsafe { <#fields as ::flux_ecs::__private::Term>::selects(columns, row) }
                 }
 
                 fn sparse(

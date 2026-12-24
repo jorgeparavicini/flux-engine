@@ -9,7 +9,7 @@
 use crate::Entity;
 use crate::bundle::{Bundle, BundleId, BundleInfo, Bundles, Visitor};
 use crate::component::{Component, ComponentId, Components, Home};
-use crate::entity::{Entities, Location, TableId, Tie, Ties};
+use crate::entity::{Entities, Location, TableId, Ties};
 use crate::hash::FastMap;
 use crate::reaction::Lifecycle;
 use crate::relation::{Links, RelationKind};
@@ -31,8 +31,8 @@ pub struct Structure {
     sparse: Vec<Option<SparseSet>>,
     /// The components kept in sparse sets.
     sparse_ids: Vec<ComponentId>,
-    /// Whether something reacts when one of those leaves.
-    has_reacting_sparse: bool,
+    /// Those of them where something reacts when a component leaves.
+    reacting_sets: Ties,
     /// Whether something reacts when a flag leaves.
     has_reacting_flags: bool,
     /// Stands in for the column of a flag that nobody in a table has.
@@ -107,8 +107,8 @@ struct InsertPlan {
     /// Required components the entity may lack, by position in the bundle's
     /// list, and where they go.
     defaults: Box<[(usize, Field)]>,
-    /// Whether anything goes to a sparse set.
-    has_sparse: bool,
+    /// The sparse sets that something goes to.
+    sets: Ties,
     /// Whether all there is goes to new columns.
     is_dense: bool,
 }
@@ -283,11 +283,9 @@ impl Structure {
 
     /// The components in sparse sets that `entity` has.
     pub(crate) fn sparse_of(&self, entity: Entity) -> impl Iterator<Item = ComponentId> {
-        let has_any = self.entities.is_alive(entity) && self.entities.ties(entity).has(Tie::Sparse);
-        let candidates = if has_any { &*self.sparse_ids } else { &[] };
-        candidates
-            .iter()
-            .copied()
+        let is_alive = self.entities.is_alive(entity);
+        let ties = is_alive.then(|| self.entities.ties(entity));
+        sets_among(&self.sparse_ids, ties.unwrap_or_default())
             .filter(move |&id| self.sparse(id).is_some_and(|set| set.row(entity).is_some()))
     }
 
@@ -296,9 +294,7 @@ impl Structure {
     #[inline]
     #[must_use]
     pub(crate) fn may_react_to_despawn(&self, location: Option<Location>, ties: Ties) -> bool {
-        ties.has(Tie::Target)
-            || ties.has(Tie::Observed)
-            || (ties.has(Tie::Sparse) && self.has_reacting_sparse)
+        ties.meet(Ties::TARGET.and(Ties::OBSERVED).and(self.reacting_sets))
             || location.is_some_and(|at| {
                 let table = self.tables.get(at.table);
                 !table.reacting_to_leaving().is_empty()
@@ -324,13 +320,13 @@ impl Structure {
     }
 
     fn update_reacting(&mut self) {
-        let reacts = |home| {
-            let infos = self.components.ids().map(|id| self.components.info(id));
-            let mut infos = infos.filter(|info| info.home == home);
-            infos.any(|info| info.reactions.on_leaving())
-        };
-        (self.has_reacting_sparse, self.has_reacting_flags) =
-            (reacts(Home::Set), reacts(Home::Flag));
+        let reacts = |id: ComponentId| self.components.info(id).reactions.on_leaving();
+        let is_flag = |&id: &ComponentId| self.components.info(id).home == Home::Flag;
+        self.has_reacting_flags = self.components.ids().filter(is_flag).any(reacts);
+        let sets = self.sparse_ids.iter().enumerate();
+        self.reacting_sets = sets
+            .filter(|(_, id)| reacts(**id))
+            .fold(Ties::NONE, |ties, (n, _)| ties.and(Ties::set(n)));
     }
 
     #[must_use]
@@ -401,6 +397,9 @@ impl Structure {
             (Home::Table, None) => unreachable!("it is among the target's components"),
         };
         let defaults = required.clone().map(field).enumerate();
+        let sets = self.sparse_ids.iter().enumerate();
+        let sets = sets.filter(|(_, set)| all().any(|id| id == **set));
+        let sets = sets.fold(Ties::NONE, |ties, (n, _)| ties.and(Ties::set(n)));
         let plan = InsertPlan {
             to,
             kept: shared_columns(before, after),
@@ -408,7 +407,7 @@ impl Structure {
             defaults: defaults
                 .filter(|(_, field)| !matches!(field, Field::Replace(_)))
                 .collect(),
-            has_sparse: all().any(|id| home(id) == Home::Set),
+            sets,
             is_dense: required.len() == 0 && all().all(|id| home(id) == Home::Table),
         };
         self.inserts.add(from, bundle, plan)
@@ -538,8 +537,8 @@ impl Structure {
             None => Vec::new(),
         };
         guard.disarm();
-        if plan.has_sparse {
-            self.entities.tie(entity, Tie::Sparse);
+        if plan.sets != Ties::NONE {
+            self.entities.tie(entity, plan.sets);
         }
         self.link(entity, id);
         received
@@ -584,9 +583,9 @@ impl Structure {
             let index = self.relations.iter_mut().find(|index| index.id == relation);
             let links = &mut index.expect("registered as a relation").links;
             links.link(entity, target);
-            self.entities.tie(entity, Tie::Source);
+            self.entities.tie(entity, Ties::SOURCE);
             if self.entities.is_alive(target) {
-                self.entities.tie(target, Tie::Target);
+                self.entities.tie(target, Ties::TARGET);
             }
         }
     }
@@ -701,7 +700,7 @@ impl Structure {
         // Links and rows must not outlive the entity they belong to.
         let guard = AbortOnUnwind::arm();
         let (location, ties) = self.entities.free(entity);
-        if ties.has(Tie::Source) {
+        if ties.meet(Ties::SOURCE) {
             for index in &mut self.relations {
                 index.links.forget(entity);
             }
@@ -716,7 +715,7 @@ impl Structure {
         if let Some(moved) = moved {
             self.entities.place(moved, location);
         }
-        for id in self.sparse_ids.iter().filter(|_| ties.has(Tie::Sparse)) {
+        for id in sets_among(&self.sparse_ids, ties) {
             let set = self.sparse[id.index()]
                 .as_mut()
                 .expect("a sparse component");
@@ -794,8 +793,8 @@ impl Spawner<'_> {
             }
         }
         guard.disarm();
-        if self.plan.has_sparse {
-            self.entities.tie(entity, Tie::Sparse);
+        if self.plan.sets != Ties::NONE {
+            self.entities.tie(entity, self.plan.sets);
         }
         entity
     }
@@ -904,6 +903,13 @@ impl Drop for NewRows<'_> {
     fn drop(&mut self) {
         self.finish();
     }
+}
+
+/// Those of all `sets` that an entity with these ties may be in.
+fn sets_among(sets: &[ComponentId], ties: Ties) -> impl Iterator<Item = ComponentId> {
+    let sets = sets.iter().copied().enumerate();
+    let sets = sets.filter(move |&(position, _)| ties.meet(Ties::set(position)));
+    sets.map(|(_, id)| id)
 }
 
 /// The column pairs of the components both tables have.

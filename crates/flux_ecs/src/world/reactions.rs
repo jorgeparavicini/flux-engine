@@ -5,7 +5,7 @@ use crate::Entity;
 use crate::bundle::BundleId;
 use crate::command::{CommandQueue, Deferred};
 use crate::component::ComponentId;
-use crate::entity::{Lane, Tie};
+use crate::entity::{Lane, Ties};
 use crate::hash::FastMap;
 use crate::observer::{Cause, Signal, Trigger};
 use crate::reaction::Lifecycle;
@@ -135,7 +135,7 @@ impl World {
         }
         let observer = self.make_observer(observer);
         let id = self.name_observer(&observer, Place::At(entity));
-        self.structure.entities.tie(entity, Tie::Observed);
+        self.structure.entities.tie(entity, Ties::OBSERVED);
         let observers = self.observers.by_entity.entry(entity);
         observers.or_default().push(observer);
         Some(id)
@@ -452,7 +452,7 @@ impl World {
             result.unwrap_or_else(|panic| resume_unwind(panic));
         }
         for entity in cause.entities {
-            if !self.structure.entities.ties(*entity).has(Tie::Observed) {
+            if !self.structure.entities.ties(*entity).meet(Ties::OBSERVED) {
                 continue;
             }
             let Some(mut observers) = self.observers.by_entity.remove(entity) else {

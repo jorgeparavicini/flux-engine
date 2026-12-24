@@ -68,8 +68,13 @@ pub unsafe trait Term {
 
     /// Whether the entity at `row` matches, given that its table does and its
     /// block is selected. Always knows, even where [`bits`](Self::bits) do.
+    ///
+    /// # Safety
+    ///
+    /// `row` is a row of the table that the columns were bound to, and its
+    /// driver, if any, is the place of its entity.
     #[inline]
-    fn selects(_columns: &Self::Columns<'_>, _row: Row) -> bool {
+    unsafe fn selects(_columns: &Self::Columns<'_>, _row: Row) -> bool {
         true
     }
 

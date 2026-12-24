@@ -2,7 +2,7 @@ use crate::{
     Data, Engine, Position, Rotation, Scheduled, Stunned, TracksChanges, Transform, Velocity, body,
     integrate_row,
 };
-use flux_ecs::{Changed, Component, Entity, Query, QueryState, Schedule, With, World};
+use flux_ecs::{Changed, Commands, Component, Entity, Query, QueryState, Schedule, With, World};
 
 #[derive(Component)]
 #[component(sparse)]
@@ -171,6 +171,19 @@ impl Scheduled for Flux {
         let mut schedule = Schedule::new();
         schedule.add((a, b, c, d, e, f, g, h));
         schedule.single_threaded(single_threaded);
+        schedule
+    }
+
+    fn churn(world: &mut World) -> Schedule {
+        fn replace(bodies: Query<Entity, With<Velocity>>, mut commands: Commands) {
+            for body in &bodies {
+                commands.entity(body).despawn();
+                commands.spawn(crate::body());
+            }
+        }
+        Self::spawn_bulk(world, 1_000);
+        let mut schedule = Schedule::new();
+        schedule.add(replace);
         schedule
     }
 

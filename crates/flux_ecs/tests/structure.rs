@@ -1087,3 +1087,38 @@ fn an_entity_prints_what_it_has() {
         "{text}"
     );
 }
+
+/// An entity remembers its sparse sets in fewer bits than there are sets here.
+#[test]
+fn an_entity_leaves_all_of_many_sparse_sets() {
+    #[derive(Component)]
+    #[component(sparse)]
+    struct Charge<const N: usize>(usize);
+    macro_rules! with_each {
+        ($run:ident: $($n:literal)*) => { $($run!($n);)* };
+        ($run:ident) => {
+            with_each!($run: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25
+                26 27 28 29 30 31 32 33 34 35 36 37 38 39)
+        };
+    }
+    let mut world = World::new();
+    let entities = world.spawn_batch((0..3).map(Health));
+    macro_rules! insert {
+        ($n:literal) => {
+            world.insert(entities[$n % 3], Charge::<$n>($n));
+        };
+    }
+    with_each!(insert);
+    let count = |world: &World| world.components(entities[1]).count();
+    assert_eq!(count(&world), 14);
+    world.despawn(entities[0]);
+    macro_rules! check {
+        ($n:literal) => {
+            let left = world.query::<&Charge<$n>>().on(&mut world).count();
+            assert_eq!(left, usize::from($n % 3 != 0));
+            let charge = world.get::<Charge<$n>>(entities[$n % 3]);
+            assert_eq!(charge.map(|charge| charge.0), ($n % 3 != 0).then_some($n));
+        };
+    }
+    with_each!(check);
+}

@@ -158,7 +158,44 @@ fn frame_contest<E: Engine>(c: &mut Criterion) {
     });
 }
 
+/// One frame of another game, in which little is the same for everyone: few
+/// systems go through everything, but entities look each other up, are picked
+/// out for a moment, and die in no particular order.
+fn brawl_contest<E: Engine>(c: &mut Criterion) {
+    let mut world = E::world();
+    let mut entities = shuffled(&E::spawn_each(&mut world, ENTITIES));
+    E::make_selectable(&mut world, &entities);
+    let mut moving = E::moving(&mut world);
+    let mut selected = E::selected(&mut world);
+    let mut reading = E::reading(&mut world);
+    let mut frame = 0;
+    c.benchmark_group("brawl_10k").bench_function(E::NAME, |b| {
+        b.iter(|| {
+            E::integrate_in_loop(&mut world, &mut moving);
+            let first = frame % 20 * 500;
+            frame += 1;
+            let sum = E::lookup(&mut world, &mut reading, &entities[..ENTITIES / 2]);
+            let picked = &entities[first..first + 500];
+            E::select(&mut world, picked);
+            for _ in 0..3 {
+                E::integrate_selected(&mut world, &mut selected);
+            }
+            E::deselect(&mut world, picked);
+            E::despawn_each(&mut world, &entities[first..first + 250]);
+            let born = E::spawn_each(&mut world, 250);
+            E::make_selectable(&mut world, &born);
+            entities[first..first + 250].copy_from_slice(&born);
+            black_box(sum)
+        });
+    });
+}
+
 fn schedule_contest<E: Scheduled>(c: &mut Criterion) {
+    let mut world = E::world();
+    let mut schedule = E::churn(&mut world);
+    c.benchmark_group("commands_1k")
+        .bench_function(E::NAME, |b| b.iter(|| E::run(&mut world, &mut schedule)));
+
     for (workload, single_threaded) in [("schedule_8_serial", true), ("schedule_8_pool", false)] {
         let mut world = E::world();
         let mut schedule = E::schedule(&mut world, single_threaded);
@@ -194,7 +231,9 @@ criterion_group! {
     config = config();
     targets = contest::<Flux>, contest::<Bevy>, contest::<Hecs>, contest::<Shipyard>,
         contest::<Flecs>, frame_contest::<Flux>, frame_contest::<Bevy>, frame_contest::<Hecs>,
-        frame_contest::<Shipyard>, frame_contest::<Flecs>, schedule_contest::<Flux>, schedule_contest::<Bevy>,
+        frame_contest::<Shipyard>, frame_contest::<Flecs>, brawl_contest::<Flux>,
+        brawl_contest::<Bevy>, brawl_contest::<Hecs>, brawl_contest::<Shipyard>,
+        brawl_contest::<Flecs>, schedule_contest::<Flux>, schedule_contest::<Bevy>,
         change_contest::<Flux>, change_contest::<Bevy>
 }
 criterion_main!(benches);

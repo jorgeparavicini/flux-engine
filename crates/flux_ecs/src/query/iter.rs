@@ -326,7 +326,8 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
     #[inline]
     unsafe fn visit(&self, row: Row) -> Option<D::Item<'w>> {
         if Self::SELECTS_ROWS {
-            if !self.selects(row) {
+            // SAFETY: passed on from the caller.
+            if unsafe { !self.selects(row) } {
                 return None;
             }
             self.touch(row.index..row.index + 1);
@@ -445,8 +446,10 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
                 }
             }
             // Told that rows are what matters, the compiler unrolls loops over
-            // them.
-            cold_path();
+            // them. Not if every row is judged, or a set yields them singly.
+            if !Columns::<D, F>::SELECTS_ROWS {
+                cold_path();
+            }
             self.rows = self.spans.next()?;
         }
     }

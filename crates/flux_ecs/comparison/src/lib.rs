@@ -180,6 +180,9 @@ pub trait Scheduled: Engine {
     /// Eight systems of which half conflict with another, over a world too
     /// small for their work to matter.
     fn schedule(world: &mut Self::World, single_threaded: bool) -> Self::Schedule;
+    /// One system that has 1,000 bodies replaced by new ones, through
+    /// commands.
+    fn churn(world: &mut Self::World) -> Self::Schedule;
     fn run(world: &mut Self::World, schedule: &mut Self::Schedule);
 }
 
