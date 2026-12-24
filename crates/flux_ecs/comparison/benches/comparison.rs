@@ -5,7 +5,7 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use flux_ecs_comparison::engines::{
     bevy::Bevy, flecs::Flecs, flux::Flux, hecs::Hecs, shipyard::Shipyard,
 };
-use flux_ecs_comparison::{Engine, Scheduled};
+use flux_ecs_comparison::{Engine, MOST_ENTITIES, Scheduled};
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const ENTITIES: usize = 10_000;
 /// Enough bodies to leave every cache level but the last.
-const MANY: usize = 200_000;
+const MANY: usize = MOST_ENTITIES;
 const PER_FRAGMENT: usize = 20;
 
 /// A fixed permutation of `entities`, so lookups do not follow storage order.

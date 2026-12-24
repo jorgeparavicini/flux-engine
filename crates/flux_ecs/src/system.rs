@@ -12,7 +12,7 @@ use crate::access::{Contested, SystemAccess};
 use crate::command::{CommandQueue, Deferred};
 use crate::component::Components;
 use crate::entity::Lane;
-use crate::reaction::Cause;
+use crate::observer::Cause;
 use crate::resource::NonSendResources;
 use crate::tick::{Run, Tick};
 use crate::{Entity, World};

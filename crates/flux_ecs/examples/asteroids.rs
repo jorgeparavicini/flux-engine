@@ -4,8 +4,8 @@
 //! `cargo run -p flux_ecs --example asteroids`
 
 use flux_ecs::{
-    Add, ChildOf, Commands, Component, Entity, EventReader, EventWriter, IntoSystems, On, Query,
-    QueryData, Res, ResMut, Resource, Schedule, ScheduleError, Single, SystemSet, With, Without,
+    Add, ChildOf, Commands, Component, Entity, EventReader, EventWriter, Has, IntoSystems, On,
+    Query, QueryData, Res, ResMut, Resource, Schedule, ScheduleError, Single, SystemSet, With,
     World, condition,
 };
 
@@ -164,11 +164,14 @@ fn split_asteroids(
 
 fn end_game(
     mut collisions: EventReader<Collision>,
-    ship: Single<Entity, (With<Ship>, Without<Shield>)>,
+    ship: Single<(Entity, Has<Shield>), With<Ship>>,
     mut commands: Commands,
 ) {
-    if collisions.read().next().is_some() {
-        commands.entity(*ship).despawn();
+    let (ship, is_shielded) = *ship;
+    // Read either way, or hits on the shield would count once it is gone.
+    let is_hit = collisions.read().count() > 0;
+    if is_hit && !is_shielded {
+        commands.entity(ship).despawn();
         commands.insert_resource(GameOver);
     }
 }

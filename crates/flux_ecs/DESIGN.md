@@ -18,19 +18,19 @@ to it; this file explains the choices that span modules.
 
 ## Layers
 
-Each uses only those before it:
+Each uses only itself and those before it:
 
 | Layer | Modules |
 |---|---|
 | ids and time | `entity`, `entity_map`, `hash`, `tick` |
-| types | `component`, `bundle`, `relation`, `reaction` |
-| storage | `storage` (columns, tables, sparse sets) |
+| types | `component`, `requirement`, `bundle`, `relation`, `reaction` |
+| storage | `storage`: columns, tables, sparse sets |
 | structure | `structure`: every change to what entities have |
-| world | `world`, `resource`, `event`, `command` |
-| queries | `query` |
-| systems | `access`, `system`, `schedule`, and `hierarchy` and `condition` on top |
+| world | `world`, `resource`, `event`, `command`, `query`, `access`, `system`, `observer` |
+| on top | `schedule`, `hierarchy`, `condition` |
 
-The types of a layer may name `World` in the signatures of callbacks.
+The signature of a hook names the world, which is the one exception.
+`tests/layers.rs` checks this.
 
 ## Storage
 
@@ -51,7 +51,13 @@ query that needs a sparse component follows the smallest such set if that is
 cheaper than scanning the tables.
 
 **Changes are planned once.** The table reached by inserting or removing a
-bundle, and the column copies that takes, are kept per table and bundle.
+bundle, and the column copies that takes, are kept per table and bundle. That
+includes the components that others require: an entity moves once, however much
+comes along. Their values are made before anything moves, as making them is user
+code.
+
+**Running out of memory** in the middle of a change ends the process. A program
+may turn that into a panic, and unwinding would expose half-changed storage.
 
 **Memory** is kept at its peak until `World::shrink_to_fit`. Entity indices are
 handed out in pages, so arrays indexed by entity are paged too.
@@ -65,6 +71,9 @@ another; a schedule starts over.
 `World` is `Send + Sync`, because components and resources are. Values bound to
 a thread live in `NonSendResources` beside the world. They are lent to
 `Schedule::run_with`, and systems that use them run on the calling thread.
+
+`&mut World` is a parameter like any other, which conflicts with whatever else
+touches the world. There is no second kind of system.
 
 ## Change detection
 
@@ -117,12 +126,20 @@ it missed.
 
 A component has four moments: `Add` and `Remove` around the time an entity has
 it, `Insert` and `Discard` around each value. Its author reacts with hooks,
-everyone else with observers, which are systems.
+everyone else with observers, which are systems. Observers also react to
+signals, which are any type, sent to one entity or to nobody in particular.
 
 Both see a consistent world and cannot change its structure, only queue
 commands. Those are applied when the operation that caused them is complete, and
 what follows from one command comes before the next. The outermost operation
 does all the work, so chains of reactions do not nest.
+
+That operation is also where a panic is dealt with: whatever was still to be
+applied is given up, along with entities that were waiting for it. Observers are
+back in place by then, and ids that a panicking one reserved are used up.
+
+An observer that fails is reported by the schedule that is running, like a
+system. Outside of one there is nobody to tell, so it panics.
 
 ## Commands
 
@@ -130,6 +147,11 @@ Recorded as closures in one buffer per `Commands` parameter. Entity ids are real
 at once: the `Commands` of a stage deal out free slots one by one and then whole
 pages, each its own, so they need no synchronisation and ids do not depend on
 timing. Ids of failed systems are never used again, as they may have escaped.
+
+## Hierarchies
+
+`propagate` marks what changed and the way up from there, and visits only that
+and what is below it. If much changed, it visits everything without asking.
 
 ## Schedule
 
@@ -146,7 +168,10 @@ first. The plan is a list of *stages*, with commands applied between them:
 Within a stage, a system starts as soon as those it waits for are done, on
 whichever thread finished the last of them.
 
-A run condition is a system too, placed before those it guards.
+A run condition is a system too, placed before those it guards. It also goes
+after everything these are told to go after, however that was said, to see the
+same as they will. Left out is what comes after one of them itself. This is only
+about order: the condition is asked even if one of those failed.
 
 A failed system cancels those that were *told* to go after it. A system without
 its `Single` entity is merely skipped. Neither moves on its last run, so it
@@ -162,4 +187,5 @@ misses nothing.
 | stages | a system waiting for commands it does not need |
 | ids that do not depend on timing | commands inside `par_for_each`; use `par_filter_map` |
 | ties per entity, not a list of its sparse sets | despawning an entity with sparse components asks every sparse set |
+| sparse markers, not enable bits in tables | visiting only the enabled of many entities at full speed; `chunks_mut` on them |
 | checked handles everywhere | about a nanosecond per lookup |

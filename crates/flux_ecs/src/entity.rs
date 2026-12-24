@@ -1,7 +1,6 @@
 //! Entity handles, and the allocator that knows where each entity's data is.
 
 use crate::entity_map::{EntityMap, PAGE};
-use crate::storage::TableId;
 use std::fmt;
 use std::num::NonZeroU32;
 
@@ -49,6 +48,23 @@ impl std::hash::Hash for Entity {
 impl fmt::Debug for Entity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}v{}", self.index, self.generation)
+    }
+}
+
+/// Index of a table in its world.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct TableId(pub(crate) u32);
+
+impl TableId {
+    /// The table of entities without table components; it always exists.
+    pub const EMPTY: Self = Self(0);
+
+    /// No table has this id or a higher one.
+    pub const END: Self = Self(u32::MAX - 1);
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
     }
 }
 

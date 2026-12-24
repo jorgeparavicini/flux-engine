@@ -2,19 +2,47 @@
 
 use crate::Entity;
 use crate::component::{Component, Tracked};
-use crate::query::{Query, With, Without};
+use crate::hash::FastMap;
+use crate::query::{Changed, ChangedAtBest, Or, Query, QueryLookup, With, Without};
 use crate::relation::ChildOf;
-use crate::system::{IntoSystem, Sources};
+use crate::system::{IntoSystem, Local, ParamSet, Sources};
 
 type Roots<'w, 's, L, G> = Query<'w, 's, (Entity, &'static L, &'static mut G), Without<ChildOf>>;
 type Nodes<'w, 's, L, G> = Query<'w, 's, (&'static L, &'static mut G), With<ChildOf>>;
 
+/// Entities whose own part changed.
+type OwnNews<'w, 's, L, G> = Query<'w, 's, Entity, (With<G>, ChangedAtBest<L>)>;
+/// Entities whose parent or value changed.
+type OtherNews<'w, 's, L, G> =
+    Query<'w, 's, Entity, (With<L>, With<G>, Or<(Changed<ChildOf>, Changed<G>)>)>;
+
+/// First what changed, then what to change. The set lends each in turn, so
+/// the lifetimes inside do not matter.
+type Values<'w, 's, L, G> = ParamSet<
+    'w,
+    's,
+    (
+        (
+            OwnNews<'static, 'static, L, G>,
+            OtherNews<'static, 'static, L, G>,
+        ),
+        (Roots<'static, 'static, L, G>, Nodes<'static, 'static, L, G>),
+    ),
+>;
+
 /// The marker of the system that [`propagate`] returns.
-type Signature<L, G> =
-    fn(Roots<'static, 'static, L, G>, Nodes<'static, 'static, L, G>, Sources<'static, ChildOf>);
+type Signature<L, G> = fn(
+    Values<'static, 'static, L, G>,
+    Query<'static, 'static, &'static ChildOf>,
+    Sources<'static, ChildOf>,
+    Local<'static, Marks>,
+);
 
 /// Pending work beyond which half of it is offered to another thread.
 const SPLIT: usize = 32;
+
+/// If more than one in this many entities has news, everything is visited.
+const FEW: usize = 8;
 
 /// A system that computes a `Global` for every entity from its own `Local`
 /// and its parent's `Global`, parents first and on several threads. The
@@ -22,7 +50,10 @@ const SPLIT: usize = 32;
 ///
 /// Entities without a parent use `root`. Those below an entity that lacks
 /// either component are left alone. Values are only written if they differ, so
-/// `Changed<Global>` finds just what moved.
+/// `Changed<Global>` finds just what moved. Children are not even looked at
+/// unless something about them or above them changed, so what stands still
+/// costs next to nothing; make `Local` [`Tracked`] to have this work for
+/// single entities rather than blocks of them.
 ///
 /// ```
 /// use flux_ecs::{ChildOf, Component, Schedule, World, propagate};
@@ -45,97 +76,201 @@ const SPLIT: usize = 32;
 /// schedule.run(&mut world).unwrap();
 /// assert_eq!(world.get(turret), Some(&Position(12.0)));
 /// ```
-pub fn propagate<Local, Global>(
-    root: impl Fn(&Local) -> Global + Send + Sync + 'static,
-    child: impl Fn(&Global, &Local) -> Global + Send + Sync + 'static,
-) -> impl IntoSystem<Signature<Local, Global>, ()>
+pub fn propagate<Own, Global>(
+    root: impl Fn(&Own) -> Global + Send + Sync + 'static,
+    child: impl Fn(&Global, &Own) -> Global + Send + Sync + 'static,
+) -> impl IntoSystem<Signature<Own, Global>, ()>
 where
-    Local: Component,
+    Own: Component,
     Global: Component<Writes = Tracked> + Clone + PartialEq,
 {
-    move |mut roots: Roots<'_, '_, Local, Global>,
-          nodes: Nodes<'_, '_, Local, Global>,
-          children: Sources<'_, ChildOf>| {
+    move |mut values: Values<'_, '_, Own, Global>,
+          parents: Query<&ChildOf>,
+          children: Sources<ChildOf>,
+          mut marks: Local<Marks>| {
+        let (own, others) = values.p0();
+        marks.update(&own, &others, &parents);
+        let (mut roots, mut nodes) = values.p1();
+        let tree = Tree {
+            nodes: nodes.lookup_unchecked(),
+            children,
+            child: &child,
+            marks: &marks,
+        };
         roots.par_for_each_batched(SPLIT, |(entity, local, mut global)| {
             let value = root(local);
-            let below = children.of(entity);
-            if below.is_empty() {
-                global.set_if_neq(value);
-                return;
+            let is_new = *global != value;
+            let mark = tree.marks.of(entity);
+            if is_new {
+                *global = value;
             }
-            global.set_if_neq(value.clone());
-            // SAFETY: an entity has one parent, so starting from entities
-            // without any, each entity below is reached exactly once.
-            unsafe { descend(vec![(below, value)], &nodes, children, &child) };
+            let below = Below {
+                siblings: children.of(entity),
+                parent: global.clone(),
+                is_new: is_new || mark == Mark::News,
+            };
+            if !below.siblings.is_empty() && (below.is_new || mark == Mark::NewsBelow) {
+                // SAFETY: an entity has one parent, so starting from entities
+                // without any, each entity below is reached exactly once.
+                unsafe { tree.descend(vec![below]) };
+            }
         });
     }
 }
 
-/// Computes everything below the entities whose children and values are on
-/// the stack.
-///
-/// # Safety
-///
-/// No other thread reaches the same entities, and none is reached twice.
-unsafe fn descend<'w, Local, Global>(
-    mut stack: Vec<(&'w [Entity], Global)>,
-    nodes: &Nodes<'_, '_, Local, Global>,
-    children: Sources<'w, ChildOf>,
-    child: &(impl Fn(&Global, &Local) -> Global + Send + Sync),
-) where
-    Local: Component,
-    Global: Component<Writes = Tracked> + Clone + PartialEq,
-{
-    while let Some((siblings, parent)) = stack.pop() {
-        if siblings.len() > SPLIT {
-            let (left, right) = siblings.split_at(siblings.len() / 2);
-            stack.push((left, parent.clone()));
-            // SAFETY: disjoint siblings have disjoint descendants.
-            unsafe { fork(stack, vec![(right, parent)], nodes, children, child) };
+/// Whether to look at an entity.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Mark {
+    /// Neither it nor anything below it has news.
+    Nothing,
+    /// Something below it has.
+    NewsBelow,
+    /// It has itself.
+    News,
+}
+
+/// The entities with news and those on the way there.
+#[derive(Default)]
+pub struct Marks {
+    by_entity: FastMap<Entity, Mark>,
+    /// Whether so many have news that telling them apart is not worth it.
+    everything: bool,
+}
+
+impl Marks {
+    fn of(&self, entity: Entity) -> Mark {
+        if self.everything {
+            return Mark::News;
+        }
+        let mark = self.by_entity.get(&entity);
+        mark.copied().unwrap_or(Mark::Nothing)
+    }
+
+    fn update<L: Component, G: Component<Writes = Tracked>>(
+        &mut self,
+        own: &OwnNews<'_, '_, L, G>,
+        others: &OtherNews<'_, '_, L, G>,
+        parents: &Query<'_, '_, &ChildOf>,
+    ) {
+        self.by_entity.clear();
+        self.everything = (own.count() + others.count()) * FEW > parents.count();
+        if self.everything {
             return;
         }
-        for &entity in siblings {
-            // SAFETY: guaranteed by the caller.
-            let Ok((local, mut global)) = (unsafe { nodes.get_unchecked(entity) }) else {
+        for entity in own.iter().chain(others) {
+            if self.by_entity.insert(entity, Mark::News).is_some() {
                 continue;
-            };
-            let value = child(&parent, local);
-            let below = children.of(entity);
-            if below.is_empty() {
-                global.set_if_neq(value);
-            } else {
-                global.set_if_neq(value.clone());
-                stack.push((below, value));
             }
-        }
-        if stack.len() > SPLIT {
-            let half = stack.split_off(stack.len() / 2);
-            // SAFETY: different entries have disjoint descendants.
-            unsafe { fork(stack, half, nodes, children, child) };
-            return;
+            let mut below = entity;
+            while let Ok(&ChildOf(parent)) = parents.get(below) {
+                if self.by_entity.contains_key(&parent) {
+                    // Whoever marked it went on from there.
+                    break;
+                }
+                self.by_entity.insert(parent, Mark::NewsBelow);
+                below = parent;
+            }
         }
     }
 }
 
-/// [`descend`]s two stacks, on two threads if one is free.
-///
-/// # Safety
-///
-/// As for [`descend`], for both together.
-unsafe fn fork<'w, Local, Global>(
-    left: Vec<(&'w [Entity], Global)>,
-    right: Vec<(&'w [Entity], Global)>,
-    nodes: &Nodes<'_, '_, Local, Global>,
+/// Everything there is to know while descending.
+struct Tree<'a, 'w, L: Component, G: Component<Writes = Tracked>, F> {
+    nodes: QueryLookup<'w, (&'static L, &'static mut G), With<ChildOf>>,
     children: Sources<'w, ChildOf>,
-    child: &(impl Fn(&Global, &Local) -> Global + Send + Sync),
-) where
-    Local: Component,
-    Global: Component<Writes = Tracked> + Clone + PartialEq,
+    child: &'a F,
+    marks: &'a Marks,
+}
+
+/// Entities to visit: the children of one parent.
+struct Below<'w, G> {
+    siblings: &'w [Entity],
+    parent: G,
+    /// Whether the parent's value is news to them.
+    is_new: bool,
+}
+
+impl<'w, L, G, F> Tree<'_, 'w, L, G, F>
+where
+    L: Component,
+    G: Component<Writes = Tracked> + Clone + PartialEq,
+    F: Fn(&G, &L) -> G + Send + Sync,
 {
-    rayon_core::join(
-        // SAFETY: passed on from the caller.
-        || unsafe { descend(left, nodes, children, child) },
-        // SAFETY: as above.
-        || unsafe { descend(right, nodes, children, child) },
-    );
+    /// Brings everything on the stack, and below that, up to date.
+    ///
+    /// # Safety
+    ///
+    /// No other thread reaches the same entities, and none is reached twice.
+    unsafe fn descend(&self, mut stack: Vec<Below<'w, G>>) {
+        while let Some(below) = stack.pop() {
+            if below.siblings.len() > SPLIT {
+                let (left, right) = below.siblings.split_at(below.siblings.len() / 2);
+                let right = Below {
+                    siblings: right,
+                    parent: below.parent.clone(),
+                    ..below
+                };
+                stack.push(Below {
+                    siblings: left,
+                    ..below
+                });
+                // SAFETY: disjoint siblings have disjoint descendants.
+                unsafe { self.fork(stack, vec![right]) };
+                return;
+            }
+            for &entity in below.siblings {
+                // SAFETY: guaranteed by the caller.
+                stack.extend(unsafe { self.visit(entity, &below) });
+            }
+            if stack.len() > SPLIT {
+                let half = stack.split_off(stack.len() / 2);
+                // SAFETY: different entries have disjoint descendants.
+                unsafe { self.fork(stack, half) };
+                return;
+            }
+        }
+    }
+
+    /// Brings one entity up to date, and returns its children if they have to
+    /// be visited.
+    ///
+    /// # Safety
+    ///
+    /// Nothing else uses the entity.
+    #[inline]
+    unsafe fn visit(&self, entity: Entity, among: &Below<'w, G>) -> Option<Below<'w, G>> {
+        let mark = self.marks.of(entity);
+        if mark == Mark::Nothing && !among.is_new {
+            return None;
+        }
+        // SAFETY: guaranteed by the caller.
+        let (local, mut global) = unsafe { self.nodes.get_unchecked(entity) }.ok()?;
+        // Even if its value turns out the same: it may be new here, and those
+        // below may never have been visited.
+        let mut is_new = mark == Mark::News;
+        if is_new || among.is_new {
+            is_new |= global.set_if_neq((self.child)(&among.parent, local));
+        }
+        let siblings = self.children.of(entity);
+        let has_news = is_new || mark == Mark::NewsBelow;
+        (has_news && !siblings.is_empty()).then(|| Below {
+            siblings,
+            parent: global.clone(),
+            is_new,
+        })
+    }
+
+    /// [`descend`](Self::descend)s two stacks, on two threads if one is free.
+    ///
+    /// # Safety
+    ///
+    /// As for [`descend`](Self::descend), for both together.
+    unsafe fn fork(&self, left: Vec<Below<'w, G>>, right: Vec<Below<'w, G>>) {
+        rayon_core::join(
+            // SAFETY: passed on from the caller.
+            || unsafe { self.descend(left) },
+            // SAFETY: as above.
+            || unsafe { self.descend(right) },
+        );
+    }
 }

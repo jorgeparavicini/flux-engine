@@ -36,6 +36,47 @@ schedule.run(&mut world)?;
 # Ok::<(), flux_ecs::ScheduleError>(())
 ```
 
+Something happened, and someone else should know? Send an event for systems to
+read, or a signal for observers to act on at once:
+
+```rust
+use flux_ecs::{Component, EventReader, EventWriter, On, Query, Schedule, Signal, World};
+
+#[derive(Component)]
+struct Health(u32);
+
+/// Dealt with on the spot by whoever observes it.
+struct Hit(u32);
+impl Signal for Hit {}
+
+/// Waits for systems to read it, until the frame after next.
+struct Scream;
+
+fn listen(mut screams: EventReader<Scream>) {
+    println!("{} screams", screams.read().count());
+}
+
+let mut world = World::new();
+world.observe(|on: On<Hit>, mut healths: Query<&mut Health>, mut screams: EventWriter<Scream>| {
+    if let Some(Ok(health)) = on.target().map(|target| healths.get_mut(target)) {
+        health.0 = health.0.saturating_sub(on.signal().0);
+        screams.send(Scream);
+    }
+});
+let player = world.spawn(Health(10));
+
+let mut frame = Schedule::new();
+frame.add(listen);
+for _ in 0..3 {
+    world.signal_at(player, Hit(3));
+    frame.run(&mut world)?;
+    // Without this, events are kept forever.
+    world.end_frame();
+}
+assert_eq!(world.get::<Health>(player).unwrap().0, 1);
+# Ok::<(), flux_ecs::ScheduleError>(())
+```
+
 `cargo run -p flux_ecs --example asteroids` is a small game without graphics
 that uses most of what there is.
 
@@ -53,6 +94,8 @@ that uses most of what there is.
   comes and goes.
 - **Change detection you can choose.** `#[component(tracked)]` is exact per
   entity; everything else is tracked per 256 rows for next to nothing.
+- **Required components.** `#[component(requires(Velocity, Health = Health(100)))]`
+  completes an entity in the same step.
 - **Relations** such as `ChildOf(parent)` are components with an index and a
   policy for when the target dies.
 - **Mistakes are compile errors** where that is possible: a query that aliases

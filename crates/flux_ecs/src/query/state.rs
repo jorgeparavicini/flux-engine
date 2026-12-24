@@ -2,7 +2,7 @@ use super::{Query, QueryData, QueryFilter, ReadOnlyQueryData, Term};
 use crate::World;
 use crate::access::QueryAccess;
 use crate::component::ComponentId;
-use crate::storage::TableId;
+use crate::entity::TableId;
 use crate::tick::{Run, Tick};
 use crate::world::WorldId;
 

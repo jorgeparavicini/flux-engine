@@ -275,11 +275,11 @@ resource_param!(ResMut, Resource, add_resource, true, |id, cx| {
     found.map(|(value, ticks)| Mut::new(value, Stamp::of_resource(ticks, cx.run)))
 });
 
-/// Shared access to a value in [`NonSendResources`], as a system parameter.
+/// Shared access to a value in [`NonSendResources`](crate::NonSendResources), as a system parameter.
 /// It keeps the system on the thread that runs the schedule.
 pub struct NonSend<'w, T>(&'w T);
 
-/// Mutable access to a value in [`NonSendResources`], as a system parameter.
+/// Mutable access to a value in [`NonSendResources`](crate::NonSendResources), as a system parameter.
 /// It keeps the system on the thread that runs the schedule.
 pub struct NonSendMut<'w, T>(&'w mut T);
 

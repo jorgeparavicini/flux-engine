@@ -1,0 +1,171 @@
+//! `propagate` skips what did not change. Whatever happens to a hierarchy,
+//! nobody must be able to tell.
+
+use flux_ecs::{ChildOf, Component, Entity, Schedule, World, propagate};
+use proptest::prelude::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Component, Clone, Copy, PartialEq, Debug)]
+#[component(tracked)]
+struct Own(u64);
+#[derive(Component, Clone, Copy, PartialEq, Debug)]
+#[component(tracked)]
+struct Path(u64);
+
+const fn at_root(own: Own) -> Path {
+    Path(own.0)
+}
+
+const fn below(parent: Path, own: Own) -> Path {
+    Path(parent.0.wrapping_mul(31).wrapping_add(own.0))
+}
+
+/// A schedule with just `propagate`, and how often it computed a child.
+fn schedule() -> (Schedule, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let mut schedule = Schedule::new();
+    schedule.add(propagate(
+        |own: &Own| at_root(*own),
+        move |parent: &Path, own: &Own| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            below(*parent, *own)
+        },
+    ));
+    (schedule, calls)
+}
+
+/// What an entity's value should be; `None` if nobody computes it.
+fn expected(world: &World, entity: Entity) -> Option<Path> {
+    let (own, _) = world.get::<Own>(entity).zip(world.get::<Path>(entity))?;
+    match world.get::<ChildOf>(entity) {
+        None => Some(at_root(*own)),
+        Some(&ChildOf(parent)) => Some(below(expected(world, parent)?, *own)),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Op {
+    Own(usize, u64),
+    Overwrite(usize, u64),
+    Attach(usize, usize),
+    Detach(usize),
+    Lose(usize),
+    Regain(usize),
+    Despawn(usize),
+    Spawn(usize),
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    let at = || any::<usize>();
+    prop_oneof![
+        (at(), 0..9_u64).prop_map(|(at, value)| Op::Own(at, value)),
+        (at(), 0..9_u64).prop_map(|(at, value)| Op::Overwrite(at, value)),
+        (at(), at()).prop_map(|(child, parent)| Op::Attach(child, parent)),
+        at().prop_map(Op::Detach),
+        at().prop_map(Op::Lose),
+        at().prop_map(Op::Regain),
+        at().prop_map(Op::Despawn),
+        at().prop_map(Op::Spawn),
+    ]
+}
+
+/// Applies `op`, picking among `entities`.
+fn apply(world: &mut World, entities: &mut Vec<Entity>, op: &Op) {
+    let pick = |at: usize| entities[at % entities.len()];
+    match *op {
+        Op::Own(at, value) => {
+            world.insert(pick(at), Own(value));
+        }
+        Op::Overwrite(at, value) => {
+            if let Some(mut path) = world.get_mut::<Path>(pick(at)) {
+                path.0 = value;
+            }
+        }
+        Op::Attach(child, parent) => {
+            let (child, parent) = (pick(child), pick(parent));
+            let mut above = Some(parent);
+            while let Some(entity) = above {
+                if entity == child {
+                    return;
+                }
+                above = world.get::<ChildOf>(entity).map(|&ChildOf(parent)| parent);
+            }
+            world.insert(child, ChildOf(parent));
+        }
+        Op::Detach(at) => {
+            world.remove::<ChildOf>(pick(at));
+        }
+        Op::Lose(at) => {
+            world.remove::<Path>(pick(at));
+        }
+        Op::Regain(at) => {
+            world.insert(pick(at), Path(0));
+        }
+        Op::Despawn(at) => {
+            // Not from the top, which would leave little to test.
+            let lower = &entities[entities.len() / 2..];
+            if lower.len() > 50 {
+                world.despawn(lower[at % lower.len()]);
+            }
+        }
+        Op::Spawn(at) => {
+            let entity = world.spawn((Own(1), Path(0), ChildOf(pick(at))));
+            entities.push(entity);
+        }
+    }
+    entities.retain(|&entity| world.is_alive(entity));
+}
+
+/// A tree in which entity `n` hangs on entity `n / 3`.
+fn tree(world: &mut World, count: usize) -> Vec<Entity> {
+    let mut entities = vec![world.spawn((Own(1), Path(0)))];
+    for n in 1..count {
+        let parent = ChildOf(entities[n / 3]);
+        entities.push(world.spawn((Own(n as u64), Path(0), parent)));
+    }
+    entities
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 2 } else { 200 }))]
+    #[test]
+    fn values_are_right_whatever_happens(
+        rounds in prop::collection::vec(prop::collection::vec(op(), 0..6), 1..8),
+    ) {
+        let mut world = World::new();
+        let mut entities = tree(&mut world, if cfg!(miri) { 110 } else { 400 });
+        let (mut schedule, _) = schedule();
+        schedule.run(&mut world).unwrap();
+        for ops in &rounds {
+            for op in ops {
+                apply(&mut world, &mut entities, op);
+            }
+            schedule.run(&mut world).unwrap();
+            for &entity in &entities {
+                if let Some(path) = expected(&world, entity) {
+                    prop_assert_eq!(world.get(entity), Some(&path));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn only_what_is_below_a_change_is_computed() {
+    let mut world = World::new();
+    let entities = tree(&mut world, 1000);
+    let (mut schedule, calls) = schedule();
+    let mut calls = move |world: &mut World| {
+        schedule.run(world).unwrap();
+        calls.swap(0, Ordering::Relaxed)
+    };
+    assert_eq!(calls(&mut world), 999);
+    assert_eq!(calls(&mut world), 0, "nothing changed");
+    world.insert(entities[999], Own(5));
+    assert_eq!(calls(&mut world), 1, "a leaf");
+    // Entity 150 has the children 450 to 452, and those have none.
+    world.insert(entities[150], Own(5));
+    assert_eq!(calls(&mut world), 4);
+}

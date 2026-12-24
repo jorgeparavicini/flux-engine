@@ -189,6 +189,16 @@ tick_filter! {
     };
 }
 
+tick_filter! {
+    /// [`Changed`] for components that are tracked, and otherwise
+    /// [`MaybeChanged`]: for code that is generic over the component.
+    ChangedAtBest where Writes;
+    block: crate::tick::Ticks::changed;
+    rows: <T::Writes as Writes>::TRACKS_ROWS, |values: &Values<'_, T>, row| {
+        values.column.ticks(row).changed() > values.run.last
+    };
+}
+
 /// A way of writing that records changes per entity.
 #[diagnostic::on_unimplemented(
     message = "changes to this component are not tracked per entity",

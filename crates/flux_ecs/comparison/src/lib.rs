@@ -4,6 +4,9 @@
 //! Every engine uses its idiomatic fast path: cached queries where it has
 //! them, and its batch API for bulk work. Run with `cargo bench`.
 
+/// No workload spawns more.
+pub const MOST_ENTITIES: usize = 200_000;
+
 /// Components shared by every engine, sized like a typical moving object.
 #[derive(
     Clone,

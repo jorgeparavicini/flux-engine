@@ -1,8 +1,15 @@
-use crate::{Data, Engine, Position, Stunned, Velocity, body, integrate_row};
+use crate::{Data, Engine, Position, Rotation, Stunned, Transform, Velocity, body, integrate_row};
 use flecs_ecs::prelude::*;
+use std::sync::LazyLock;
 
 #[derive(Component)]
 struct Selected;
+
+type Columns = (Vec<Transform>, Vec<Position>, Vec<Rotation>, Vec<Velocity>);
+
+/// Bulk creation wants columns, which are made in advance.
+static COLUMNS: LazyLock<Columns> =
+    LazyLock::new(|| (0..crate::MOST_ENTITIES).map(|_| body()).collect());
 
 /// The C library through its official Rust bindings.
 pub struct Flecs;
@@ -19,37 +26,34 @@ impl Engine for Flecs {
         let world = World::new();
         world
             .component::<Selected>()
-            .add_trait::<flecs::DontFragment>();
+            .add_trait::<flecs::CanToggle>();
         world
     }
 
-    /// Deferred, so that each entity goes straight to its final table.
+    /// Faster than deferring, per entity or as a whole.
     fn spawn_each(world: &mut World, count: usize) -> Vec<Entity> {
         (0..count)
             .map(|_| {
                 let (transform, position, rotation, velocity) = body();
-                world.defer_begin();
-                let entity = world
+                world
                     .entity()
                     .set(transform)
                     .set(position)
                     .set(rotation)
                     .set(velocity)
-                    .id();
-                world.defer_end();
-                entity
+                    .id()
             })
             .collect()
     }
 
     fn spawn_bulk(world: &mut World, count: usize) {
-        let (transform, position, rotation, velocity) = body();
+        let (transforms, positions, rotations, velocities) = &*COLUMNS;
         world
             .entity_bulk(u32::try_from(count).expect("a benchmark's worth"))
-            .set(&vec![transform; count])
-            .set(&vec![position; count])
-            .set(&vec![rotation; count])
-            .set(&vec![velocity; count])
+            .set(&transforms[..count])
+            .set(&positions[..count])
+            .set(&rotations[..count])
+            .set(&velocities[..count])
             .build();
     }
 
@@ -105,10 +109,10 @@ impl Engine for Flecs {
 
     fn toggle_each(world: &mut World, entities: &[Entity]) {
         for &entity in entities {
-            world.entity_from_id(entity).add(Selected::id());
+            world.entity_from_id(entity).enable(Selected::id());
         }
         for &entity in entities {
-            world.entity_from_id(entity).remove(Selected::id());
+            world.entity_from_id(entity).disable(Selected::id());
         }
     }
 

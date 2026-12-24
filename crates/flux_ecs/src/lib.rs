@@ -43,6 +43,25 @@
 //! assert_eq!(world.get::<Position>(walker).unwrap().0, 10.5);
 //! ```
 //!
+//! # Where to look
+//!
+//! | To | use |
+//! |---|---|
+//! | create, change and destroy entities | [`World`], or [`Commands`] from a system |
+//! | find entities | [`Query`], [`Single`], [`With`], [`Without`], [`Or`] |
+//! | have one component bring others along | [`Component::require`] |
+//! | share data that belongs to no entity | [`Res`], [`ResMut`]; [`NonSend`] if bound to a thread |
+//! | keep data in a system | [`Local`] |
+//! | tell systems that something happened | [`EventWriter`], [`EventReader`]; call [`World::end_frame`] once per frame |
+//! | act at once when something happens | [`World::observe`] with [`On`], [`Signal`]; [`Hooks`] for a component's author |
+//! | process only what changed | [`Changed`], [`Added`], [`MaybeChanged`] |
+//! | put entities in a hierarchy | [`ChildOf`], [`Sources`], [`propagate`]; [`Relation`] for other links |
+//! | order systems | [`before`](IntoSystems::before), [`after`](IntoSystems::after), [`chain`](IntoSystems::chain), [`SystemSet`] |
+//! | run systems only sometimes | [`run_if`](IntoSystems::run_if), [`condition`] |
+//! | use several threads within a system | [`Query::par_for_each`], [`Query::par_filter_map`] |
+//! | find out what a schedule does | [`Schedule::describe`], [`Schedule::implicit_order`] |
+//! | name what a query or system takes | [`derive(QueryData)`](derive@QueryData), [`derive(SystemParam)`](derive@SystemParam) |
+//!
 //! `DESIGN.md`, next to this crate's sources, explains how it works and why.
 #![feature(const_trait_impl, const_cmp)]
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -89,6 +108,7 @@ mod entity_map;
 mod event;
 mod hash;
 mod hierarchy;
+mod observer;
 mod query;
 mod reaction;
 mod relation;
@@ -108,11 +128,12 @@ pub use entity::Entity;
 pub use event::{EventReader, EventWriter};
 pub use flux_ecs_macros::{Bundle, Component, QueryData, Resource, SystemParam};
 pub use hierarchy::propagate;
+pub use observer::{Add, Discard, Insert, Observable, On, Remove, Signal};
 pub use query::{
     Added, Changed, Contiguous, Has, MaybeChanged, Or, Query, QueryData, QueryError, QueryFilter,
     QueryIter, QueryState, ReadOnlyQueryData, SingleError, With, Without,
 };
-pub use reaction::{Add, Discard, Hook, Hooks, Insert, Lifecycle, Observable, On, Remove, Signal};
+pub use reaction::{Hook, Hooks, Lifecycle};
 pub use relation::{ChildOf, OnTargetDespawn, Relation};
 pub use requirement::Requirements;
 pub use resource::{NonSendResources, Res, ResMut, Resource};

@@ -10,7 +10,7 @@ mod state;
 mod term;
 
 pub use data::{Contiguous, Has, QueryData, ReadOnlyQueryData};
-pub use filter::{Added, Changed, MaybeChanged, Or, QueryFilter, With, Without};
+pub use filter::{Added, Changed, ChangedAtBest, MaybeChanged, Or, QueryFilter, With, Without};
 pub use iter::QueryIter;
 pub use lookup::QueryLookup;
 pub use shape::Shape;
@@ -253,6 +253,13 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     #[must_use]
     pub fn lookup(&self) -> QueryLookup<'_, D::ReadOnly, F> {
         QueryLookup::new(&self.read_only())
+    }
+
+    /// [`lookup`](Self::lookup) that can write, through
+    /// [`get_unchecked`](QueryLookup::get_unchecked).
+    pub(crate) fn lookup_unchecked(&mut self) -> QueryLookup<'_, D, F> {
+        // SAFETY: `self` stays mutably borrowed.
+        QueryLookup::new(&unsafe { self.duplicate() })
     }
 
     /// The only match, reading only.

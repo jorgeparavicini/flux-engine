@@ -10,6 +10,7 @@ pub use sparse::SparseSet;
 pub use table::Table;
 
 use crate::component::{ComponentId, Components};
+use crate::entity::TableId;
 use std::collections::HashMap;
 
 /// Ends the process if it is dropped, which only a panic can cause: storage
@@ -33,23 +34,6 @@ impl AbortOnUnwind {
 impl Drop for AbortOnUnwind {
     fn drop(&mut self) {
         std::process::abort();
-    }
-}
-
-/// Index of a table in its world.
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct TableId(pub(crate) u32);
-
-impl TableId {
-    /// The table of entities without table components; it always exists.
-    pub const EMPTY: Self = Self(0);
-
-    /// No table has this id or a higher one.
-    pub const END: Self = Self(u32::MAX - 1);
-
-    #[inline]
-    pub const fn index(self) -> usize {
-        self.0 as usize
     }
 }
 

@@ -9,12 +9,12 @@
 use crate::Entity;
 use crate::bundle::{Bundle, BundleId, BundleInfo, Bundles, Visitor};
 use crate::component::{Component, ComponentId, Components, Storage};
-use crate::entity::{Entities, Location, Tie};
+use crate::entity::{Entities, Location, TableId, Tie};
 use crate::hash::FastMap;
 use crate::reaction::Lifecycle;
 use crate::relation::{Links, RelationKind};
 use crate::requirement::Value;
-use crate::storage::{AbortOnUnwind, Column, SparseSet, Table, TableId, Tables};
+use crate::storage::{AbortOnUnwind, Column, SparseSet, Table, Tables};
 use crate::tick::Tick;
 use std::mem::ManuallyDrop;
 

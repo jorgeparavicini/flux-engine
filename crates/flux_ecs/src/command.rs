@@ -2,7 +2,7 @@
 
 use crate::bundle::Bundle;
 use crate::entity::{Entities, Lane};
-use crate::reaction::Signal;
+use crate::observer::Signal;
 use crate::resource::Resource;
 use crate::{Entity, World};
 use std::mem::MaybeUninit;
