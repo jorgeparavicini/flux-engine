@@ -109,7 +109,8 @@ the memory that is shared by rows of a block.
 ## Resources, relations, events
 
 **Resources** are not entities. A world drops its entities first, then its
-resources, the last inserted first.
+resources, the last inserted first. `World::resource_scope` lends one out, next
+to the rest of the world, without it losing its place in that order.
 
 **A relation is a component that holds its target**, such as `ChildOf(Entity)`.
 The world keeps the reverse index, so relating entities creates no tables. When
@@ -132,7 +133,9 @@ signals, which are any type, sent to one entity or to nobody in particular.
 Both see a consistent world and cannot change its structure, only queue
 commands. Those are applied when the operation that caused them is complete, and
 what follows from one command comes before the next. The outermost operation
-does all the work, so chains of reactions do not nest.
+does all the work, so chains of reactions do not nest. A schedule or system that
+runs within a command is the exception: it is complete when it returns, like
+anywhere else.
 
 That operation is also where a panic is dealt with: whatever was still to be
 applied is given up, along with entities that were waiting for it. Observers are
@@ -178,7 +181,7 @@ about order: the condition is asked even if one of those failed.
 
 A failed system cancels those that were *told* to go after it. A system without
 its `Single` entity is merely skipped. Neither moves on its last run, so it
-misses nothing.
+misses no change.
 
 ## What was traded
 
@@ -190,5 +193,5 @@ misses nothing.
 | stages | a system waiting for commands it does not need |
 | ids that do not depend on timing | commands inside `par_for_each`; use `par_filter_map` |
 | ties per entity, not a list of its sparse sets | despawning an entity with sparse components asks every sparse set |
-| sparse markers, not enable bits in tables | visiting the marked among many entities costs a test per row, about twice what bevy takes; `chunks_mut` on them |
+| sparse markers, not enable bits in tables, nor an archetype level above tables as in bevy | a marker is either quick to toggle (sparse) or quick to filter by (in tables), not both; `chunks_mut` on sparse ones |
 | checked handles everywhere | about a nanosecond per lookup |

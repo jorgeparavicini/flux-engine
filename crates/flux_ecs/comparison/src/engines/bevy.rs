@@ -1,15 +1,25 @@
 use crate::{
-    Data, Engine, Position, Rotation, Scheduled, Stunned, Transform, Velocity, body, integrate_row,
+    Data, Engine, Position, Rotation, Scheduled, Stunned, TracksChanges, Transform, Velocity, body,
+    integrate_row,
 };
 use bevy_ecs::prelude::{
     Component, Entity, IntoScheduleConfigs, Query, QueryState, Schedule, With, World,
 };
+use bevy_ecs::query::Changed;
 use bevy_ecs::schedule::SingleThreadedExecutor;
+use bevy_ecs::system::SystemState;
 use bevy_tasks::{ComputeTaskPool, TaskPool};
 
 #[derive(Component)]
 #[component(storage = "SparseSet")]
 pub struct Selected;
+
+#[derive(Component)]
+#[component(storage = "SparseSet")]
+pub struct Burning(pub f32);
+
+#[derive(Component)]
+pub struct Tracked(pub f32);
 
 pub struct Bevy;
 
@@ -82,6 +92,18 @@ impl Engine for Bevy {
     fn remove_each(world: &mut World, entities: &[Entity]) {
         for &entity in entities {
             world.entity_mut(entity).remove::<Stunned>();
+        }
+    }
+
+    fn attach_each(world: &mut World, entities: &[Entity]) {
+        for &entity in entities {
+            world.entity_mut(entity).insert(Burning(1.0));
+        }
+    }
+
+    fn detach_each(world: &mut World, entities: &[Entity]) {
+        for &entity in entities {
+            world.entity_mut(entity).remove::<Burning>();
         }
     }
 
@@ -161,5 +183,30 @@ impl Scheduled for Bevy {
 
     fn run(world: &mut World, schedule: &mut Schedule) {
         schedule.run(world);
+    }
+}
+
+impl TracksChanges for Bevy {
+    type Changed = SystemState<Query<'static, 'static, &'static Tracked, Changed<Tracked>>>;
+
+    fn spawn_tracked(world: &mut World, count: usize) -> Vec<Entity> {
+        world
+            .spawn_batch((0..count).map(|_| Tracked(0.0)))
+            .collect()
+    }
+
+    fn write_tracked(world: &mut World, entities: &[Entity]) {
+        for &entity in entities {
+            world.get_mut::<Tracked>(entity).expect("tracked").0 += 1.0;
+        }
+    }
+
+    fn changed(world: &mut World) -> Self::Changed {
+        SystemState::new(world)
+    }
+
+    fn visit_changed(world: &mut World, query: &mut Self::Changed) -> usize {
+        let changed = query.get(world).expect("nothing is missing");
+        changed.iter().count()
     }
 }

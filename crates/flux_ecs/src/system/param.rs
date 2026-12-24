@@ -1,3 +1,4 @@
+use super::BoxError;
 use super::Host;
 use super::function::init_param;
 use crate::World;
@@ -78,10 +79,17 @@ impl<'w> SystemCx<'w, '_> {
 pub struct ParamError {
     message: String,
     /// Whether the system is just not needed now, rather than broken.
-    pub(crate) is_benign: bool,
+    is_benign: bool,
 }
 
 impl ParamError {
+    /// Whether `error` says that a system was just not needed, for lack of the
+    /// one entity it deals with.
+    pub(crate) fn is_benign(error: &BoxError) -> bool {
+        let error = error.downcast_ref::<Self>();
+        error.is_some_and(|error| error.is_benign)
+    }
+
     pub(crate) fn missing<T>() -> Self {
         Self {
             message: format!(
@@ -427,6 +435,27 @@ unsafe impl<T: Default + Send + Sync + 'static> SystemParam for Local<'_, T> {
 
 /// Finds entities by whom they point at, as a system parameter: the children
 /// of a parent, for `Sources<ChildOf>`.
+///
+/// ```
+/// use flux_ecs::{ChildOf, Component, Entity, Query, Sources, With, World};
+///
+/// #[derive(Component)]
+/// struct Squad;
+/// #[derive(Component)]
+/// struct Health(u32);
+///
+/// fn total(squads: Query<Entity, With<Squad>>, members: Sources<ChildOf>, healths: Query<&Health>) {
+///     for squad in &squads {
+///         let all = members.of(squad).iter();
+///         let sum: u32 = all.filter_map(|&member| healths.get(member).ok()).map(|h| h.0).sum();
+///         assert_eq!(sum, 30);
+///     }
+/// }
+/// # let mut world = World::new();
+/// # let squad = world.spawn(Squad);
+/// # world.spawn_batch([10, 20].map(|health| (Health(health), ChildOf(squad))));
+/// # world.run_system(total).unwrap();
+/// ```
 pub struct Sources<'w, R: Relation> {
     links: &'w Links,
     run: Run,
@@ -449,9 +478,22 @@ impl<'w, R: Relation> Sources<'w, R> {
     }
 
     /// Whether `source` lost its `R`, or had it replaced, since this system
-    /// last ran.
-    pub(crate) fn has_lost_target(&self, source: Entity) -> bool {
+    /// last ran. In rare cases it was not `source`, but a dead entity whose
+    /// place in storage it took over.
+    #[must_use]
+    pub fn lost_target(&self, source: Entity) -> bool {
         self.links.unlinked(source) > self.run.last
+    }
+
+    /// Whether any entity lost its `R`, or had it replaced, since this system
+    /// last ran.
+    #[must_use]
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "comparing ticks is const only within this crate"
+    )]
+    pub fn any_lost_target(&self) -> bool {
+        self.links.last_unlinked() > self.run.last
     }
 }
 

@@ -10,7 +10,6 @@ use crate::hash::FastMap;
 use crate::observer::{Cause, Signal, Trigger};
 use crate::reaction::Lifecycle;
 use crate::relation::OnTargetDespawn;
-use crate::storage::AbortOnUnwind;
 use crate::structure::Positions;
 use crate::system::{Fallible, Host, IntoSystem, SystemError, SystemOutput, SystemRunner};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -19,7 +18,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 /// before it is taken for an endless loop.
 const MAX_CHAIN: usize = 1_000_000;
 
-/// The observers of a world, and what is still to be done about past changes.
+/// What to say if a world is not the one it was.
+pub const WORLD_REPLACED: &str =
+    "a system or command replaced the world it runs on; replace it between runs instead";
+
+/// The observers of a world.
 #[derive(Default)]
 pub struct Observers {
     by_trigger: FastMap<Trigger, Vec<Observer>>,
@@ -28,7 +31,6 @@ pub struct Observers {
     next_number: u64,
     /// How many observers of either kind there are.
     counts: FastMap<Trigger, usize>,
-    pub under_way: UnderWay,
     /// The observers that failed, while someone collects them.
     failures: Option<Vec<SystemError>>,
 }
@@ -249,10 +251,10 @@ impl World {
     /// If anything panics, whatever is not applied yet is given up, along with
     /// the entities it was to fill.
     pub(crate) fn reacting<R>(&mut self, operation: impl FnOnce(&mut Self) -> R) -> R {
-        if self.observers.under_way.is_reacting {
+        if self.under_way.is_reacting {
             return operation(self);
         }
-        self.observers.under_way.is_reacting = true;
+        self.under_way.is_reacting = true;
         // Kept out here, so that a panic does not drop user values while it
         // unwinds.
         let mut pending = Vec::new();
@@ -261,7 +263,7 @@ impl World {
             self.apply_commands(&mut pending);
             result
         }));
-        let UnderWay { queue, spawned, .. } = std::mem::take(&mut self.observers.under_way);
+        let UnderWay { queue, spawned, .. } = std::mem::take(&mut self.under_way);
         result.unwrap_or_else(|panic| {
             pending.push(queue);
             self.despawn_unplaced(&spawned);
@@ -271,13 +273,14 @@ impl World {
     }
 
     fn apply_commands(&mut self, pending: &mut Vec<CommandQueue>) {
+        let id = self.id();
         loop {
-            if !self.observers.under_way.queue.is_empty() {
+            if !self.under_way.queue.is_empty() {
                 assert!(
                     pending.len() < MAX_CHAIN,
                     "component hooks or observers keep triggering each other"
                 );
-                pending.push(std::mem::take(&mut self.observers.under_way.queue));
+                pending.push(std::mem::take(&mut self.under_way.queue));
             }
             let Some(queue) = pending.last_mut() else {
                 return;
@@ -285,6 +288,7 @@ impl World {
             if !queue.apply_next(self) {
                 pending.pop();
             }
+            assert!(self.id() == id, "{WORLD_REPLACED}");
         }
     }
 
@@ -298,7 +302,7 @@ impl World {
                 let count = std::mem::take(reserved);
                 taken.push(count);
                 if *succeeded {
-                    self.observers.under_way.queue.append(queue);
+                    self.under_way.queue.append(queue);
                 } else {
                     discarded.push(std::mem::take(queue));
                     failed.push(first..first + count);
@@ -306,17 +310,8 @@ impl World {
                 first += count;
             }
         }
-        let entities = &mut self.structure.entities;
-        // A slot must not be free and in use at once.
-        let guard = AbortOnUnwind::arm();
-        let reserved = entities.commit(&taken);
-        guard.disarm();
-        // A failed system may have stored an id somewhere, so none of its ids
-        // may ever name another entity.
-        for &entity in failed.into_iter().flat_map(|lane| &reserved[lane]) {
-            entities.free(entity);
-        }
-        self.observers.under_way.spawned.extend(reserved);
+        let reserved = self.structure.adopt_reserved(&taken, failed);
+        self.under_way.spawned.extend(reserved);
         // Last, because dropping commands runs user code.
         drop(discarded);
     }
@@ -324,9 +319,9 @@ impl World {
     /// Runs `run`, which runs systems, as if nothing else was under way: what
     /// they cause is complete when it returns, even within a command.
     pub(crate) fn undisturbed<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
-        let under_way = std::mem::take(&mut self.observers.under_way);
+        let under_way = std::mem::take(&mut self.under_way);
         let result = catch_unwind(AssertUnwindSafe(|| run(self)));
-        self.observers.under_way = under_way;
+        self.under_way = under_way;
         result.unwrap_or_else(|panic| resume_unwind(panic))
     }
 
@@ -400,7 +395,7 @@ impl World {
         }
         let kind = self.structure.components.info(relation).relation;
         let policy = kind.expect("a relation").on_target_despawn;
-        self.observers.under_way.queue.push(move |world| {
+        self.under_way.queue.push(move |world| {
             if policy == OnTargetDespawn::Despawn && source != target {
                 world.despawn(source);
             } else if world.is_alive(source) {

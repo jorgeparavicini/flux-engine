@@ -1089,3 +1089,130 @@ fn every_system_and_condition_can_be_wrapped() {
         ["fail", "one", "three", "two", "yes"]
     );
 }
+
+#[test]
+fn a_condition_that_is_not_asked_says_no() {
+    fn yes() -> bool {
+        true
+    }
+    let skip = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let skips = std::sync::Arc::clone(&skip);
+    let mut schedule = schedule(one.run_if(yes));
+    schedule.around(move |name, run| {
+        if !(name.ends_with("yes") && skips.load(Ordering::Relaxed)) {
+            run();
+        }
+    });
+    let mut world = World::new();
+    world.insert_resource(Log::default());
+    schedule.run(&mut world).unwrap();
+    skip.store(true, Ordering::Relaxed);
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.resource::<Log>().unwrap().0, ["one"]);
+}
+
+#[test]
+fn a_panic_that_is_hidden_still_counts_as_a_failure() {
+    fn explode(mut commands: Commands) {
+        commands.spawn(A(0));
+        panic!("boom");
+    }
+    let mut schedule = schedule((explode, one.after(explode), two));
+    schedule.around(|_, run| {
+        for _ in 0..2 {
+            let _ = catch_unwind(AssertUnwindSafe(&mut *run));
+        }
+    });
+    let mut world = World::new();
+    world.insert_resource(Log::default());
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.resource::<Log>().unwrap().0, ["two"]);
+    assert_eq!(world.len(), 0);
+}
+
+#[test]
+fn conditions_can_be_combined() {
+    fn is_zero(counter: Res<Counter>) -> bool {
+        counter.0 == 0
+    }
+    fn has_player(_: Single<&A, With<Tag>>) -> bool {
+        true
+    }
+    fn writes(mut counter: ResMut<Counter>) -> bool {
+        counter.0 += 1;
+        true
+    }
+    let exists = condition::resource_exists::<Counter>;
+    let mut either = schedule((
+        one.run_if(condition::not(is_zero)),
+        two.run_if(condition::or(has_player, is_zero)),
+        three.run_if(condition::or(is_zero, condition::not(exists))),
+        four.run_if(condition::not(has_player)),
+    ));
+    let mut world = World::new();
+    let mut run = |world: &mut World| {
+        world.insert_resource(Log::default());
+        either.run(world).unwrap();
+        world.remove_resource::<Log>().unwrap().0
+    };
+    world.insert_resource(Counter(0));
+    assert_eq!(run(&mut world), ["two", "three"]);
+    world.insert_resource(Counter(1));
+    assert_eq!(run(&mut world), ["one"]);
+    world.spawn((A(0), Tag));
+    assert_eq!(run(&mut world), ["one", "two"]);
+
+    let mut schedule = schedule(one.run_if(condition::or(is_zero, writes)));
+    let message = panic_message(|| schedule.run(&mut world).unwrap());
+    assert!(message.contains("may only read"), "{message}");
+}
+
+#[test]
+fn conditions_of_an_empty_set_are_not_asked() {
+    #[derive(Debug, PartialEq)]
+    struct Nobody;
+    impl SystemSet for Nobody {}
+    fn is_zero(counter: Res<Counter>) -> bool {
+        counter.0 == 0
+    }
+    let mut schedule = Schedule::new();
+    schedule.run_set_if(Nobody, is_zero);
+    schedule.run(&mut World::new()).unwrap();
+}
+
+#[test]
+fn readers_can_look_before_they_read() {
+    fn check(mut events: EventReader<u8>, mut counter: ResMut<Counter>) {
+        assert_eq!(events.is_empty(), counter.0 != 0);
+        if counter.0 == 0 {
+            assert_eq!(events.len(), 3);
+            assert_eq!(events.read().next(), Some(&1));
+            assert_eq!(events.len(), 2);
+            events.clear();
+        }
+        assert!(events.is_empty() && events.read().next().is_none());
+        counter.0 += 1;
+    }
+    let mut world = World::new();
+    world.insert_resource(Counter(0));
+    let mut schedule = schedule(check);
+    schedule.implicit_order(&mut world);
+    (1..=3_u8).for_each(|event| world.send_event(event));
+    schedule.run(&mut world).unwrap();
+    schedule.run(&mut world).unwrap();
+}
+
+#[test]
+fn a_world_replaced_by_a_command_is_noticed() {
+    let mut world = World::new();
+    let message = panic_message(|| {
+        world
+            .run_system(|mut commands: Commands| {
+                commands.queue(|world| *world = World::new());
+                commands.spawn(A(0));
+            })
+            .unwrap();
+    });
+    assert!(message.contains("replaced the world"), "{message}");
+    assert_eq!(world.len(), 0, "nothing meant for the old one");
+}

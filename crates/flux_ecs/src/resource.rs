@@ -30,6 +30,8 @@ impl ResourceId {
 
 /// A resource's value and when it changed.
 pub struct Cell {
+    /// Its place in line: newer ones are dropped first.
+    number: u64,
     value: UnsafeCell<Box<dyn Any>>,
     ticks: Ticks,
 }
@@ -48,8 +50,8 @@ impl Cell {
 pub struct Resources {
     slots: Vec<(&'static str, Option<Cell>)>,
     by_type: FastMap<TypeId, ResourceId>,
-    /// Present resources, oldest first.
-    order: Vec<ResourceId>,
+    /// How many values were ever added.
+    added: u64,
 }
 
 #[expect(
@@ -96,18 +98,18 @@ impl Resources {
                 .expect("keyed by type");
             return Some(std::mem::replace(old, value));
         }
+        self.added += 1;
         *slot = Some(Cell {
+            number: self.added,
             value: UnsafeCell::new(Box::new(value)),
             ticks: Ticks::added_at(tick),
         });
-        self.order.push(id);
         None
     }
 
     pub fn remove<T: Resource>(&mut self) -> Option<T> {
         let id = self.get_id::<T>()?;
         let cell = self.slots[id.index()].1.take()?;
-        self.order.retain(|&present| present != id);
         let value = cell.value.into_inner().downcast::<T>();
         Some(*value.expect("keyed by type"))
     }
@@ -118,16 +120,15 @@ impl Resources {
         self.slots[id.index()].1.take()
     }
 
-    /// Puts back what [`lend`](Self::lend) took out, over anything that took
-    /// its place meanwhile, and returns that.
-    pub fn put_back<T: Resource>(&mut self, cell: Cell) -> Option<Cell> {
-        let id = self.register::<T>();
-        let replaced = self.slots[id.index()].1.replace(cell);
-        // It never lost its own place in line.
-        if replaced.is_some() {
-            self.order.pop_if(|last| *last == id);
+    /// Puts back what [`lend`](Self::lend) took out at `lent`, over anything
+    /// that took its place meanwhile, and returns that.
+    pub fn put_back<T: Resource>(&mut self, cell: Cell, lent: Tick, now: Tick) -> Option<Cell> {
+        // Someone may have looked for changes meanwhile, and found none.
+        if cell.ticks.changed() == lent {
+            cell.ticks.set_changed(now);
         }
-        replaced
+        let id = self.register::<T>();
+        self.slots[id.index()].1.replace(cell)
     }
 
     /// # Safety
@@ -159,8 +160,11 @@ impl Resources {
 
 impl Drop for Resources {
     fn drop(&mut self) {
-        while let Some(id) = self.order.pop() {
-            self.slots[id.index()].1 = None;
+        let present = self.slots.iter_mut().filter_map(|(_, slot)| slot.take());
+        let mut present: Vec<Cell> = present.collect();
+        present.sort_by_key(|cell| cell.number);
+        while let Some(newest) = present.pop() {
+            drop(newest);
         }
     }
 }
@@ -169,6 +173,27 @@ impl Drop for Resources {
 ///
 /// The system fails to run if the resource is missing; ask for
 /// `Option<Res<T>>` if that is expected.
+///
+/// ```
+/// use flux_ecs::{IntoSystems, Res, ResMut, Resource, Schedule, World};
+///
+/// #[derive(Resource)]
+/// struct Score(u32);
+///
+/// fn win(mut score: ResMut<Score>) {
+///     score.0 += 10;
+/// }
+/// fn show(score: Res<Score>) {
+///     if score.is_changed() {
+///         println!("{} points", score.0);
+///     }
+/// }
+///
+/// let mut world = World::new();
+/// world.insert_resource(Score(0));
+/// Schedule::new().add((win, show).chain()).run(&mut world).unwrap();
+/// assert_eq!(world.resource::<Score>().unwrap().0, 10);
+/// ```
 pub struct Res<'w, T: Resource> {
     value: &'w T,
     ticks: &'w Ticks,

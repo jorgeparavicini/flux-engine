@@ -6,6 +6,7 @@ use crate::hash::FastMap;
 use crate::query::{Changed, ChangedAtBest, Or, Query, QueryLookup, With, Without};
 use crate::relation::ChildOf;
 use crate::system::{IntoSystem, Local, ParamSet, Sources};
+use crate::tick::Mut;
 
 type Roots<'w, 's, L, G> = Query<'w, 's, (Entity, &'static L, &'static mut G), Without<ChildOf>>;
 type Nodes<'w, 's, L, G> = Query<'w, 's, (&'static L, &'static mut G), With<ChildOf>>;
@@ -40,6 +41,9 @@ type Signature<L, G> = fn(
 
 /// Pending work beyond which half of it is offered to another thread.
 const SPLIT: usize = 32;
+
+/// How many roots a thread looks at in one go.
+const ROOTS: usize = 256;
 
 /// If more than one in this many entities has news, everything is visited.
 const FEW: usize = 8;
@@ -93,38 +97,45 @@ where
         let (own, others) = values.p0();
         marks.update(&own, &others, &parents, total);
         let (mut roots, mut nodes) = values.p1();
+        // Brings a root up to date, and returns its children if they have to
+        // be visited.
+        let visit = |(entity, local, mut global): (Entity, &Own, Mut<'_, Global>)| {
+            // One that had a parent until lately may never have been visited.
+            let mark = if children.lost_target(entity) {
+                Mark::News
+            } else {
+                marks.of(entity)
+            };
+            let is_new = mark == Mark::News;
+            if is_new {
+                global.set_if_neq(root(local));
+            }
+            let siblings = children.of(entity);
+            (mark != Mark::Nothing && !siblings.is_empty()).then(|| Below {
+                siblings,
+                parent: global.clone(),
+                is_new,
+            })
+        };
+        let below: Vec<Below<'_, Global>> = if marks.everything || children.any_lost_target() {
+            roots.par_filter_map(ROOTS, visit)
+        } else {
+            let marked = marks.by_entity.keys();
+            let roots = marked.filter_map(|&entity| roots.get_mut(entity).ok().and_then(visit));
+            roots.collect()
+        };
+        if below.is_empty() {
+            return;
+        }
         let tree = Tree {
             nodes: nodes.lookup_unchecked(),
             children,
             child: &child,
             marks: &marks,
         };
-        roots.par_for_each_batched(SPLIT, |(entity, local, mut global)| {
-            // One that had a parent until lately may never have been visited.
-            let mark = if children.has_lost_target(entity) {
-                Mark::News
-            } else {
-                tree.marks.of(entity)
-            };
-            if mark == Mark::Nothing {
-                return;
-            }
-            let is_new = mark == Mark::News;
-            if is_new {
-                global.set_if_neq(root(local));
-            }
-            let siblings = children.of(entity);
-            if !siblings.is_empty() {
-                let below = Below {
-                    siblings,
-                    parent: global.clone(),
-                    is_new,
-                };
-                // SAFETY: an entity has one parent, so starting from entities
-                // without any, each entity below is reached exactly once.
-                unsafe { tree.descend(vec![below]) };
-            }
-        });
+        // SAFETY: an entity has one parent, so starting from entities without
+        // any, each entity below is reached exactly once.
+        unsafe { tree.descend(below) };
     }
 }
 

@@ -95,6 +95,8 @@ impl RelationKind {
 pub struct Links {
     sources: FastMap<Entity, Vec<Entity>>,
     by_source: EntityMap<Link>,
+    /// When any source last lost its target.
+    last_unlinked: Tick,
 }
 
 /// Where one entity points.
@@ -111,6 +113,10 @@ impl Links {
     /// The sources of `target`. Their order is deterministic but arbitrary.
     pub fn sources(&self, target: Entity) -> &[Entity] {
         self.sources.get(&target).map_or(&[], Vec::as_slice)
+    }
+
+    pub const fn last_unlinked(&self) -> Tick {
+        self.last_unlinked
     }
 
     /// When the entity lately in the place of `source` last lost its target.
@@ -137,6 +143,7 @@ impl Links {
             target: None,
             unlinked: now,
         };
+        self.last_unlinked = now.max(self.last_unlinked);
         let sources = self.sources.get_mut(&target).expect("linked above");
         sources.swap_remove(position as usize);
         if let Some(moved) = sources.get(position as usize) {

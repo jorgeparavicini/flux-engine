@@ -3,6 +3,7 @@ use crate::access::QueryAccess;
 use crate::component::{Component, ComponentId, Storage, Writes};
 use crate::storage::Table;
 use crate::structure::Structure;
+use crate::tick::Ticks;
 use std::marker::PhantomData;
 
 /// Which entities a query leaves out.
@@ -96,25 +97,41 @@ unsafe impl<T: Component> Term for Without<T> {
 
 impl<T: Component> QueryFilter for Without<T> {}
 
+/// The ticks of `T` as seen from one table.
+pub struct TickColumn<'w, T> {
+    values: Values<'w, T>,
+    /// By row, if they are tracked that finely.
+    rows: &'w [Ticks],
+}
+
+impl<T> Clone for TickColumn<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for TickColumn<'_, T> {}
+
 /// Declares the filters that look at a column's ticks. They read the ticks a
-/// writer stamps, so they count as reading the component.
+/// writer stamps, so they count as reading the component. `precise` says
+/// whether to look at every row of a table, or just at its blocks.
 macro_rules! tick_filter {
     (
         $(#[$doc:meta])*
         $name:ident where $bound:ident;
-        block: $block:expr;
-        rows: $selects_rows:expr, $row:expr;
+        tick: $tick:ident;
+        precise: $precise:expr;
     ) => {
         $(#[$doc])*
         pub struct $name<T>(PhantomData<fn() -> T>);
 
         // SAFETY: declares a read of `T`, and reads its ticks.
         unsafe impl<T: Component<Writes: $bound>> Term for $name<T> {
-            const SELECTS_ROWS: bool = $selects_rows || <&T as Term>::SELECTS_ROWS;
+            const SELECTS_ROWS: bool = $precise || <&T as Term>::SELECTS_ROWS;
             const SELECTS_BLOCKS: bool = matches!(T::STORAGE, Storage::Table);
             type State = ComponentId;
             type Plan = usize;
-            type Columns<'w> = Values<'w, T>;
+            type Columns<'w> = TickColumn<'w, T>;
 
             fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
                 <&T>::init(structure, access)
@@ -125,20 +142,34 @@ macro_rules! tick_filter {
             }
 
             #[inline]
-            unsafe fn bind<'w>(id: &ComponentId, plan: usize, view: TableView<'w>) -> Values<'w, T> {
+            unsafe fn bind<'w>(
+                id: &ComponentId,
+                plan: usize,
+                view: TableView<'w>,
+            ) -> TickColumn<'w, T> {
                 // SAFETY: passed on from the caller.
-                unsafe { <&T>::bind(id, plan, view) }
+                let values: Values<'w, T> = unsafe { <&T>::bind(id, plan, view) };
+                TickColumn {
+                    values,
+                    rows: values.column.rows(),
+                }
             }
 
             #[inline]
-            fn selects_block(values: &Values<'_, T>, block: usize) -> bool {
+            fn selects_block(ticks: &TickColumn<'_, T>, block: usize) -> bool {
+                let values = &ticks.values;
                 T::STORAGE == Storage::Sparse
-                    || $block(&values.column.blocks()[block]) > values.run.last
+                    || values.column.blocks()[block].$tick() > values.run.last
             }
 
             #[inline]
-            fn selects(values: &Values<'_, T>, row: Row) -> bool {
-                values.row(row).is_some_and(|row| $row(values, row))
+            fn selects(ticks: &TickColumn<'_, T>, row: Row) -> bool {
+                let Some(row) = ticks.values.row(row) else {
+                    return false;
+                };
+                // Sparse components have ticks per row whether tracked or not.
+                let is_precise = $precise || T::STORAGE == Storage::Sparse;
+                !is_precise || ticks.rows[row].$tick() > ticks.values.run.last
             }
 
             fn sparse(id: &ComponentId, out: &mut Vec<ComponentId>) {
@@ -156,10 +187,8 @@ tick_filter! {
     /// Only for components that are [`Tracked`](crate::Tracked): declare them
     /// with `#[component(tracked)]`.
     Added where TracksRows;
-    block: crate::tick::Ticks::added;
-    rows: true, |values: &Values<'_, T>, row| {
-        values.column.ticks(row).added() > values.run.last
-    };
+    tick: added;
+    precise: true;
 }
 
 tick_filter! {
@@ -168,11 +197,26 @@ tick_filter! {
     ///
     /// Only for components that are [`Tracked`](crate::Tracked): declare them
     /// with `#[component(tracked)]`. For others there is [`MaybeChanged`].
+    ///
+    /// ```
+    /// use flux_ecs::{Changed, Component, Query, World};
+    ///
+    /// #[derive(Component)]
+    /// #[component(tracked)]
+    /// struct Health(u32);
+    ///
+    /// fn redraw(changed: Query<&Health, Changed<Health>>) {
+    ///     for health in &changed {
+    ///         println!("now at {}", health.0);
+    ///     }
+    /// }
+    /// # let mut world = World::new();
+    /// # world.spawn(Health(1));
+    /// # world.run_system(redraw).unwrap();
+    /// ```
     Changed where TracksRows;
-    block: crate::tick::Ticks::changed;
-    rows: true, |values: &Values<'_, T>, row| {
-        values.column.ticks(row).changed() > values.run.last
-    };
+    tick: changed;
+    precise: true;
 }
 
 tick_filter! {
@@ -183,20 +227,16 @@ tick_filter! {
     /// access counts as a change. Good for skipping work, such as uploading
     /// data that nobody touched, when doing some of it in vain is harmless.
     MaybeChanged where Writes;
-    block: crate::tick::Ticks::changed;
-    rows: false, |values: &Values<'_, T>, row| {
-        T::STORAGE == Storage::Table || values.column.ticks(row).changed() > values.run.last
-    };
+    tick: changed;
+    precise: false;
 }
 
 tick_filter! {
     /// [`Changed`] for components that are tracked, and otherwise
     /// [`MaybeChanged`]: for code that is generic over the component.
     ChangedAtBest where Writes;
-    block: crate::tick::Ticks::changed;
-    rows: <T::Writes as Writes>::TRACKS_ROWS, |values: &Values<'_, T>, row| {
-        values.column.ticks(row).changed() > values.run.last
-    };
+    tick: changed;
+    precise: <T::Writes as Writes>::TRACKS_ROWS;
 }
 
 /// A way of writing that records changes per entity.
@@ -225,6 +265,29 @@ impl<T: Component<Writes: TracksRows>> EntityFilter for Added<T> {}
 impl<T: Component<Writes: TracksRows>> EntityFilter for Changed<T> {}
 
 /// Passes entities that pass at least one filter of a tuple.
+///
+/// ```
+/// use flux_ecs::{Component, Entity, Or, Query, With, Without, World};
+///
+/// #[derive(Component)]
+/// struct Fire;
+/// #[derive(Component)]
+/// struct Poison;
+/// #[derive(Component)]
+/// struct Immune;
+///
+/// type Suffering = (Or<(With<Fire>, With<Poison>)>, Without<Immune>);
+///
+/// fn moan(suffering: Query<Entity, Suffering>) {
+///     assert_eq!(suffering.count(), 2);
+/// }
+/// # let mut world = World::new();
+/// # world.spawn(Fire);
+/// # world.spawn((Fire, Poison));
+/// # world.spawn((Fire, Immune));
+/// # world.spawn(());
+/// # world.run_system(moan).unwrap();
+/// ```
 pub struct Or<F>(PhantomData<fn() -> F>);
 
 macro_rules! or_filter {

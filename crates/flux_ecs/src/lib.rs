@@ -52,6 +52,9 @@
 //! | have one component bring others along | [`Component::require`] |
 //! | share data that belongs to no entity | [`Res`], [`ResMut`]; [`NonSend`] if bound to a thread |
 //! | keep data in a system | [`Local`] |
+//! | use parameters that conflict | [`ParamSet`] |
+//! | hold a resource and change the world | [`World::resource_scope`] |
+//! | look at whatever an entity has | [`World::components`] |
 //! | tell systems that something happened | [`EventWriter`], [`EventReader`]; call [`World::end_frame`] once per frame |
 //! | act at once when something happens | [`World::observe`] with [`On`], [`Signal`]; [`Hooks`] for a component's author |
 //! | process only what changed | [`Changed`], [`Added`], [`MaybeChanged`] |
@@ -59,7 +62,7 @@
 //! | order systems | [`before`](IntoSystems::before), [`after`](IntoSystems::after), [`chain`](IntoSystems::chain), [`SystemSet`] |
 //! | run systems only sometimes | [`run_if`](IntoSystems::run_if), [`condition`] |
 //! | use several threads within a system | [`Query::par_for_each`], [`Query::par_filter_map`] |
-//! | find out what a schedule does | [`Schedule::describe`], [`Schedule::implicit_order`] |
+//! | find out what a schedule does | [`Schedule::describe`], [`Schedule::implicit_order`]; [`Schedule::around`] to time it |
 //! | name what a query or system takes | [`derive(QueryData)`](derive@QueryData), [`derive(SystemParam)`](derive@SystemParam) |
 //!
 //! `DESIGN.md`, next to this crate's sources, explains how it works and why.

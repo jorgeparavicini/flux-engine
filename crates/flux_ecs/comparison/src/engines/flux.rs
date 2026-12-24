@@ -1,11 +1,20 @@
 use crate::{
-    Data, Engine, Position, Rotation, Scheduled, Stunned, Transform, Velocity, body, integrate_row,
+    Data, Engine, Position, Rotation, Scheduled, Stunned, TracksChanges, Transform, Velocity, body,
+    integrate_row,
 };
-use flux_ecs::{Component, Entity, Query, QueryState, Schedule, With, World};
+use flux_ecs::{Changed, Component, Entity, Query, QueryState, Schedule, With, World};
 
 #[derive(Component)]
 #[component(sparse)]
 pub struct Selected;
+
+#[derive(Component)]
+#[component(sparse)]
+pub struct Burning(pub f32);
+
+#[derive(Component)]
+#[component(tracked)]
+pub struct Tracked(pub f32);
 
 pub struct Flux;
 
@@ -82,6 +91,18 @@ impl Engine for Flux {
         }
     }
 
+    fn attach_each(world: &mut World, entities: &[Entity]) {
+        for &entity in entities {
+            world.insert(entity, Burning(1.0));
+        }
+    }
+
+    fn detach_each(world: &mut World, entities: &[Entity]) {
+        for &entity in entities {
+            world.remove::<Burning>(entity);
+        }
+    }
+
     fn select(world: &mut World, entities: &[Entity]) {
         for &entity in entities {
             world.insert(entity, Selected);
@@ -155,5 +176,27 @@ impl Scheduled for Flux {
 
     fn run(world: &mut World, schedule: &mut Schedule) {
         schedule.run(world).expect("no system fails");
+    }
+}
+
+impl TracksChanges for Flux {
+    type Changed = QueryState<&'static Tracked, Changed<Tracked>>;
+
+    fn spawn_tracked(world: &mut World, count: usize) -> Vec<Entity> {
+        world.spawn_batch((0..count).map(|_| Tracked(0.0)))
+    }
+
+    fn write_tracked(world: &mut World, entities: &[Entity]) {
+        for &entity in entities {
+            world.get_mut::<Tracked>(entity).expect("tracked").0 += 1.0;
+        }
+    }
+
+    fn changed(world: &mut World) -> Self::Changed {
+        world.query_filtered()
+    }
+
+    fn visit_changed(world: &mut World, query: &mut Self::Changed) -> usize {
+        query.on(world).iter().count()
     }
 }

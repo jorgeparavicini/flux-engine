@@ -5,9 +5,9 @@ mod deferred;
 mod reactions;
 
 pub use deferred::DeferredWorld;
-pub use reactions::ObserverId;
+pub use reactions::{ObserverId, WORLD_REPLACED};
 
-use reactions::Observers;
+use reactions::{Observers, UnderWay};
 
 use crate::bundle::{Bundle, BundleId};
 use crate::component::{Component, ComponentId, WritesInPlace};
@@ -18,7 +18,7 @@ use crate::hash::FastSet;
 use crate::query::{QueryData, QueryFilter, QueryState};
 use crate::relation::{OnTargetDespawn, Relation};
 use crate::resource::{Resource, Resources};
-use crate::structure::{Complete, Incoming, Structure};
+use crate::structure::Structure;
 use crate::tick::{Mut, Run, Stamp, Tick};
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -58,6 +58,8 @@ impl WorldId {
 pub struct World {
     id: WorldId,
     observers: Observers,
+    /// Where commands wait to be applied.
+    under_way: UnderWay,
     /// Stamped on writes. Moves on whenever a reader runs, so that whatever
     /// is written afterwards is new to it.
     tick: Tick,
@@ -83,6 +85,7 @@ impl World {
         Self {
             id: WorldId::next(),
             observers: Observers::default(),
+            under_way: UnderWay::default(),
             tick: Tick::ZERO.after(1),
             structure: Structure::default(),
             resources: Resources::default(),
@@ -108,6 +111,8 @@ impl World {
 
     /// Creates an entity per bundle, faster than one [`spawn`](Self::spawn)
     /// at a time. Hooks and observers are told of all of them at once.
+    ///
+    /// If the iterator panics, what it yielded before is spawned all the same.
     pub fn spawn_batch<B: Bundle>(&mut self, bundles: impl IntoIterator<Item = B>) -> Vec<Entity> {
         let id = self.structure.register_bundle::<B>();
         let is_reactive = self.structure.bundles.info(id).is_reactive;
@@ -116,21 +121,22 @@ impl World {
         if !is_reactive {
             return spawner.spawn_all(bundles);
         }
-        spawner.reserve(bundles.size_hint().0);
-        // Completed first: user code that panics halfway would leave entities
-        // that nothing reacted to.
-        #[expect(clippy::needless_collect, reason = "it changes when user code runs")]
-        let bundles: Vec<Complete<B>> = bundles.map(|bundle| spawner.complete(bundle)).collect();
-        let entities: Vec<Entity> = bundles
-            .into_iter()
-            .map(|bundle| spawner.spawn(bundle))
-            .collect();
+        // Completed first: user code in between would find entities that
+        // nothing has reacted to.
+        let mut complete = Vec::with_capacity(bundles.size_hint().0);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            bundles.for_each(|bundle| complete.push(spawner.complete(bundle)));
+        }));
+        spawner.reserve(complete.len());
+        let complete = complete.into_iter();
+        let entities: Vec<Entity> = complete.map(|bundle| spawner.spawn(bundle)).collect();
         for &entity in &entities {
             self.structure.link(entity, id, self.tick);
         }
         if !entities.is_empty() {
             self.reacting(|world| world.arrived_new(id, &entities));
         }
+        result.unwrap_or_else(|panic| resume_unwind(panic));
         entities
     }
 
@@ -170,21 +176,26 @@ impl World {
     }
 
     fn despawn_with_sources(&mut self, entity: Entity) {
-        let mut doomed = vec![entity];
+        // Depth first, noting each entity once all its sources are.
+        let mut doomed = Vec::new();
         let mut seen = FastSet::default();
-        seen.insert(entity);
         let mut unlinked = Vec::new();
-        let mut next = 0;
-        while let Some(&target) = doomed.get(next) {
-            next += 1;
+        let mut open = vec![(entity, false)];
+        while let Some((target, is_done)) = open.pop() {
+            if is_done {
+                doomed.push(target);
+                continue;
+            }
+            if !seen.insert(target) {
+                continue;
+            }
+            open.push((target, true));
             for relation in self.structure.relations() {
-                let sources = relation.links.sources(target);
+                let sources = relation.links.sources(target).iter();
                 match relation.kind.on_target_despawn {
-                    OnTargetDespawn::Despawn => {
-                        doomed.extend(sources.iter().filter(|&&source| seen.insert(source)));
-                    }
+                    OnTargetDespawn::Despawn => open.extend(sources.map(|&source| (source, false))),
                     OnTargetDespawn::Unlink => {
-                        unlinked.extend(sources.iter().map(|&source| (source, relation.id)));
+                        unlinked.extend(sources.map(|&source| (source, relation.id)));
                     }
                 }
             }
@@ -194,7 +205,7 @@ impl World {
                 self.remove_component(source, relation);
             }
         }
-        for &entity in doomed.iter().rev() {
+        for entity in doomed {
             self.despawn_one(entity);
         }
     }
@@ -267,7 +278,7 @@ impl World {
         }
         let id = self.structure.register_bundle::<B>();
         // Replaced values are dropped with this, at the very end.
-        let mut incoming = Incoming::new(bundle);
+        let mut incoming = self.structure.complete(entity, id, bundle);
         if self.structure.bundles.info(id).is_reactive {
             self.reacting(|world| {
                 world.leaving(entity, id, false);
@@ -439,7 +450,7 @@ impl World {
             this: self.tick,
         };
         let result = catch_unwind(AssertUnwindSafe(|| scope(self, cell.get_mut(run))));
-        let replaced = self.resources.put_back::<T>(cell);
+        let replaced = self.resources.put_back::<T>(cell, run.this, self.tick);
         drop(replaced);
         Some(result.unwrap_or_else(|panic| resume_unwind(panic)))
     }

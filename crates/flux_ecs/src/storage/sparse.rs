@@ -48,6 +48,12 @@ impl SparseSet {
         row
     }
 
+    /// Gives back memory that is not needed for the rows there are.
+    pub fn shrink_to_fit(&mut self) {
+        self.table.shrink_to_fit();
+        self.rows.shrink_to_fit();
+    }
+
     fn set_row(&mut self, entity: Entity, row: usize) {
         let row = u32::try_from(row + 1).expect("no more rows than entities");
         *self.rows.get_mut(entity.index()) = NonZeroU32::new(row);

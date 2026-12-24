@@ -1,5 +1,6 @@
 use super::{Columns, Query, QueryData, QueryError, QueryFilter, ReadOnlyQueryData, Row, Term};
 use crate::Entity;
+use crate::entity::TableId;
 use crate::storage::BLOCK_ROWS;
 use std::hint::cold_path;
 use std::iter::FusedIterator;
@@ -19,6 +20,9 @@ const LOOKUP_COST: usize = 4;
 pub struct Spans<'w, 's, D: QueryData, F: QueryFilter> {
     query: Query<'w, 's, D, F>,
     source: Source<'w>,
+    /// The table of the latest span. It stays put while spans are of the same
+    /// one, as those that follow a sparse set tend to be.
+    pub(super) columns: Option<Columns<'w, D, F>>,
 }
 
 impl<D: ReadOnlyQueryData, F: QueryFilter> Clone for Spans<'_, '_, D, F> {
@@ -27,6 +31,7 @@ impl<D: ReadOnlyQueryData, F: QueryFilter> Clone for Spans<'_, '_, D, F> {
             // SAFETY: the query only reads.
             query: unsafe { self.query.duplicate() },
             source: self.source.clone(),
+            columns: self.columns,
         }
     }
 }
@@ -42,7 +47,11 @@ enum Source<'w> {
     /// Go through some rows of the matched table at `position`.
     Rows { position: usize, rows: Range<usize> },
     /// Go through the entities of a small sparse set, or part of it.
-    Set(std::slice::Iter<'w, Entity>),
+    Set {
+        entities: std::slice::Iter<'w, Entity>,
+        /// The table that `columns` are of.
+        bound: Option<TableId>,
+    },
 }
 
 impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
@@ -70,19 +79,24 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                     next_table: 0,
                     next_row: 0,
                 },
-                |entities| Source::Set(entities.iter()),
+                |entities| Source::Set {
+                    entities: entities.iter(),
+                    bound: None,
+                },
             ),
             query,
+            columns: None,
         }
     }
 
-    /// The next span: a table's columns, and rows of it.
+    /// The next span: rows of the table that [`columns`](Self::columns) are of
+    /// from now on.
     #[expect(
         clippy::inline_always,
         reason = "keeps the iterator in registers, which makes loops several times faster"
     )]
     #[inline(always)]
-    pub(super) fn next(&mut self) -> Option<(Columns<'w, D, F>, Range<usize>)> {
+    pub(super) fn next(&mut self) -> Option<Range<usize>> {
         let structure = &self.query.world.structure;
         let (columns, rows) = match &mut self.source {
             Source::Tables {
@@ -117,28 +131,39 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                 let columns = unsafe { self.query.bind(plans, structure.tables.get(table)) };
                 let selected = columns.next_blocks(rows.start, rows.end);
                 rows.start = selected.end;
+                if selected.is_empty() {
+                    return None;
+                }
                 (columns, selected)
             }
-            Source::Set(entities) => loop {
+            Source::Set { entities, bound } => loop {
                 let &entity = entities.next()?;
                 let at = structure.entities.location(entity);
                 let at = at.expect("it has a component");
-                if let Some(plans) = self.query.prepared().by_table[at.table.index()] {
+                if *bound != Some(at.table) {
+                    let plans = self.query.prepared().by_table[at.table.index()];
+                    let Some(plans) = plans else { continue };
                     let table = structure.tables.get(at.table);
                     // SAFETY: as above; every entity is in a set only once.
-                    let columns = unsafe { self.query.bind(plans, table) };
-                    let row = at.row as usize;
-                    let rows = columns.next_blocks(row, row + 1);
-                    if !rows.is_empty() {
-                        break (columns, rows);
+                    self.columns = Some(unsafe { self.query.bind(plans, table) });
+                    *bound = Some(at.table);
+                }
+                let row = at.row as usize;
+                let columns = self.columns.as_ref().expect("bound above");
+                let rows = columns.next_blocks(row, row + 1);
+                if !rows.is_empty() {
+                    if !Columns::<D, F>::SELECTS_ROWS {
+                        columns.touch(rows.clone());
                     }
+                    return Some(rows);
                 }
             },
         };
         if !Columns::<D, F>::SELECTS_ROWS {
             columns.touch(rows.clone());
         }
-        Some((columns, rows))
+        self.columns = Some(columns);
+        Some(rows)
     }
 
     /// How many rows are still to come, if that can be told without looking at
@@ -158,7 +183,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                 rows - next_row
             }
             Source::Rows { rows, .. } => rows.len(),
-            Source::Set(_) => return None,
+            Source::Set { .. } => return None,
         })
     }
 
@@ -172,12 +197,17 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                 // SAFETY: the parts have no entity in common.
                 query: unsafe { self.query.duplicate() },
                 source,
+                columns: None,
             })
         };
-        if let Source::Set(entities) = &self.source {
+        if let Source::Set { entities, .. } = &self.source {
             let chunks = entities.as_slice().chunks(rows);
             return chunks
-                .map(|chunk| part(Source::Set(chunk.iter())))
+                .map(|chunk| Source::Set {
+                    entities: chunk.iter(),
+                    bound: None,
+                })
+                .map(part)
                 .collect();
         }
         let tables = &self.query.world.structure.tables;
@@ -272,17 +302,13 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
 /// A `for` loop is as fast as `for_each`, `sum` and the like.
 pub struct QueryIter<'w, 's, D: QueryData, F: QueryFilter = ()> {
     spans: Spans<'w, 's, D, F>,
-    columns: Option<Columns<'w, D, F>>,
+    /// What is left of the current span.
     rows: Range<usize>,
 }
 
 impl<'w, 's, D: QueryData, F: QueryFilter> From<Spans<'w, 's, D, F>> for QueryIter<'w, 's, D, F> {
     fn from(spans: Spans<'w, 's, D, F>) -> Self {
-        Self {
-            spans,
-            columns: None,
-            rows: 0..0,
-        }
+        Self { spans, rows: 0..0 }
     }
 }
 
@@ -299,7 +325,7 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
             for row in self.rows.by_ref() {
                 // SAFETY: there are only rows once there are columns, which
                 // they are a span of, and the range yields each once.
-                let item = unsafe { self.columns.unwrap_unchecked().visit_at(row) };
+                let item = unsafe { self.spans.columns.unwrap_unchecked().visit_at(row) };
                 if item.is_some() {
                     return item;
                 }
@@ -307,9 +333,7 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
             // Told that rows are what matters, the compiler unrolls loops over
             // them.
             cold_path();
-            let (columns, rows) = self.spans.next()?;
-            self.columns = Some(columns);
-            self.rows = rows;
+            self.rows = self.spans.next()?;
         }
     }
 
@@ -329,13 +353,14 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
     #[inline]
     fn fold<B, G: FnMut(B, Self::Item) -> B>(mut self, init: B, mut visit: G) -> B {
         let mut state = init;
-        let started = self.columns.take().map(|columns| (columns, self.rows));
-        let mut current = started.or_else(|| self.spans.next());
-        while let Some((columns, rows)) = current {
-            for row in rows {
-                // SAFETY: as in `next`.
-                if let Some(item) = unsafe { columns.visit_at(row) } {
-                    state = visit(state, item);
+        let mut current = Some(self.rows);
+        while let Some(rows) = current {
+            if let Some(columns) = self.spans.columns {
+                for row in rows {
+                    // SAFETY: as in `next`.
+                    if let Some(item) = unsafe { columns.visit_at(row) } {
+                        state = visit(state, item);
+                    }
                 }
             }
             current = self.spans.next();
@@ -350,7 +375,6 @@ impl<D: ReadOnlyQueryData, F: QueryFilter> Clone for QueryIter<'_, '_, D, F> {
     fn clone(&self) -> Self {
         Self {
             spans: self.spans.clone(),
-            columns: self.columns,
             rows: self.rows.clone(),
         }
     }

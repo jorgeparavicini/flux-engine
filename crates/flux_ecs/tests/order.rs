@@ -19,6 +19,8 @@ const CELLS: usize = 3;
 #[derive(Debug, Clone)]
 struct Plan {
     systems: Vec<Behaviour>,
+    /// Whether each fails in the second run, and what its condition says then.
+    second_run: Vec<(bool, bool)>,
     /// Pairs of which the first goes before the second.
     order: Vec<(usize, usize)>,
 }
@@ -99,11 +101,13 @@ fn plan() -> impl Strategy<Value = Plan> {
         );
     (
         prop::collection::vec(behaviour, SYSTEMS),
+        prop::collection::vec((prop::bool::weighted(0.15), any::<bool>()), SYSTEMS),
         prop::collection::vec((0..SYSTEMS, 0..SYSTEMS), 0..5),
         Just((0..SYSTEMS).collect::<Vec<_>>()).prop_shuffle(),
     )
-        .prop_map(|(systems, pairs, rank)| Plan {
+        .prop_map(|(systems, second_run, pairs, rank)| Plan {
             systems,
+            second_run,
             // Ranked at random, so that constraints often go against the
             // order of insertion but never form a cycle.
             order: pairs
@@ -111,6 +115,20 @@ fn plan() -> impl Strategy<Value = Plan> {
                 .filter(|(a, b)| rank[*a] < rank[*b])
                 .collect(),
         })
+}
+
+impl Plan {
+    /// The plan as it is in the second run.
+    fn second(&self) -> Self {
+        let mut plan = self.clone();
+        for (system, &(fails, answer)) in plan.systems.iter_mut().zip(&self.second_run) {
+            system.fails = fails;
+            if let Some(condition) = &mut system.condition {
+                condition.answer = answer;
+            }
+        }
+        plan
+    }
 }
 
 /// What a system noted about its run.
@@ -130,8 +148,23 @@ struct SpawnedBy(usize);
 struct Nth(usize);
 impl SystemSet for Nth {}
 
-/// By system, and after those by system for their conditions.
-type Reports = std::sync::Arc<Mutex<Vec<Option<Report>>>>;
+/// What everyone noted during one run.
+struct Notes {
+    is_second_run: bool,
+    /// By system, and after those by system for their conditions.
+    reports: Vec<Option<Report>>,
+}
+
+impl Notes {
+    fn new(is_second_run: bool) -> Self {
+        Self {
+            is_second_run,
+            reports: vec![None; 2 * SYSTEMS],
+        }
+    }
+}
+
+type Reports = std::sync::Arc<Mutex<Notes>>;
 
 fn seen(entities: &Query<&SpawnedBy>) -> BTreeSet<usize> {
     entities.iter().map(|spawned| spawned.0).collect()
@@ -139,6 +172,7 @@ fn seen(entities: &Query<&SpawnedBy>) -> BTreeSet<usize> {
 
 /// Adds system `n` to the schedule. What it touches has to be in its type, so
 /// there is one closure per combination.
+#[expect(clippy::too_many_lines, reason = "one closure per combination")]
 fn add(schedule: &mut Schedule, n: usize, plan: &Plan, reports: &Reports) {
     let Behaviour {
         reach,
@@ -151,18 +185,28 @@ fn add(schedule: &mut Schedule, n: usize, plan: &Plan, reports: &Reports) {
     let reports = Reports::clone(reports);
     let asked = Reports::clone(&reports);
     let answer = condition.is_none_or(|condition| condition.answer);
+    let (fails_later, answer_later) = plan.second_run[n];
     let ask = move |entities: Query<&SpawnedBy>| {
-        asked.lock().unwrap()[SYSTEMS + n] = Some(Report {
+        let mut notes = asked.lock().unwrap();
+        notes.reports[SYSTEMS + n] = Some(Report {
             read: Vec::new(),
             seen: seen(&entities),
         });
-        answer
+        if notes.is_second_run {
+            answer_later
+        } else {
+            answer
+        }
     };
     let note = move |read: &[usize], seen: BTreeSet<usize>| -> Result<(), BoxError> {
-        reports.lock().unwrap()[n] = Some(Report {
+        let mut notes = reports.lock().unwrap();
+        notes.reports[n] = Some(Report {
             read: read.to_vec(),
             seen,
         });
+        let is_second_run = notes.is_second_run;
+        drop(notes);
+        let fails = if is_second_run { fails_later } else { fails };
         if fails {
             Err("as planned".into())
         } else {
@@ -357,24 +401,31 @@ proptest! {
     fn schedules_keep_their_promises(plan in plan()) {
         let run = |single_threaded| {
             let mut world = World::new();
-            world.insert_resource(Cell::<0>(Vec::new()));
-            world.insert_resource(Cell::<1>(Vec::new()));
-            world.insert_resource(Cell::<2>(Vec::new()));
-            let reports = Reports::new(Mutex::new(vec![None; 2 * SYSTEMS]));
+            let reports = Reports::new(Mutex::new(Notes::new(false)));
             let mut schedule = Schedule::new();
             schedule.single_threaded(single_threaded);
             for n in 0..SYSTEMS {
                 add(&mut schedule, n, &plan, &reports);
             }
-            let _ = schedule.run(&mut world);
-            let mut left = world.query::<(Entity, &SpawnedBy)>();
-            let left: Vec<(Entity, usize)> =
-                left.on(&mut world).iter().map(|(entity, by)| (entity, by.0)).collect();
-            let reports = reports.lock().unwrap().clone();
-            (reports, left)
+            [false, true].map(|is_second_run| {
+                world.insert_resource(Cell::<0>(Vec::new()));
+                world.insert_resource(Cell::<1>(Vec::new()));
+                world.insert_resource(Cell::<2>(Vec::new()));
+                *reports.lock().unwrap() = Notes::new(is_second_run);
+                let _ = schedule.run(&mut world);
+                let mut left = world.query::<(Entity, &SpawnedBy)>();
+                let left: Vec<(Entity, usize)> =
+                    left.on(&mut world).iter().map(|(entity, by)| (entity, by.0)).collect();
+                for &(entity, _) in &left {
+                    world.despawn(entity);
+                }
+                (reports.lock().unwrap().reports.clone(), left)
+            })
         };
         let on_pool = run(false);
-        check(&plan, &on_pool.0, &on_pool.1.iter().map(|(_, by)| *by).collect());
+        for (plan, (reports, left)) in [plan.clone(), plan.second()].iter().zip(&on_pool) {
+            check(plan, reports, &left.iter().map(|(_, by)| *by).collect());
+        }
         prop_assert_eq!(on_pool, run(true), "threads make a difference");
     }
 }

@@ -17,6 +17,7 @@ use crate::requirement::Value;
 use crate::storage::{AbortOnUnwind, Column, SparseSet, Table, Tables};
 use crate::tick::Tick;
 use std::mem::ManuallyDrop;
+use std::ops::Range;
 use std::ptr::NonNull;
 
 /// Every entity of a world and every component value.
@@ -138,16 +139,11 @@ pub struct Incoming<B: Bundle> {
     bundle: ManuallyDrop<B>,
     /// The components that hold a value.
     held: Positions,
+    /// What comes along because the bundle requires it.
+    defaults: Option<Vec<Missing>>,
 }
 
 impl<B: Bundle> Incoming<B> {
-    pub const fn new(bundle: B) -> Self {
-        Self {
-            bundle: ManuallyDrop::new(bundle),
-            held: Positions::ALL,
-        }
-    }
-
     /// The components that hold a value: all of them until inserted, then
     /// those that replaced one.
     pub const fn held(&self) -> Positions {
@@ -222,6 +218,16 @@ impl Structure {
     fn prepare_new_storage(&mut self) {
         for id in self.components.ids().skip(self.sparse.len()) {
             let info = self.components.info(id);
+            let is_sparse = info.storage == Storage::Sparse;
+            let set = is_sparse.then(|| SparseSet::new(Table::new([id].into(), &self.components)));
+            // Running out of memory must not leave anything listed twice.
+            self.sparse.reserve(1);
+            self.sparse_ids.reserve(1);
+            self.relations.reserve(1);
+            self.sparse.push(set);
+            if is_sparse {
+                self.sparse_ids.push(id);
+            }
             if let Some(kind) = info.relation {
                 self.relations.push(RelationIndex {
                     id,
@@ -229,12 +235,6 @@ impl Structure {
                     links: Links::default(),
                 });
             }
-            let is_sparse = info.storage == Storage::Sparse;
-            if is_sparse {
-                self.sparse_ids.push(id);
-            }
-            self.sparse
-                .push(is_sparse.then(|| SparseSet::new(Table::new([id].into(), &self.components))));
         }
         self.update_reacting_sparse();
     }
@@ -242,7 +242,7 @@ impl Structure {
     pub(crate) fn shrink_to_fit(&mut self) {
         self.tables.iter_mut().for_each(Table::shrink_to_fit);
         let sets = self.sparse.iter_mut().flatten();
-        sets.for_each(|set| set.table_mut().shrink_to_fit());
+        sets.for_each(SparseSet::shrink_to_fit);
     }
 
     #[must_use]
@@ -406,6 +406,30 @@ impl Structure {
         }
     }
 
+    /// Adds the components to `bundle`, whose id is `id`, that it requires and
+    /// `entity` lacks. This runs user code, so it comes before anything else.
+    pub(crate) fn complete<B: Bundle>(
+        &mut self,
+        entity: Entity,
+        id: BundleId,
+        bundle: B,
+    ) -> Incoming<B> {
+        let location = self.entities.location(entity);
+        let from = location.map_or(TableId::EMPTY, |location| location.table);
+        let plan = self.insert_plan(from, id);
+        let plan = &self.inserts.list[plan];
+        let sparse = &self.sparse;
+        let defaults = make_defaults(plan, self.bundles.info(id), &self.components, |id| {
+            let set = sparse[id.index()].as_ref();
+            set.is_some_and(|set| set.row(entity).is_some())
+        });
+        Incoming {
+            bundle: ManuallyDrop::new(bundle),
+            held: Positions::ALL,
+            defaults,
+        }
+    }
+
     /// Swaps `incoming`, whose id is `id`, into `entity`, which is alive. An
     /// entity without a location gets one. Returns the components it received
     /// because others require them.
@@ -420,13 +444,6 @@ impl Structure {
         let from = location.map_or(TableId::EMPTY, |location| location.table);
         let plan = self.insert_plan(from, id);
         let plan = &self.inserts.list[plan];
-        let sparse = &self.sparse;
-        let defaults = make_defaults(plan, self.bundles.info(id), &self.components, |id| {
-            sparse[id.index()]
-                .as_ref()
-                .is_some_and(|set| set.row(entity).is_some())
-        });
-
         let guard = AbortOnUnwind::arm();
         let row = match location {
             Some(location) if plan.to == from => location.row as usize,
@@ -471,7 +488,7 @@ impl Structure {
         // which is what gets recorded.
         unsafe { B::visit(&raw mut *incoming.bundle, &mut writer) };
         incoming.held = writer.replaced;
-        let received = match defaults {
+        let received = match incoming.defaults.take() {
             // SAFETY: the plan pairs them with columns that nobody filled.
             Some(defaults) => unsafe { writer.fill(defaults, self.bundles.info(id)) },
             None => Vec::new(),
@@ -482,6 +499,26 @@ impl Structure {
         }
         self.link(entity, id, tick);
         received
+    }
+
+    /// Brings entities that systems reserved to life, given how many each lane
+    /// took, and returns them. Those at the positions `failed` are dead again
+    /// already: whoever reserved them failed, but may have stored an id
+    /// somewhere, so none of these may ever name another entity.
+    pub(crate) fn adopt_reserved(
+        &mut self,
+        taken: &[usize],
+        failed: Vec<Range<usize>>,
+    ) -> Vec<Entity> {
+        // A slot must not be free and in use at once.
+        let guard = AbortOnUnwind::arm();
+        let reserved = self.entities.commit(taken);
+        guard.disarm();
+        // They have neither a row nor ties yet.
+        for &entity in failed.into_iter().flat_map(|lane| &reserved[lane]) {
+            self.entities.free(entity);
+        }
+        reserved
     }
 
     /// The entity that `entity`'s relation `id` points at.

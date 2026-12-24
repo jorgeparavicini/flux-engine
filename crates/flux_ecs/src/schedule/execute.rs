@@ -6,6 +6,7 @@ use crate::entity::Lane;
 use crate::resource::NonSendResources;
 use crate::system::{Host, SystemError};
 use crate::tick::Tick;
+use crate::world::WORLD_REPLACED;
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -20,7 +21,8 @@ use std::sync::{Mutex, PoisonError};
 pub struct Progress(AtomicU8);
 
 impl Progress {
-    // 0 if it has not run yet, or had nothing to run on, which is fine.
+    /// It has not run yet, or had nothing to run on, and that is fine.
+    const IDLE: u8 = 0;
     const DONE: u8 = 1;
     /// It failed, or was told to go after one that did.
     const FAILED: u8 = 2;
@@ -75,6 +77,10 @@ fn run_stages(
     for progress in &mut plan.progress {
         *progress = Progress::default();
     }
+    // A condition that is not asked, for whatever reason, says no.
+    for answer in nodes.iter().filter_map(|node| node.opens.as_ref()) {
+        answer.store(false, Ordering::Relaxed);
+    }
     // SAFETY: `UnsafeCell<T>` has the layout of `T`, and the nodes stay
     // mutably borrowed.
     let nodes = unsafe { &*(&raw mut *nodes as *const [UnsafeCell<Node>]) };
@@ -108,10 +114,7 @@ fn run_stages(
             pool::run(&running, world, non_send);
         }
         running.finish(world, failures);
-        assert!(
-            world.id() == id,
-            "a system or command replaced the world under a running schedule"
-        );
+        assert!(world.id() == id, "{WORLD_REPLACED}");
     }
 }
 
@@ -178,25 +181,28 @@ impl Running<'_> {
             count: self.stage.lanes,
         };
         let tick = self.first_tick.after(at as u64);
-        // Caught, because other steps may still be using the world.
         // SAFETY: passed on from the caller.
         let mut run = || unsafe { node.system.runner_mut().run(host, tick, lane) };
-        let run = || match self.around {
+        // Caught, because other steps may still be using the world.
+        let result = catch_unwind(AssertUnwindSafe(|| match self.around {
             None => Some(run()),
             Some(around) => {
-                let mut result = None;
+                // It is up to `around` whether to call this, and how often.
+                let (mut run, mut result) = (Some(run), None);
                 around(node_name, &mut || {
-                    if result.is_none() {
+                    if let Some(mut run) = run.take() {
+                        // In case it panics and `around` hides that.
+                        progress.set(Progress::FAILED);
                         result = Some(run());
                     }
                 });
                 result
             }
-        };
-        let mishap = match catch_unwind(AssertUnwindSafe(run)) {
+        }));
+        let mishap = match result {
             Ok(Some(Ok(()))) => return progress.set(Progress::DONE),
             Ok(None) => return,
-            Ok(Some(Err(error))) if error.is_benign() => return,
+            Ok(Some(Err(error))) if error.is_benign() => return progress.set(Progress::IDLE),
             Ok(Some(Err(error))) => Mishap::Error(error),
             Err(panic) => Mishap::Panic(panic),
         };

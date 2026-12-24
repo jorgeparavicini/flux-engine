@@ -256,7 +256,8 @@ impl Schedule {
     /// If systems fail. What a failed system wrote stays, but its commands
     /// are discarded, and systems that were told to go after it do not run.
     /// All others do. A failed or skipped system looks back further the next
-    /// time, so it misses no change or event.
+    /// time, so it misses no change, and no event that is still there; see
+    /// [`EventReader::missed`](crate::EventReader::missed).
     ///
     /// # Panics
     ///

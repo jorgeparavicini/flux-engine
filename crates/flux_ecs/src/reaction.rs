@@ -32,6 +32,38 @@ pub type Hook = fn(&mut DeferredWorld<'_>, &[Entity]);
 /// `on_insert` and `on_discard` come in pairs around every value, which makes
 /// them the place to maintain an index. `on_add` and `on_remove` come in pairs
 /// around the time an entity has the component.
+///
+/// ```
+/// use flux_ecs::{Component, DeferredWorld, Entity, Resource, World};
+/// use std::collections::HashMap;
+///
+/// #[derive(Component)]
+/// #[component(on_insert = list, on_discard = unlist)]
+/// struct Name(&'static str);
+///
+/// #[derive(Resource, Default)]
+/// struct Directory(HashMap<&'static str, Entity>);
+///
+/// fn list(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
+///     for &entity in entities {
+///         let name = world.get::<Name>(entity).unwrap().0;
+///         world.resource_mut::<Directory>().unwrap().0.insert(name, entity);
+///     }
+/// }
+/// fn unlist(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
+///     for &entity in entities {
+///         let name = world.get::<Name>(entity).unwrap().0;
+///         world.resource_mut::<Directory>().unwrap().0.remove(name);
+///     }
+/// }
+///
+/// let mut world = World::new();
+/// world.insert_resource(Directory::default());
+/// let ada = world.spawn(Name("Ada"));
+/// world.insert(ada, Name("Countess"));
+/// let directory = world.resource::<Directory>().unwrap();
+/// assert_eq!(directory.0.keys().collect::<Vec<_>>(), [&"Countess"]);
+/// ```
 #[derive(Copy, Clone, Debug)]
 pub struct Hooks {
     /// After an entity that did not have the component received it.

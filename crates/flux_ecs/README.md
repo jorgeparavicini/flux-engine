@@ -88,8 +88,8 @@ that shows how the pieces fit together.
   pairs of systems that only the order of setup code keeps apart.
 - **A system sees everything done by those it goes after**, commands included.
   There are no sync points to place.
-- **A failing system cancels what was told to go after it**, not the frame, and
-  misses no change or event when it runs again.
+- **A failing system cancels what was told to go after it**, not the frame. When
+  it runs again it misses no change, nor any event that is still there.
 - **Two kinds of storage.** Tables for speed; `#[component(sparse)]` for what
   comes and goes.
 - **Change detection you can choose.** `#[component(tracked)]` is exact per

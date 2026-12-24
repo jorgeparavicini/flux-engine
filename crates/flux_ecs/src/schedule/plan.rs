@@ -334,6 +334,10 @@ fn gates(schedule: &Schedule, after: &mut [Vec<usize>]) -> Vec<Gates> {
         })
     });
     let conditions: Vec<Condition<'_>> = conditions.collect();
+    for unused in conditions.iter().filter(|unused| unused.guarded.is_empty()) {
+        // Nobody wants to know, so it is not asked.
+        gates[unused.node].push(Arc::default());
+    }
     for outer in &conditions {
         for inner in conditions.iter().filter(|inner| inner.node != outer.node) {
             if outer.comes_before(inner) && !has(&gates[inner.node], outer.answer) {
@@ -363,9 +367,7 @@ impl Condition<'_> {
         };
         let is_wider = self.guarded.len() > other.guarded.len();
         let is_earlier = other.set_position.is_none_or(|other| position < other);
-        !other.guarded.is_empty()
-            && other.guarded.iter().all(|node| self.guarded.contains(node))
-            && (is_wider || is_earlier)
+        other.guarded.iter().all(|node| self.guarded.contains(node)) && (is_wider || is_earlier)
     }
 }
 

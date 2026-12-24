@@ -400,7 +400,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         }
         let mut spans = Spans::new(self);
         std::iter::from_fn(move || {
-            let (columns, rows) = spans.next()?;
+            let rows = spans.next()?;
+            let columns = spans.columns.as_ref()?;
             // SAFETY: spans are disjoint ranges of existing rows, and the
             // query selects all of them.
             Some(unsafe { D::slice(&columns.data, rows) })

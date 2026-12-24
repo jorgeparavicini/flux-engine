@@ -145,6 +145,15 @@ pub trait Engine {
 
     fn add_each(world: &mut Self::World, entities: &[Self::Entity]);
     fn remove_each(world: &mut Self::World, entities: &[Self::Entity]);
+    /// Adds a component with a value that comes and goes often, by whatever is
+    /// meant for that.
+    fn attach_each(world: &mut Self::World, entities: &[Self::Entity]) {
+        Self::add_each(world, entities);
+    }
+    /// Takes it off again.
+    fn detach_each(world: &mut Self::World, entities: &[Self::Entity]) {
+        Self::remove_each(world, entities);
+    }
     /// Gets ready for [`select`](Self::select), outside of what is measured.
     fn make_selectable(_world: &mut Self::World, _entities: &[Self::Entity]) {}
     /// Marks entities, by whatever is cheapest to switch on and off.
@@ -172,6 +181,18 @@ pub trait Scheduled: Engine {
     /// small for their work to matter.
     fn schedule(world: &mut Self::World, single_threaded: bool) -> Self::Schedule;
     fn run(world: &mut Self::World, schedule: &mut Self::Schedule);
+}
+
+/// An engine that knows which single values were written.
+pub trait TracksChanges: Engine {
+    /// A prepared query of tracked values that changed since it last ran.
+    type Changed;
+
+    fn spawn_tracked(world: &mut Self::World, count: usize) -> Vec<Self::Entity>;
+    fn write_tracked(world: &mut Self::World, entities: &[Self::Entity]);
+    fn changed(world: &mut Self::World) -> Self::Changed;
+    /// Returns how many there were.
+    fn visit_changed(world: &mut Self::World, query: &mut Self::Changed) -> usize;
 }
 
 /// The per-row work of [`Engine::integrate`].

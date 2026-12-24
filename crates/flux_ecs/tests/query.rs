@@ -392,3 +392,20 @@ fn alternatives_that_whole_tables_decide_yield_slices() {
     let slices: Vec<usize> = query.chunks().map(<[A]>::len).collect();
     assert_eq!(slices, [3, 2]);
 }
+
+#[test]
+fn parts_of_a_block_do_not_wake_each_other() {
+    let mut world = World::new();
+    world.spawn_batch((0..700).map(A));
+    let mut writer = world.query_filtered::<&mut A, MaybeChanged<A>>();
+    let mut reader = world.query_filtered::<&A, MaybeChanged<A>>();
+    assert_eq!(writer.on(&mut world).count(), 700);
+    assert_eq!(reader.on(&mut world).count(), 700);
+    let seen = Mutex::new(0);
+    for _ in 0..3 {
+        let mut query = writer.on(&mut world);
+        query.par_for_each_batched(100, |_| *seen.lock().unwrap() += 1);
+    }
+    assert_eq!(*seen.lock().unwrap(), 0, "nothing changed");
+    assert_eq!(reader.on(&mut world).count(), 0, "and nothing was marked");
+}

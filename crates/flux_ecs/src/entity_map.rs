@@ -42,6 +42,21 @@ impl<T: Copy + Default> EntityMap<T> {
         self.pages[page].as_mut().expect("just made sure")
     }
 
+    /// Gives back the pages that hold nothing but defaults.
+    pub fn shrink_to_fit(&mut self)
+    where
+        T: PartialEq,
+    {
+        for page in &mut self.pages {
+            let mut values = page.iter().flat_map(|page| page.iter());
+            if values.all(|value| *value == T::default()) {
+                *page = None;
+            }
+        }
+        while self.pages.pop_if(|page| page.is_none()).is_some() {}
+        self.pages.shrink_to_fit();
+    }
+
     #[cold]
     fn add_page(&mut self, page: usize) {
         if page >= self.pages.len() {

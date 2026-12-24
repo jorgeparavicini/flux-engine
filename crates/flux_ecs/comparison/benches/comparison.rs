@@ -5,7 +5,7 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use flux_ecs_comparison::engines::{
     bevy::Bevy, flecs::Flecs, flux::Flux, hecs::Hecs, shipyard::Shipyard,
 };
-use flux_ecs_comparison::{Engine, MOST_ENTITIES, Scheduled};
+use flux_ecs_comparison::{Engine, MOST_ENTITIES, Scheduled, TracksChanges};
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -94,6 +94,13 @@ fn contest<E: Engine>(c: &mut Criterion) {
         });
     });
 
+    bench("attach_detach_10k", &mut |b| {
+        b.iter(|| {
+            E::attach_each(&mut world, &entities);
+            E::detach_each(&mut world, &entities);
+        });
+    });
+
     E::make_selectable(&mut world, &entities);
     bench("toggle_10k", &mut |b| {
         b.iter(|| {
@@ -102,17 +109,19 @@ fn contest<E: Engine>(c: &mut Criterion) {
         });
     });
 
-    // Every other one, which is the worst case for whoever keeps the marked
+    // Scattered evenly, which is the worst case for whoever keeps the marked
     // apart from the rest.
-    let half: Vec<E::Entity> = entities.iter().copied().step_by(2).collect();
-    E::select(&mut world, &half);
-    let mut query = E::selected(&mut world);
-    assert_eq!(E::integrate_selected(&mut world, &mut query), half.len());
-    bench("iterate_selected_5k", &mut |b| {
-        b.iter(|| E::integrate_selected(&mut world, &mut query));
-    });
-    E::deselect(&mut world, &half);
-    assert_eq!(E::integrate_selected(&mut world, &mut query), 0);
+    for (workload, step) in [("iterate_selected_5k", 2), ("iterate_selected_500", 20)] {
+        let some: Vec<E::Entity> = entities.iter().copied().step_by(step).collect();
+        E::select(&mut world, &some);
+        let mut query = E::selected(&mut world);
+        assert_eq!(E::integrate_selected(&mut world, &mut query), some.len());
+        bench(workload, &mut |b| {
+            b.iter(|| E::integrate_selected(&mut world, &mut query));
+        });
+        E::deselect(&mut world, &some);
+        assert_eq!(E::integrate_selected(&mut world, &mut query), 0);
+    }
 
     let scattered = shuffled(&entities);
     let mut reading = E::reading(&mut world);
@@ -130,6 +139,21 @@ fn schedule_contest<E: Scheduled>(c: &mut Criterion) {
     }
 }
 
+fn change_contest<E: TracksChanges>(c: &mut Criterion) {
+    let mut world = E::world();
+    let entities = E::spawn_tracked(&mut world, ENTITIES);
+    let few: Vec<E::Entity> = entities.iter().copied().step_by(100).collect();
+    let mut query = E::changed(&mut world);
+    assert_eq!(E::visit_changed(&mut world, &mut query), ENTITIES);
+    c.benchmark_group("write_100_find_changed_of_10k")
+        .bench_function(E::NAME, |b| {
+            b.iter(|| {
+                E::write_tracked(&mut world, &few);
+                assert_eq!(E::visit_changed(&mut world, &mut query), few.len());
+            });
+        });
+}
+
 fn config() -> Criterion {
     Criterion::default()
         .warm_up_time(Duration::from_millis(200))
@@ -141,6 +165,7 @@ criterion_group! {
     name = benches;
     config = config();
     targets = contest::<Flux>, contest::<Bevy>, contest::<Hecs>, contest::<Shipyard>,
-        contest::<Flecs>, schedule_contest::<Flux>, schedule_contest::<Bevy>
+        contest::<Flecs>, schedule_contest::<Flux>, schedule_contest::<Bevy>,
+        change_contest::<Flux>, change_contest::<Bevy>
 }
 criterion_main!(benches);

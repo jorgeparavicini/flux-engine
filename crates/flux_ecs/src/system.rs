@@ -33,11 +33,9 @@ pub struct SystemError {
 }
 
 impl SystemError {
-    /// Whether the system was just not needed, for lack of the one entity it
-    /// deals with.
+    /// Whether the system was just not needed; see [`ParamError::is_benign`].
     pub(crate) fn is_benign(&self) -> bool {
-        let error = self.source.downcast_ref::<ParamError>();
-        error.is_some_and(|error| error.is_benign)
+        ParamError::is_benign(&self.source)
     }
 }
 

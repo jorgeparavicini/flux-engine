@@ -1,8 +1,8 @@
 //! What happens around structural changes: destructors, hooks, relations.
 
 use flux_ecs::{
-    Add, Bundle, ChildOf, Commands, Component, DeferredWorld, Discard, Entity, Insert, On, Query,
-    Remove, Res, ResMut, Resource, Schedule, Signal, World,
+    Add, Bundle, ChildOf, Commands, Component, DeferredWorld, Discard, Entity, Insert, IntoSystems,
+    On, Query, Remove, Res, ResMut, Resource, Schedule, Signal, World,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -795,7 +795,7 @@ fn a_required_component_that_cannot_be_made_changes_nothing() {
 }
 
 #[test]
-fn a_batch_whose_requirements_cannot_all_be_made_spawns_nothing() {
+fn a_batch_that_panics_halfway_is_complete_up_to_there() {
     static MADE: AtomicIsize = AtomicIsize::new(0);
     #[derive(Component)]
     struct Second;
@@ -806,14 +806,59 @@ fn a_batch_whose_requirements_cannot_all_be_made_spawns_nothing() {
         assert!(MADE.fetch_add(1, Ordering::Relaxed) < 2, "boom");
         Second
     }
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Added(usize);
+
     let mut world = World::new();
+    world.insert_resource(Added::default());
+    world.observe(|on: On<Add, Needy>, mut added: ResMut<Added>| added.0 += on.entities().len());
     let parent = world.spawn(());
     let batch = AssertUnwindSafe(|| {
         world.spawn_batch((0..5).map(|_| (Needy, ChildOf(parent))));
     });
     assert!(catch_unwind(batch).is_err());
-    assert_eq!(world.len(), 1);
-    assert_eq!(world.sources::<ChildOf>(parent), []);
+    assert_eq!(world.sources::<ChildOf>(parent).len(), 2);
+    assert_eq!(world.resource(), Some(&Added(2)));
+    world.despawn(parent);
+    assert!(world.is_empty());
+}
+
+#[test]
+fn nothing_is_announced_if_a_requirement_cannot_be_made() {
+    #[derive(Component)]
+    #[component(requires(Never = panic!("boom")))]
+    struct Needy;
+    #[derive(Component)]
+    struct Never;
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Discarded(u32);
+
+    let mut world = World::new();
+    world.insert_resource(Discarded::default());
+    world.observe(|_: On<Discard, Health>, mut count: ResMut<Discarded>| count.0 += 1);
+    let entity = world.spawn(Health(1));
+    let insert = AssertUnwindSafe(|| world.insert(entity, (Health(2), Needy)));
+    assert!(catch_unwind(insert).is_err());
+    assert_eq!(world.resource(), Some(&Discarded(0)));
+    assert_eq!(world.get(entity), Some(&Health(1)));
+}
+
+#[test]
+fn sources_go_before_their_targets_across_relations() {
+    #[derive(Component)]
+    #[component(relation = despawn, on_remove = target_is_alive)]
+    struct Guards(Entity);
+    fn target_is_alive(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
+        let target = world.get::<Guards>(entities[0]).unwrap().0;
+        assert!(world.is_alive(target));
+    }
+    let mut world = World::new();
+    let root = world.spawn(());
+    let guard = world.spawn(ChildOf(root));
+    let king = world.spawn(ChildOf(root));
+    world.insert(guard, Guards(king));
+    world.despawn(root);
+    assert!(world.is_empty());
 }
 
 #[test]
@@ -922,4 +967,58 @@ fn batches_of_any_size_fill_gaps_and_grow_tables() {
         alive.load(Ordering::Relaxed),
         isize::try_from(expected.len()).unwrap()
     );
+}
+
+#[test]
+fn a_lent_resource_keeps_its_place_in_line_and_its_changes_are_seen() {
+    #[derive(Resource)]
+    struct Device(Arc<Mutex<Vec<&'static str>>>, bool);
+    #[derive(Resource)]
+    struct Buffer(Arc<Mutex<Vec<&'static str>>>);
+    #[derive(Resource)]
+    struct Extra(Arc<Mutex<Vec<&'static str>>>);
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Seen(u32);
+    macro_rules! logs_drop {
+        ($($t:ident),*) => {
+            $(impl Drop for $t {
+                fn drop(&mut self) {
+                    self.0.lock().unwrap().push(stringify!($t));
+                }
+            })*
+        };
+    }
+    logs_drop!(Device, Buffer, Extra);
+
+    for removes in [false, true] {
+        let log = Arc::default();
+        let mut world = World::new();
+        world.insert_resource(Device(Arc::clone(&log), false));
+        world.insert_resource(Buffer(Arc::clone(&log)));
+        world.resource_scope::<Device, _>(|world, _| {
+            world.insert_resource(Device(Arc::clone(&log), false));
+            world.insert_resource(Extra(Arc::clone(&log)));
+            if removes {
+                world.remove_resource::<Device>();
+            }
+        });
+        log.lock().unwrap().clear();
+        drop(world);
+        assert_eq!(*log.lock().unwrap(), ["Extra", "Buffer", "Device"]);
+    }
+
+    let mut world = World::new();
+    world.insert_resource(Seen::default());
+    world.insert_resource(Device(Arc::default(), false));
+    let mut schedule = Schedule::new();
+    let look = |mut seen: ResMut<Seen>| seen.0 += 1;
+    schedule.add(look.run_if(flux_ecs::condition::resource_changed::<Device>));
+    schedule.run(&mut world).unwrap();
+    world.resource_scope::<Device, _>(|world, mut device| {
+        schedule.run(world).unwrap();
+        device.1 = true;
+    });
+    schedule.run(&mut world).unwrap();
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.resource(), Some(&Seen(2)));
 }

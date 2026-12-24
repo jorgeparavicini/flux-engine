@@ -218,9 +218,15 @@ impl Column {
         }
     }
 
-    /// Records that `run` may write any of `rows`.
+    /// Records that any of `rows`, of which there are some, may be written at
+    /// `tick`.
     #[inline]
     pub fn set_blocks_changed(&self, rows: Range<usize>, tick: Tick) {
+        debug_assert!(!rows.is_empty(), "nothing is not written");
+        if rows.len() == 1 {
+            self.blocks[rows.start / BLOCK_ROWS].set_changed(tick);
+            return;
+        }
         for block in &self.blocks[rows.start / BLOCK_ROWS..rows.end.div_ceil(BLOCK_ROWS)] {
             block.set_changed(tick);
         }
@@ -236,6 +242,11 @@ impl Column {
 
     pub fn blocks(&self) -> &[Ticks] {
         &self.blocks
+    }
+
+    /// One entry per row, or none if only blocks are tracked.
+    pub fn rows(&self) -> &[Ticks] {
+        self.rows.as_deref().unwrap_or(&[])
     }
 
     /// Where a write to `row` is recorded.

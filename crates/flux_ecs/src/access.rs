@@ -162,7 +162,10 @@ pub struct SystemAccess {
     /// Whether entities or relations are looked at, which no other system can
     /// change meanwhile, but `&mut World` could.
     reads_structure: bool,
+    /// How many `Commands` the system has, up to and including this.
     commands: usize,
+    /// How many of those were there before.
+    earlier_commands: usize,
     trigger: Option<Trigger>,
 }
 
@@ -178,6 +181,7 @@ impl SystemAccess {
             non_send: Uses::default(),
             reads_structure: false,
             commands: 0,
+            earlier_commands: 0,
             trigger: None,
         }
     }
@@ -187,6 +191,7 @@ impl SystemAccess {
     pub(crate) fn nested(&self) -> Self {
         Self {
             commands: self.commands,
+            earlier_commands: self.commands,
             ..Self::new(self.system)
         }
     }
@@ -270,7 +275,7 @@ impl SystemAccess {
     fn uses_world(&self) -> bool {
         self.whole > Whole::None
             || self.reads_structure
-            || self.commands > 0
+            || self.commands > self.earlier_commands
             || !self.queries.is_empty()
             || !self.resources.all.is_empty()
     }

@@ -115,6 +115,39 @@ impl<E: Send + Sync + 'static> EventReader<'_, '_, E> {
         unread.inspect(move |_| *next += 1)
     }
 
+    /// How many events are there to be read. Unlike [`read`](Self::read), this
+    /// leaves them unread.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        usize::try_from(self.events.end() - *self.next).unwrap_or(usize::MAX)
+    }
+
+    /// Whether there is nothing to be read.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Skips the events not read yet.
+    ///
+    /// ```
+    /// use flux_ecs::EventReader;
+    ///
+    /// struct Hit;
+    ///
+    /// /// Makes one sound, however many hits there were.
+    /// fn play_sound(mut hits: EventReader<Hit>) {
+    ///     if !hits.is_empty() {
+    ///         println!("ouch");
+    ///         hits.clear();
+    ///     }
+    /// }
+    /// # flux_ecs::World::new().run_system(play_sound).unwrap();
+    /// ```
+    pub fn clear(&mut self) {
+        *self.next = self.events.end();
+    }
+
     /// How many events were dropped before this reader got to them, since its
     /// previous run.
     #[must_use]
