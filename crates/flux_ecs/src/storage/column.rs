@@ -88,7 +88,7 @@ impl Column {
     pub unsafe fn release(&mut self, capacity: usize) {
         if self.item.size() != 0 && capacity != 0 {
             let layout = self.layout_for(capacity).expect("was allocated");
-            // SAFETY: the block was allocated by `grow` with this layout.
+            // SAFETY: the block was allocated by `resize` with this layout.
             unsafe { std::alloc::dealloc(self.data.as_ptr(), layout) };
         }
     }

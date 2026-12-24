@@ -71,8 +71,8 @@ pub unsafe trait System: Send + Sync + 'static {
 /// assert_eq!(world.len(), 1);
 /// ```
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` is not a system that returns `{Out}`",
-    label = "not such a system",
+    message = "`{Self}` is not a system",
+    label = "not a system",
     note = "a system is a function whose arguments are all system parameters, such as `Query<..>`, `Res<..>`, `ResMut<..>`, `Commands`, `EventReader<..>` or `&mut World`"
 )]
 pub trait IntoSystem<Marker, Out>: 'static {

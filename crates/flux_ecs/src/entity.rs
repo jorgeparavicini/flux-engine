@@ -166,24 +166,21 @@ impl Entities {
         self.alive
     }
 
+    /// The slot of `entity`, unless it is dead.
     #[inline]
-    fn state(&self, entity: Entity) -> State {
+    fn slot(&self, entity: Entity) -> Option<Slot> {
         let slot = self.slots.get(entity.index());
-        if slot.generation == entity.generation {
-            slot.state
-        } else {
-            State::FREE
-        }
+        (slot.generation == entity.generation && slot.state != State::FREE).then_some(slot)
     }
 
     pub fn is_alive(&self, entity: Entity) -> bool {
-        self.state(entity) != State::FREE
+        self.slot(entity).is_some()
     }
 
     /// Where `entity`'s components are; `None` if it is dead or not placed.
     #[inline]
     pub fn location(&self, entity: Entity) -> Option<Location> {
-        self.state(entity).location()
+        self.slot(entity)?.state.location()
     }
 
     /// A new entity, alive but without a location.
@@ -264,10 +261,9 @@ impl Entities {
     /// Where `entity` is, if anywhere yet, and what it is tied to. `None` if it
     /// is dead.
     #[inline]
-    pub fn find(&self, entity: Entity) -> Option<(Option<Location>, Ties)> {
-        let slot = self.slots.get(entity.index());
-        let is_alive = slot.generation == entity.generation && slot.state != State::FREE;
-        is_alive.then(|| (slot.state.location(), slot.ties))
+    pub fn whereabouts(&self, entity: Entity) -> Option<(Option<Location>, Ties)> {
+        let slot = self.slot(entity)?;
+        Some((slot.state.location(), slot.ties))
     }
 
     /// The ties of a live entity.

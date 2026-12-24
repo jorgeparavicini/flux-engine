@@ -10,7 +10,7 @@ pub use reactions::{ObserverId, WORLD_REPLACED};
 use reactions::{Observers, UnderWay};
 
 use crate::bundle::{Bundle, BundleId};
-use crate::component::{Component, ComponentId, WritesInPlace};
+use crate::component::{Component, ComponentId, ComponentInfo, WritesInPlace};
 use crate::entity::Entity;
 use crate::entity::Tie;
 use crate::event::Events;
@@ -21,6 +21,7 @@ use crate::resource::{Resource, Resources};
 use crate::structure::Structure;
 use crate::tick::{Mut, Run, Stamp, Tick};
 use std::any::Any;
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -158,7 +159,7 @@ impl World {
     ///
     /// Returns false if it was dead already.
     pub fn despawn(&mut self, entity: Entity) -> bool {
-        let Some((location, ties)) = self.structure.entities.find(entity) else {
+        let Some((location, ties)) = self.structure.entities.whereabouts(entity) else {
             return false;
         };
         if self.structure.may_react_to_despawn(location, ties) {
@@ -220,6 +221,21 @@ impl World {
         self.structure.despawn(entity);
     }
 
+    /// Destroys all entities there are now, as [`despawn`](Self::despawn) does.
+    /// Resources and observers stay.
+    pub fn despawn_all(&mut self) {
+        let tables = self.structure.tables.iter_from(0);
+        let entities: Vec<Entity> = tables
+            .flat_map(|(_, table)| table.entities())
+            .copied()
+            .collect();
+        self.reacting(|world| {
+            for entity in entities {
+                world.despawn(entity);
+            }
+        });
+    }
+
     /// Whether `entity` exists.
     #[must_use]
     pub fn is_alive(&self, entity: Entity) -> bool {
@@ -236,6 +252,62 @@ impl World {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Everything there is to know about `entity`, for printing. Components show
+    /// their values if they ask for it, and their names otherwise.
+    ///
+    /// ```
+    /// use flux_ecs::{Component, World};
+    ///
+    /// #[derive(Component, Debug)]
+    /// #[component(debug)]
+    /// struct Health(u32);
+    ///
+    /// let mut world = World::new();
+    /// let player = world.spawn(Health(3));
+    /// assert_eq!(format!("{:?}", world.debug(player)), "0v1 {Health(3)}");
+    /// ```
+    #[must_use]
+    pub fn debug(&self, entity: Entity) -> impl fmt::Debug {
+        struct Inspected<'w> {
+            world: &'w World,
+            entity: Entity,
+        }
+        impl fmt::Debug for Inspected<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let Self { world, entity } = self;
+                write!(f, "{entity:?} ")?;
+                if !world.is_alive(*entity) {
+                    return f.write_str("(dead)");
+                }
+                let mut set = f.debug_set();
+                for (info, value) in world.values(*entity) {
+                    // SAFETY: `values` yields values of what `info` describes,
+                    // and the world stays borrowed.
+                    match unsafe { (info.debug)(value).map(|value| &*value) } {
+                        Some(value) => set.entry(value),
+                        None => set.entry(&format_args!("{}", info.name)),
+                    };
+                }
+                set.finish()
+            }
+        }
+        Inspected {
+            world: self,
+            entity,
+        }
+    }
+
+    /// `entity`'s components, and where their values are.
+    fn values(&self, entity: Entity) -> impl Iterator<Item = (&ComponentInfo, *const u8)> {
+        let ids = self.structure.components_of(entity);
+        ids.filter_map(move |id| {
+            let (table, column, row) = self.structure.find(entity, id)?;
+            // SAFETY: the row exists.
+            let value = unsafe { table.column(column).ptr(row) };
+            Some((self.structure.components.info(id), value.cast_const()))
+        })
     }
 
     /// The names and values of `entity`'s components, whatever they are: for
@@ -255,14 +327,11 @@ impl World {
     /// }
     /// ```
     pub fn components(&self, entity: Entity) -> impl Iterator<Item = (&'static str, &dyn Any)> {
-        let ids = self.structure.components_of(entity);
-        ids.filter_map(move |id| {
-            let info = self.structure.components.info(id);
-            let (table, column, row) = self.structure.find(entity, id)?;
-            // SAFETY: the row exists, the column holds what `info` describes,
-            // and every writer needs the world mutably.
-            let value = unsafe { &*(info.as_any)(table.column(column).ptr(row)) };
-            Some((info.name, value))
+        let values = self.values(entity);
+        values.map(|(info, value)| {
+            // SAFETY: `values` yields values of what `info` describes, and
+            // every writer needs the world mutably.
+            (info.name, unsafe { &*(info.as_any)(value) })
         })
     }
 }
@@ -420,7 +489,8 @@ impl World {
 
     /// Lends the world's `T` to `scope`, next to the rest of the world. For
     /// everyone else, the world has no `T` meanwhile; one that is inserted is
-    /// overwritten afterwards.
+    /// overwritten afterwards. If systems ran in the scope, it counts as
+    /// changed, as none of them could look.
     ///
     /// Returns `None` if there is none.
     ///

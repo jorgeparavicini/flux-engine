@@ -28,8 +28,8 @@ pub struct Run {
 
 /// A tick that several threads may write at once.
 ///
-/// They all write the same, and whoever compares it is ordered after them, so
-/// relaxed operations are enough.
+/// Those that whoever compares it can tell apart all write the same, and it is
+/// ordered after them, so relaxed operations are enough.
 #[derive(Debug, Default)]
 pub struct AtomicTick(AtomicU64);
 
@@ -160,8 +160,9 @@ impl<'w> Stamp<'w> {
     }
 }
 
-/// Shared access to a component, with what is known about its changes. Ask for
-/// it in a query in place of `&T`:
+/// Shared access to a component or resource, with what is known about its
+/// changes. As a system parameter it is called [`Res`](crate::Res); in a query,
+/// ask for it in place of `&T`:
 ///
 /// ```
 /// use flux_ecs::{Component, Query, Ref, World};
@@ -181,7 +182,7 @@ impl<'w> Stamp<'w> {
 /// # world.run_system(draw_bars).unwrap();
 /// ```
 ///
-/// Only for components that are [`Tracked`](crate::Tracked).
+/// Only for components that are [`Tracked`](crate::Tracked), and resources.
 pub struct Ref<'w, T> {
     value: &'w T,
     ticks: TicksRef<'w>,
@@ -207,16 +208,22 @@ impl<'w, T> Ref<'w, T> {
         self.value
     }
 
-    /// Whether the entity received the component since this system last ran.
+    /// Whether it was added since this system last ran.
     #[must_use]
     pub fn is_added(&self) -> bool {
         self.ticks.added.get() > self.run.last
     }
 
-    /// Whether the component was added or written since this system last ran.
+    /// Whether it was added or written since this system last ran.
     #[must_use]
     pub fn is_changed(&self) -> bool {
         self.ticks.changed.get() > self.run.last
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Ref<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.value.fmt(f)
     }
 }
 

@@ -8,6 +8,7 @@ use syn::{DeriveInput, Expr, Ident, Member, Token, Type, parenthesized};
 struct Options {
     sparse: bool,
     tracked: bool,
+    debug: bool,
     /// What happens to the sources, for relations.
     relation: Option<TokenStream>,
     on_add: Option<Expr>,
@@ -44,6 +45,7 @@ impl Options {
                 match name.as_deref() {
                     Some("sparse") => options.sparse = true,
                     Some("tracked") => options.tracked = true,
+                    Some("debug") => options.debug = true,
                     Some("relation") if meta.input.peek(syn::Token![=]) => {
                         let policy: Ident = meta.value()?.parse()?;
                         if policy != "despawn" {
@@ -66,7 +68,7 @@ impl Options {
                     Some("on_remove") => options.on_remove = Some(meta.value()?.parse()?),
                     _ => {
                         return Err(meta.error(
-                            "expected `sparse`, `tracked`, `relation`, `requires`, `on_add`, `on_insert`, `on_discard` or `on_remove`",
+                            "expected `sparse`, `tracked`, `relation`, `requires`, `debug`, `on_add`, `on_insert`, `on_discard` or `on_remove`",
                         ));
                     }
                 }
@@ -112,6 +114,15 @@ pub fn derive(mut input: DeriveInput) -> syn::Result<TokenStream> {
         hook(&options.on_remove),
     );
 
+    let debug = options.debug.then(|| {
+        quote! {
+            fn debug(
+                &self,
+            ) -> ::core::option::Option<&(dyn ::core::fmt::Debug + 'static)> {
+                ::core::option::Option::Some(self)
+            }
+        }
+    });
     let requirements = options.requires.iter().map(|requirement| {
         let Requirement { component, value } = requirement;
         let value = value.as_ref().map_or_else(
@@ -154,6 +165,7 @@ pub fn derive(mut input: DeriveInput) -> syn::Result<TokenStream> {
             const RELATION: ::core::option::Option<::flux_ecs::__private::RelationKind> =
                 #relation_kind;
             type Writes = ::flux_ecs::#writes;
+            #debug
 
             fn require(requirements: &mut ::flux_ecs::Requirements<'_>) {
                 let _ = &requirements;

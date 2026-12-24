@@ -100,18 +100,22 @@ jobs:
       matrix:
         include:
           - tests: --test structure
+            flags: -Zmiri-ignore-leaks
+          # Does not start the pool, so nothing may be left over.
           - tests: --test model
           # The thread pool's dependencies break the rules of the default
           # aliasing model, but not those of its successor.
           - tests: --test query
-            flags: -Zmiri-tree-borrows
+            flags: -Zmiri-ignore-leaks -Zmiri-tree-borrows
           - tests: --test schedule --test order --test hierarchy
-            flags: -Zmiri-tree-borrows
+            flags: -Zmiri-ignore-leaks -Zmiri-tree-borrows
           # With one CPU, the default, the pool is not used. With more, rayon
           # breaks the rules of either model now and then, even in programs
           # that do nothing else. So this looks for data races only.
           - tests: --test query --test schedule --test order --test hierarchy
-            flags: -Zmiri-disable-stacked-borrows -Zmiri-num-cpus=4
+            flags: >-
+              -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows
+              -Zmiri-num-cpus=4 -Zmiri-many-seeds=0..4
             expects_pool: 1
     steps:
       - uses: actions/checkout@v4
@@ -124,5 +128,5 @@ jobs:
           # integers into pointers.
           FLUX_ECS_EXPECTS_POOL: ${{ matrix.expects_pool }}
           MIRIFLAGS: >-
-            -Zmiri-ignore-leaks -Zmiri-permissive-provenance
-            -Zmiri-disable-isolation ${{ matrix.flags }}
+            -Zmiri-permissive-provenance -Zmiri-disable-isolation
+            ${{ matrix.flags }}

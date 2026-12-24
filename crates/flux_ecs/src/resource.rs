@@ -1,10 +1,9 @@
 //! Values a world has one of.
 
 use crate::hash::FastMap;
-use crate::tick::{Mut, Run, Stamp, Tick, Ticks};
+use crate::tick::{Mut, Ref, Run, Stamp, Tick, Ticks};
 use std::any::{Any, TypeId, type_name};
 use std::cell::UnsafeCell;
-use std::ops::Deref;
 
 /// A value a world has at most one of, such as the time or a device handle.
 ///
@@ -195,60 +194,35 @@ impl Drop for Resources {
 /// Schedule::new().add((win, show).chain()).run(&mut world).unwrap();
 /// assert_eq!(world.resource::<Score>().unwrap().0, 10);
 /// ```
-pub struct Res<'w, T: Resource> {
-    value: &'w T,
-    ticks: &'w Ticks,
-    run: Run,
-}
-
-impl<'w, T: Resource> Res<'w, T> {
-    pub(crate) const fn new(value: &'w T, ticks: &'w Ticks, run: Run) -> Self {
-        Self { value, ticks, run }
-    }
-
-    /// Whether the resource was inserted since this system last ran.
-    #[must_use]
-    pub fn is_added(&self) -> bool {
-        self.ticks.added.get() > self.run.last
-    }
-
-    /// Whether the resource was inserted or written since this system last
-    /// ran.
-    #[must_use]
-    pub fn is_changed(&self) -> bool {
-        self.ticks.changed.get() > self.run.last
-    }
-}
-
-impl<T: Resource> Deref for Res<'_, T> {
-    type Target = T;
-
-    #[inline]
-    fn deref(&self) -> &T {
-        self.value
-    }
-}
+///
+/// This is just [`Ref`]. The detour makes the compiler say so if `T` is no
+/// resource.
+pub type Res<'w, T> = <T as InWorld>::Ref<'w>;
 
 /// Mutable access to a [`Resource`], as a system parameter. It records a
 /// change only when it is used to write.
 ///
-/// This is just [`Mut`]. The detour makes the compiler say so if `T` is no
-/// resource.
-pub type ResMut<'w, T> = <T as Writable>::Mut<'w>;
+/// This is just [`Mut`], in the same way as [`Res`] is [`Ref`].
+pub type ResMut<'w, T> = <T as InWorld>::Mut<'w>;
 
-/// See [`ResMut`].
+/// See [`Res`] and [`ResMut`].
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a resource",
     note = "add `#[derive(Resource)]`; a value that is not `Send + Sync` belongs in `NonSendResources` instead"
 )]
-pub trait Writable {
+pub trait InWorld {
+    /// Shared access.
+    type Ref<'w>
+    where
+        Self: 'w;
     /// Mutable access.
     type Mut<'w>
     where
         Self: 'w;
 }
 
-impl<T: Resource> Writable for T {
+impl<T: Resource> InWorld for T {
+    type Ref<'w> = Ref<'w, T>;
     type Mut<'w> = Mut<'w, T>;
 }
 

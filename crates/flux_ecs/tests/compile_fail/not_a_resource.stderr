@@ -15,11 +15,7 @@ help: the trait `Resource` is implemented for `flux_ecs::event::Events<E>`
   |
   | impl<E: Send + Sync + 'static> Resource for Events<E> {}
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-note: required by a bound in `Res`
- --> src/resource.rs
-  |
-  | pub struct Res<'w, T: Resource> {
-  |                       ^^^^^^^^ required by this bound in `Res`
+  = note: required for `Time` to implement `flux_ecs::resource::InWorld`
 
 error[E0277]: `Time` is not a resource
  --> tests/compile_fail/not_a_resource.rs:6:13
@@ -38,4 +34,4 @@ help: the trait `Resource` is implemented for `flux_ecs::event::Events<E>`
   |
   | impl<E: Send + Sync + 'static> Resource for Events<E> {}
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  = note: required for `Time` to implement `flux_ecs::resource::Writable`
+  = note: required for `Time` to implement `flux_ecs::resource::InWorld`

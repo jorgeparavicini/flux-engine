@@ -68,7 +68,8 @@ impl Plan {
             let answer = nodes[node].opens.as_ref();
             answer.is_none_or(|answer| gates.iter().any(|gates| has(gates, answer)))
         });
-        let mut position = vec![0; nodes.len()];
+        // Those left out have no place, and nobody asks for it.
+        let mut position = vec![usize::MAX; nodes.len()];
         for (at, &node) in order.iter().enumerate() {
             position[node] = at;
         }
@@ -76,13 +77,19 @@ impl Plan {
         // From here on, systems go by their position in the order.
         let access = |at: usize| nodes[order[at]].system.runner().access();
         let mut needs = vec![Vec::new(); order.len()];
+        let mut waits = needs.clone();
         for (first, followers) in explicit.iter().enumerate() {
             for &second in followers {
-                needs[position[second]].push(position[first]);
+                let (earlier, later) = (position[first], position[second]);
+                waits[later].push(earlier);
+                // What is only waited for may fail. A condition needs nothing
+                // but other conditions.
+                let is_asked_anyway = nodes[second].opens.is_some() && nodes[first].opens.is_none();
+                if !is_asked_anyway {
+                    needs[later].push(earlier);
+                }
             }
         }
-        // Unlike what a system needs, what it merely waits for may fail.
-        let mut waits = needs.clone();
         for &(first, condition) in &inherited {
             waits[position[condition]].push(position[first]);
         }

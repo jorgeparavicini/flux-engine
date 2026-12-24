@@ -64,6 +64,7 @@ pub unsafe trait Term {
 
     /// The sparse components a match must have, any of which can lead the
     /// way to all matches.
+    /// A term that lists any selects rows.
     fn sparse(_state: &Self::State, _out: &mut Vec<ComponentId>) {}
 }
 

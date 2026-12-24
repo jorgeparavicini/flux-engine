@@ -8,8 +8,9 @@ mod pool;
 pub use config::{IntoSystems, SystemSet, Systems};
 
 use crate::World;
+use crate::condition::IntoCondition;
 use crate::resource::NonSendResources;
-use crate::system::{IntoSystem, System, SystemError, SystemRunner};
+use crate::system::{System, SystemError, SystemRunner};
 use crate::world::WorldId;
 use config::Label;
 use plan::Plan;
@@ -144,10 +145,16 @@ pub struct ImplicitOrder {
 }
 
 /// Systems of a schedule that failed.
-#[derive(Debug)]
 pub struct ScheduleError {
     /// At least one, in schedule order.
     pub failures: Vec<SystemError>,
+}
+
+/// The same as for people: this is what a `main` that returns the error prints.
+impl fmt::Debug for ScheduleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 
 impl fmt::Display for ScheduleError {
@@ -200,7 +207,7 @@ impl Schedule {
     pub fn run_set_if<M>(
         &mut self,
         set: impl SystemSet,
-        condition: impl IntoSystem<M, bool>,
+        condition: impl IntoCondition<M>,
     ) -> &mut Self {
         let set = Label::of_set(set);
         let (mut gate, is_open) = Node::gate(condition);

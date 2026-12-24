@@ -43,8 +43,8 @@ pub unsafe trait QueryData: Term {
     ///
     /// # Safety
     ///
-    /// The row exists and was selected, and no other item of the same entity
-    /// aliases this one.
+    /// The row exists and was selected, its driver, if any, is the place of its
+    /// entity, and no other item of the same entity aliases this one.
     unsafe fn item<'w>(columns: &Self::Columns<'w>, row: Row) -> Self::Item<'w>;
 }
 

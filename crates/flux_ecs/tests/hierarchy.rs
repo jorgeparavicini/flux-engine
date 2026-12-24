@@ -186,3 +186,24 @@ fn a_subtree_that_comes_loose_is_computed() {
     assert_eq!(world.get(grandchild), Some(&Path(1)));
     assert!(world.is_alive(others[0]));
 }
+
+/// Wide enough to be split at every level, and deep enough that doing so must
+/// not nest.
+#[test]
+fn deep_and_wide_hierarchies_do_not_overflow_the_stack() {
+    let (depth, width) = if cfg!(miri) { (3, 34) } else { (5_000, 40) };
+    let mut world = World::new();
+    let mut parent = world.spawn((Own(1), Path(0)));
+    for _ in 0..depth {
+        let children = (0..width).map(|_| (Own(1), Path(0), ChildOf(parent)));
+        parent = world.spawn_batch(children)[width / 2];
+    }
+    let (mut schedule, calls) = schedule();
+    schedule.run(&mut world).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), depth * width);
+    let mut last = at_root(Own(1));
+    for _ in 0..depth {
+        last = below(last, Own(1));
+    }
+    assert_eq!(world.get(parent), Some(&last));
+}

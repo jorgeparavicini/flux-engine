@@ -24,7 +24,6 @@ use std::ptr::NonNull;
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// A system that did not do its work.
-#[derive(Debug)]
 pub struct SystemError {
     /// The name of its function.
     pub system: &'static str,
@@ -42,6 +41,13 @@ impl SystemError {
 impl fmt::Display for SystemError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "system `{}` failed: {}", self.system, self.source)
+    }
+}
+
+/// The same as for people: this is what a `main` that returns the error prints.
+impl fmt::Debug for SystemError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
     }
 }
 
@@ -164,6 +170,12 @@ pub const ONLY_OBSERVERS: &str =
 
 impl World {
     /// Runs a system once, with fresh state, and applies its commands.
+    ///
+    /// Fresh state means that it remembers nothing: a [`Local`] starts over, to
+    /// [`Changed`](crate::Changed) everything is new, and an
+    /// [`EventReader`](crate::EventReader) finds all events that are still
+    /// there, read before or not. What runs every frame belongs in a
+    /// [`Schedule`](crate::Schedule).
     ///
     /// ```
     /// use flux_ecs::{Component, Query, World};

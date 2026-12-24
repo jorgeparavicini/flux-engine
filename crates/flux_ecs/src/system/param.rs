@@ -10,8 +10,8 @@ use crate::query::{
     PreparedQuery, Query, QueryData, QueryFilter, QueryState, SingleError, prepare,
 };
 use crate::relation::{Links, Relation};
-use crate::resource::{Res, Resource, ResourceId};
-use crate::tick::{Mut, Run, Stamp};
+use crate::resource::{Resource, ResourceId};
+use crate::tick::{Mut, Ref, Run, Stamp};
 use std::any::type_name;
 use std::cell::UnsafeCell;
 use std::fmt;
@@ -75,7 +75,6 @@ impl<'w> SystemCx<'w, '_> {
 }
 
 /// Why a parameter is not available.
-#[derive(Debug)]
 pub struct ParamError {
     message: String,
     /// Whether the system is just not needed now, rather than broken.
@@ -111,6 +110,12 @@ impl ParamError {
 impl fmt::Display for ParamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
+    }
+}
+
+impl fmt::Debug for ParamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
     }
 }
 
@@ -150,8 +155,9 @@ unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Query<'_, '_, D, F> {
 
 /// The one entity that matches a query, as a system parameter.
 ///
-/// A schedule skips the system while there is none, or more than one; ask for
-/// `Option<Single<..>>` to run without.
+/// A schedule skips the system while there is none, or more than one. Ask for
+/// `Option<Single<..>>` to run when there is none; with several it is skipped
+/// all the same.
 ///
 /// ```
 /// use flux_ecs::{Component, Query, Single, With, Without, World};
@@ -201,6 +207,24 @@ impl<D: QueryData, F: QueryFilter> DerefMut for Single<'_, D, F> {
     }
 }
 
+/// # Safety
+///
+/// As for [`SystemParam::fetch`].
+unsafe fn fetch_single<'w, D: QueryData, F: QueryFilter>(
+    state: &mut PreparedQuery<D, F>,
+    cx: &SystemCx<'w, '_>,
+) -> Result<Single<'w, D, F>, SingleError> {
+    // SAFETY: the access was declared.
+    let query: Query<'w, '_, D, F> = unsafe { state.query(cx.world(), cx.run) };
+    // Looked at first, so that a failure marks nothing as changed.
+    query.single()?;
+    let item = query.into_iter_mut().next().expect("just matched");
+    Ok(Single {
+        item,
+        _filter: PhantomData,
+    })
+}
+
 // SAFETY: declares what the query declares.
 unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Single<'_, D, F> {
     type State = PreparedQuery<D, F>;
@@ -215,8 +239,8 @@ unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Single<'_, D, F> {
         cx: &SystemCx<'w, 's>,
     ) -> Result<Single<'w, D, F>, ParamError> {
         // SAFETY: passed on from the caller.
-        let single: Option<Self::Item<'w, 's>> = unsafe { Option::<Self>::fetch(state, cx) }?;
-        single.ok_or_else(|| ParamError::unmatched::<Self>(SingleError::NoMatch))
+        let single = unsafe { fetch_single(state, cx) };
+        single.map_err(ParamError::unmatched::<Self>)
     }
 }
 
@@ -233,21 +257,12 @@ unsafe impl<D: QueryData, F: QueryFilter> SystemParam for Option<Single<'_, D, F
         state: &'s mut Self::State,
         cx: &SystemCx<'w, 's>,
     ) -> Result<Option<Single<'w, D, F>>, ParamError> {
-        // SAFETY: the access was declared.
-        let query: Query<'w, 's, D, F> = unsafe { state.query(cx.world(), cx.run) };
-        // Looked at first, so that a failure marks nothing as changed.
-        match query.single() {
-            Ok(_) => {}
-            Err(SingleError::NoMatch) => return Ok(None),
-            Err(error @ SingleError::SeveralMatches) => {
-                return Err(ParamError::unmatched::<Self>(error));
-            }
+        // SAFETY: passed on from the caller.
+        match unsafe { fetch_single(state, cx) } {
+            Ok(single) => Ok(Some(single)),
+            Err(SingleError::NoMatch) => Ok(None),
+            Err(error @ SingleError::SeveralMatches) => Err(ParamError::unmatched::<Self>(error)),
         }
-        let item = query.into_iter_mut().next().expect("just matched");
-        Ok(Some(Single {
-            item,
-            _filter: PhantomData,
-        }))
     }
 }
 
@@ -294,10 +309,10 @@ macro_rules! resource_param {
     };
 }
 
-resource_param!(Res, Resource, add_resource, false, |id, cx| {
+resource_param!(Ref, Resource, add_resource, false, |id, cx| {
     // SAFETY: the declared read excludes writers.
     let found = unsafe { cx.world().resources.get::<T>(id) };
-    found.map(|(value, ticks)| Res::new(value, ticks, cx.run))
+    found.map(|(value, ticks)| Ref::new(value, ticks.by_ref(), cx.run))
 });
 
 resource_param!(Mut, Resource, add_resource, true, |id, cx| {

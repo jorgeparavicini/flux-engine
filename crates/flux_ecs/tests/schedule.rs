@@ -192,10 +192,10 @@ fn systems_that_do_not_conflict_run_at_the_same_time() {
     fn right(_: Query<&mut A, Without<Tag>>) {
         MEETING.wait();
     }
-    let has_pool = thread::available_parallelism().is_ok_and(|threads| threads.get() > 1);
+    let has_pool = rayon_core::current_num_threads() > 1;
     // CI says so where it is all about the pool.
     let expects_pool = std::env::var("FLUX_ECS_EXPECTS_POOL").is_ok_and(|yes| yes == "1");
-    assert!(has_pool || !expects_pool, "one CPU does not make a pool");
+    assert!(has_pool || !expects_pool, "one thread does not make a pool");
     if has_pool {
         schedule((left, right)).run(&mut World::new()).unwrap();
     }
@@ -1321,4 +1321,76 @@ fn losing_a_target_is_told_from_dying_and_from_getting_another() {
     );
     schedule.run(&mut world).unwrap();
     assert_eq!(world.resource(), Some(&Orphans::default()));
+}
+
+#[test]
+fn half_an_or_that_fails_matters_only_without_a_yes() {
+    fn high_score(score: Res<Counter>) -> bool {
+        score.0 > 100
+    }
+    fn say(answer: bool) -> impl Fn() -> bool + Send + Sync + 'static {
+        move || answer
+    }
+    let run = |schedule: &mut Schedule| {
+        let mut world = World::new();
+        world.insert_resource(Log::default());
+        let result = schedule.run(&mut world);
+        (result.is_ok(), world.resource::<Log>().unwrap().0.len())
+    };
+    let first = |answer| schedule(one.run_if(condition::or(high_score, say(answer))));
+    let second = |answer| schedule(one.run_if(condition::or(say(answer), high_score)));
+    for mut with_yes in [first(true), second(true)] {
+        assert_eq!(run(&mut with_yes), (true, 1));
+    }
+    for mut without in [first(false), second(false)] {
+        assert_eq!(run(&mut without), (false, 0));
+    }
+}
+
+/// Saying `after` before or after `run_if` makes no difference.
+#[test]
+fn a_condition_is_asked_even_if_what_it_waits_for_fails() {
+    fn prepare(mut counter: ResMut<Counter>) -> Result<(), &'static str> {
+        counter.0 += 1;
+        if counter.0 == 1 {
+            Err("not yet")
+        } else {
+            Ok(())
+        }
+    }
+    let on_ping = || condition::on_event::<u8>;
+    let mut early = schedule((one.run_if(on_ping()).after(prepare), prepare));
+    let mut late = schedule((one.after(prepare).run_if(on_ping()), prepare));
+    for schedule in [&mut early, &mut late] {
+        let mut world = World::new();
+        world.insert_resource(Counter(0));
+        world.insert_resource(Log::default());
+        world.send_event(1_u8);
+        schedule.run(&mut world).unwrap_err();
+        schedule.run(&mut world).unwrap();
+        assert_eq!(world.resource::<Log>().unwrap().0, [""; 0], "read in vain");
+    }
+}
+
+#[test]
+fn an_error_prints_as_a_sentence() {
+    fn needs(_: Res<Counter>) {}
+    let error = schedule(needs).run(&mut World::new()).unwrap_err();
+    assert_eq!(format!("{error:?}"), error.to_string());
+    assert!(format!("{:?}", error.failures[0]).starts_with("system `"));
+}
+
+#[test]
+fn with_several_matches_a_single_is_skipped_and_named() {
+    fn plain(_: Single<&A>) {}
+    fn optional(single: Option<Single<&A>>) -> bool {
+        single.is_some()
+    }
+    let mut world = World::new();
+    assert!(!world.run_system(optional).unwrap());
+    world.spawn_batch([A(1), A(2)]);
+    let error = world.run_system(plain).unwrap_err().to_string();
+    assert!(!error.contains("Option"), "{error}");
+    let error = world.run_system(optional).unwrap_err().to_string();
+    assert!(error.contains("Option"), "{error}");
 }

@@ -621,7 +621,7 @@ impl Structure {
         // Until the row is gone, the value exists twice.
         let guard = AbortOnUnwind::arm();
         // SAFETY: the row exists and the column holds `T`s. The value left
-        // behind is overwritten below, or wrapped so it is never dropped.
+        // behind ends up past the last row, where nobody drops it.
         let value = unsafe { table.column(column).ptr(row).cast::<T>().read() };
         unlink(&mut self.relations, id, entity, now);
         if let Some(set) = &mut self.sparse[id.index()] {

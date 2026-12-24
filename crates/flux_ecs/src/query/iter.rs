@@ -73,14 +73,15 @@ impl<'w> Trail<'w> {
     }
 
     /// The next entity in a matched table: its row there, and its place in the
-    /// set. From now on `columns` are of that table; pass the same every time.
+    /// set. From now on `columns` are of that table.
     ///
     /// There is nothing to touch yet: queries that look at sparse components
     /// judge every row by itself.
     ///
     /// # Safety
     ///
-    /// No other part of the query has the rows.
+    /// No other part of the query has the rows, and `columns` are the same every
+    /// time and changed by nobody else.
     #[expect(
         clippy::inline_always,
         reason = "following a set takes a third longer otherwise"
@@ -91,6 +92,7 @@ impl<'w> Trail<'w> {
         query: &Query<'w, '_, D, F>,
         columns: &mut Option<Columns<'w, D, F>>,
     ) -> Option<(usize, Driver)> {
+        debug_assert!(Columns::<D, F>::SELECTS_ROWS, "see `Term::sparse`");
         let structure = &query.world.structure;
         for row in self.rows.by_ref() {
             let entity = self.set.table().entities()[row];
@@ -289,7 +291,8 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
     ///
     /// # Safety
     ///
-    /// The row is part of a span of these columns, and is visited once.
+    /// The row is part of a span of these columns, and is visited once. Its
+    /// driver, if any, is the place of its entity.
     #[inline]
     unsafe fn visit(&self, row: Row) -> Option<D::Item<'w>> {
         if Self::SELECTS_ROWS {
@@ -412,21 +415,16 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
             // The same as below, with everything at hand: spans of single rows
             // are not worth going through `Spans` for.
             let (mut trail, mut columns) = (trail.clone(), self.spans.columns);
-            let mut current = self.rows.next().zip(self.spans.driver);
-            loop {
-                if let Some((row, driver)) = current {
-                    let columns = columns.as_ref().expect("bound along with the row");
-                    // SAFETY: as in `next`.
-                    if let Some(item) = unsafe { columns.visit_at(row, Some(driver)) } {
-                        state = visit(state, item);
-                    }
-                }
-                // SAFETY: as for `Spans::next`, which is not used again.
-                current = unsafe { trail.next(&self.spans.query, &mut columns) };
-                if current.is_none() {
-                    return state;
+            debug_assert!(self.rows.is_empty(), "a single row does not stay around");
+            // SAFETY: as for `Spans::next`, which is not used again.
+            while let Some((row, driver)) = unsafe { trail.next(&self.spans.query, &mut columns) } {
+                let columns = columns.as_ref().expect("bound along with the row");
+                // SAFETY: as in `next`.
+                if let Some(item) = unsafe { columns.visit_at(row, Some(driver)) } {
+                    state = visit(state, item);
                 }
             }
+            return state;
         }
         let mut current = Some(self.rows);
         while let Some(rows) = current {

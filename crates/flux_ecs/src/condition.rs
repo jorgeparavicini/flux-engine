@@ -28,6 +28,18 @@ use crate::tick::{Run, Tick};
 use std::any::type_name;
 use std::marker::PhantomData;
 
+/// A system that can decide whether others run: one that returns a `bool` and
+/// changes nothing. Implemented for all of them.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a run condition",
+    label = "not a condition",
+    note = "a condition is a function that returns `bool`, takes only system parameters such as `Query<..>` and `Res<..>`, and changes nothing"
+)]
+pub trait IntoCondition<M>: IntoSystem<M, bool> {}
+
+#[diagnostic::do_not_recommend]
+impl<M, S: IntoSystem<M, bool>> IntoCondition<M> for S {}
+
 /// The opposite of another condition. One that cannot be asked, for lack of its
 /// [`Single`](crate::Single) entity, says no either way.
 ///
@@ -42,19 +54,22 @@ use std::marker::PhantomData;
 /// let mut schedule = Schedule::new();
 /// schedule.add(walk.run_if(condition::not(condition::resource_exists::<Paused>)));
 /// ```
-pub const fn not<M, C: IntoSystem<M, bool>>(condition: C) -> impl IntoSystem<Of<M>, bool> {
+pub const fn not<M, C: IntoCondition<M>>(condition: C) -> impl IntoSystem<Of<M>, bool> {
     Not(condition)
 }
 
 /// Whether one of two conditions holds.
 ///
-/// Both are asked every time, so that neither falls behind on changes and events. One that cannot be asked, for
-/// lack of its [`Single`](crate::Single) entity, does not count; if the other
-/// says no, this cannot be asked either.
+/// Both are asked every time, so that neither falls behind on changes and
+/// events. One that cannot be asked, for lack of its
+/// [`Single`](crate::Single) entity, does not count; if the other says no, this
+/// cannot be asked either. One that fails, say because a resource is missing,
+/// matters only if the other does not say yes, in either order. So one can
+/// guard the other, as in `or(not(resource_exists::<Save>), save_is_old)`.
 ///
 /// For conditions that all have to hold, call
 /// [`run_if`](crate::IntoSystems::run_if) several times.
-pub const fn or<M, N, A: IntoSystem<M, bool>, B: IntoSystem<N, bool>>(
+pub const fn or<M, N, A: IntoCondition<M>, B: IntoCondition<N>>(
     first: A,
     second: B,
 ) -> impl IntoSystem<Of<(M, N)>, bool> {
@@ -158,7 +173,8 @@ impl<S: System<Out = bool>> Asked<S> {
         self.last = Tick::ZERO;
     }
 
-    /// The answer; `None` if the condition cannot be asked.
+    /// The answer, or the error that says that the condition cannot be asked.
+    /// Any other error is the outer one.
     ///
     /// # Safety
     ///
@@ -208,17 +224,13 @@ unsafe impl<A: System<Out = bool>, B: System<Out = bool>> System for Either<A, B
         deferred: &mut [Deferred],
     ) -> Result<bool, BoxError> {
         // SAFETY: passed on from the caller.
-        let first = unsafe { self.first.ask(host, run.this, first_lane, deferred) }?;
+        let first = unsafe { self.first.ask(host, run.this, first_lane, deferred) };
         // SAFETY: as above.
         let second = unsafe { self.second.ask(host, run.this, first_lane, deferred) };
-        match (first, second) {
-            // Then it does not matter what is wrong with the other.
-            (Ok(true), _) => Ok(true),
-            (first, second) => match (first, second?) {
-                (_, Ok(true)) => Ok(true),
-                (Err(unasked), _) | (_, Err(unasked)) => Err(unasked),
-                (Ok(_), Ok(_)) => Ok(false),
-            },
+        if matches!(first, Ok(Ok(true))) || matches!(second, Ok(Ok(true))) {
+            return Ok(true);
         }
+        // Real errors before those that only say that nobody can tell.
+        first?.and(second?)
     }
 }

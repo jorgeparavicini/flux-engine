@@ -1050,3 +1050,40 @@ fn a_lent_resource_keeps_its_place_in_line_and_its_changes_are_seen() {
     schedule.run(&mut world).unwrap();
     assert_eq!(world.resource(), Some(&Seen(2)));
 }
+
+#[test]
+fn a_world_can_start_over() {
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Gone(usize);
+    let mut world = World::new();
+    world.insert_resource(Gone::default());
+    world.observe(|on: On<Remove, Health>, mut gone: ResMut<Gone>| gone.0 += on.entities().len());
+    let parent = world.spawn(());
+    world.spawn_batch((0..3).map(|n| (Health(n), ChildOf(parent))));
+    world.spawn(Health(9));
+    world.despawn_all();
+    assert!(world.is_empty());
+    assert_eq!(world.resource(), Some(&Gone(4)));
+    assert_eq!(format!("{:?}", world.debug(parent)), "0v1 (dead)");
+}
+
+#[test]
+fn an_entity_prints_what_it_has() {
+    #[derive(Component, Debug)]
+    #[component(debug)]
+    struct Name(#[expect(dead_code, reason = "printed")] &'static str);
+    #[derive(Component, Debug)]
+    #[component(debug, sparse)]
+    struct Asleep;
+    let mut world = World::new();
+    let entity = world.spawn((Name("Ada"), Health(1), Asleep));
+    let text = format!("{:?}", world.debug(entity));
+    assert!(
+        text.contains(r#"Name("Ada")"#) && text.contains("Asleep"),
+        "{text}"
+    );
+    assert!(
+        text.contains("::Health") && !text.contains("Health(1)"),
+        "{text}"
+    );
+}

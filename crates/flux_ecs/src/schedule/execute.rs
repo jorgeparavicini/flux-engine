@@ -175,7 +175,9 @@ impl Running<'_> {
         }
         // SAFETY: only this step uses the node.
         let node = unsafe { &mut *self.nodes[step.node].get() };
-        let node_name = node.system.runner().name();
+        let watched = self
+            .around
+            .map(|around| (around, node.system.runner().name()));
         let lane = Lane {
             index: step.first_lane,
             count: self.stage.lanes,
@@ -184,12 +186,12 @@ impl Running<'_> {
         // SAFETY: passed on from the caller.
         let mut run = || unsafe { node.system.runner_mut().run(host, tick, lane) };
         // Caught, because other steps may still be using the world.
-        let result = catch_unwind(AssertUnwindSafe(|| match self.around {
+        let result = catch_unwind(AssertUnwindSafe(|| match watched {
             None => Some(run()),
-            Some(around) => {
+            Some((around, name)) => {
                 // It is up to `around` whether to call this, and how often.
                 let (mut run, mut result) = (Some(run), None);
-                around(node_name, &mut || {
+                around(name, &mut || {
                     if let Some(mut run) = run.take() {
                         // In case it panics and `around` hides that.
                         progress.set(Progress::FAILED);
@@ -202,7 +204,7 @@ impl Running<'_> {
         let mishap = match result {
             Ok(Some(Ok(()))) => return progress.set(Progress::DONE),
             Ok(None) if progress.is(Progress::FAILED) => Mishap::Error(SystemError {
-                system: node_name,
+                system: node.system.runner().name(),
                 source: "it panicked, which the function given to `around` kept quiet".into(),
             }),
             Ok(None) => return,

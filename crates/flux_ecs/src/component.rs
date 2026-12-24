@@ -7,6 +7,7 @@ use crate::requirement::{Requirement, Requirements};
 use crate::tick::{Mut, Stamp};
 use std::alloc::Layout;
 use std::any::{Any, TypeId, type_name};
+use std::fmt;
 use std::ops::DerefMut;
 
 /// Data that can be attached to an entity, at most once per type.
@@ -16,6 +17,7 @@ use std::ops::DerefMut;
 /// - `#[component(sparse)]`: see [`Storage::Sparse`];
 /// - `#[component(tracked)]`: see [`Tracked`];
 /// - `#[component(requires(A, B = value))]`: see [`require`](Self::require);
+/// - `#[component(debug)]`: see [`debug`](Self::debug);
 /// - `#[component(on_add = f, on_insert = f, on_discard = f, on_remove = f)]`:
 ///   see [`Hooks`];
 /// - `#[component(relation)]`: see [`Relation`](crate::Relation).
@@ -32,6 +34,11 @@ pub trait Component: Send + Sync + Sized + 'static {
     const RELATION: Option<RelationKind> = None;
     /// How values may be written: [`Untracked`], [`Tracked`] or [`Immutable`].
     type Writes: Writes;
+
+    /// The value, if [`World::debug`](crate::World::debug) should print it.
+    fn debug(&self) -> Option<&(dyn fmt::Debug + 'static)> {
+        None
+    }
 
     /// Lists the components that every entity with this one should have too.
     ///
@@ -152,6 +159,8 @@ pub struct ComponentInfo {
     pub drop: Option<unsafe fn(*mut u8, usize)>,
     /// Lets a pointer to a value say what it points at.
     pub as_any: fn(*const u8) -> *const dyn Any,
+    /// See [`Component::debug`]. Takes a pointer to a value.
+    pub debug: unsafe fn(*const u8) -> Option<*const dyn fmt::Debug>,
     pub storage: Storage,
     pub track_rows: bool,
     pub hooks: Hooks,
@@ -190,6 +199,7 @@ impl Components {
             layout: Layout::new::<T>(),
             drop: std::mem::needs_drop::<T>().then_some(drop_values::<T> as _),
             as_any: |value| value.cast::<T>() as *const dyn Any,
+            debug: debug::<T>,
             storage: T::STORAGE,
             // Entities of different tables sit side by side in a sparse set, so
             // systems that filter by table may write neighbours at the same
@@ -229,6 +239,15 @@ impl Components {
     pub(crate) fn ids(&self) -> impl Iterator<Item = ComponentId> + use<> {
         (0..u32::try_from(self.infos.len()).expect("ids fit")).map(ComponentId)
     }
+}
+
+/// # Safety
+///
+/// `value` points at a `T`.
+unsafe fn debug<T: Component>(value: *const u8) -> Option<*const dyn fmt::Debug> {
+    // SAFETY: guaranteed by the caller.
+    let value = unsafe { &*value.cast::<T>() };
+    value.debug().map(std::ptr::from_ref)
 }
 
 /// # Safety

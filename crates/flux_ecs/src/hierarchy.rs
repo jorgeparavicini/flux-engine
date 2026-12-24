@@ -7,6 +7,7 @@ use crate::query::{Changed, ChangedAtBest, Or, Query, QueryLookup, With, Without
 use crate::relation::ChildOf;
 use crate::system::{IntoSystem, Local, ParamSet, Sources};
 use crate::tick::Mut;
+use rayon_core::Scope;
 
 type Roots<'w, 's, L, G> = Query<'w, 's, (Entity, &'static L, &'static mut G), Without<ChildOf>>;
 type Nodes<'w, 's, L, G> = Query<'w, 's, (&'static L, &'static mut G), With<ChildOf>>;
@@ -48,7 +49,7 @@ const ROOTS: usize = 256;
 /// If more than one in this many entities has news, everything is visited.
 const FEW: usize = 8;
 
-/// A system that computes a `Global` for every entity from its own `Local`
+/// A system that computes a `Global` for every entity from its `Own`
 /// and its parent's `Global`, parents first and on several threads. The
 /// classic use is world transforms.
 ///
@@ -56,7 +57,7 @@ const FEW: usize = 8;
 /// either component are left alone. Values are only written if they differ, so
 /// `Changed<Global>` finds just what moved. Nothing is computed unless
 /// something about the entity or above it changed, so what stands still costs
-/// next to nothing; make `Local` [`Tracked`] to have this work for single
+/// next to nothing; make `Own` [`Tracked`] to have this work for single
 /// entities rather than blocks of them.
 ///
 /// ```
@@ -133,9 +134,11 @@ where
             child: &child,
             marks: &marks,
         };
-        // SAFETY: an entity has one parent, so starting from entities without
-        // any, each entity below is reached exactly once.
-        unsafe { tree.descend(below) };
+        rayon_core::in_place_scope(|scope| {
+            // SAFETY: an entity has one parent, so starting from entities
+            // without any, each entity below is reached exactly once.
+            unsafe { tree.descend(below, scope) };
+        });
     }
 }
 
@@ -219,37 +222,38 @@ where
     G: Component<Writes = Tracked> + Clone + PartialEq,
     F: Fn(&G, &L) -> G + Send + Sync,
 {
-    /// Brings everything on the stack, and below that, up to date.
+    /// Brings everything on the stack, and below that, up to date. Whenever
+    /// there is a lot to do, half of it is left to whoever has time, so this
+    /// does not nest however deep the hierarchy is.
     ///
     /// # Safety
     ///
     /// No other thread reaches the same entities, and none is reached twice.
-    unsafe fn descend(&self, mut stack: Vec<Below<'w, G>>) {
-        while let Some(below) = stack.pop() {
-            if below.siblings.len() > SPLIT {
+    unsafe fn descend<'scope>(&'scope self, mut stack: Vec<Below<'w, G>>, scope: &Scope<'scope>)
+    where
+        'w: 'scope,
+    {
+        let leave_to_others = |half: Vec<Below<'w, G>>| {
+            // SAFETY: different entries, and different siblings, have disjoint
+            // descendants.
+            scope.spawn(move |scope| unsafe { self.descend(half, scope) });
+        };
+        while let Some(mut below) = stack.pop() {
+            while below.siblings.len() > SPLIT {
                 let (left, right) = below.siblings.split_at(below.siblings.len() / 2);
-                let right = Below {
+                leave_to_others(vec![Below {
                     siblings: right,
                     parent: below.parent.clone(),
                     ..below
-                };
-                stack.push(Below {
-                    siblings: left,
-                    ..below
-                });
-                // SAFETY: disjoint siblings have disjoint descendants.
-                unsafe { self.fork(stack, vec![right]) };
-                return;
+                }]);
+                below.siblings = left;
             }
             for &entity in below.siblings {
                 // SAFETY: guaranteed by the caller.
                 stack.extend(unsafe { self.visit(entity, &below) });
             }
             if stack.len() > SPLIT {
-                let half = stack.split_off(stack.len() / 2);
-                // SAFETY: different entries have disjoint descendants.
-                unsafe { self.fork(stack, half) };
-                return;
+                leave_to_others(stack.split_off(stack.len() / 2));
             }
         }
     }
@@ -281,19 +285,5 @@ where
             parent: global.clone(),
             is_new,
         })
-    }
-
-    /// [`descend`](Self::descend)s two stacks, on two threads if one is free.
-    ///
-    /// # Safety
-    ///
-    /// As for [`descend`](Self::descend), for both together.
-    unsafe fn fork(&self, left: Vec<Below<'w, G>>, right: Vec<Below<'w, G>>) {
-        rayon_core::join(
-            // SAFETY: passed on from the caller.
-            || unsafe { self.descend(left) },
-            // SAFETY: as above.
-            || unsafe { self.descend(right) },
-        );
     }
 }

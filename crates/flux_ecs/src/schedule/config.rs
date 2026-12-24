@@ -1,4 +1,5 @@
 use super::{Bound, Node};
+use crate::condition::IntoCondition;
 use crate::system::{IntoSystem, ONLY_OBSERVERS, System, SystemOutput, Then, fallible};
 use std::any::{Any, TypeId, type_name};
 use std::fmt;
@@ -176,7 +177,7 @@ pub trait IntoSystems<Marker>: Sized {
     /// Given several conditions, a later one is only asked if the earlier ones
     /// said yes. One that cannot be asked, for lack of its
     /// [`Single`](crate::Single) entity, says no.
-    fn run_if<M, C: IntoSystem<M, bool>>(self, condition: C) -> Systems {
+    fn run_if<M, C: IntoCondition<M>>(self, condition: C) -> Systems {
         let mut systems = self.into_systems();
         let (mut gate, is_open) = Node::gate(condition);
         let position = systems.nodes.len();
@@ -256,7 +257,7 @@ impl Node {
     }
 
     /// A node that asks `condition`, and where to find its latest answer.
-    pub fn gate<M, C: IntoSystem<M, bool>>(condition: C) -> (Self, Arc<AtomicBool>) {
+    pub fn gate<M, C: IntoCondition<M>>(condition: C) -> (Self, Arc<AtomicBool>) {
         const { assert!(C::OBSERVES == 0, "{}", ONLY_OBSERVERS) };
         let is_open = Arc::new(AtomicBool::new(false));
         let answer = Arc::clone(&is_open);

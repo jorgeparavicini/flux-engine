@@ -54,7 +54,10 @@
 //! | keep data in a system | [`Local`] |
 //! | use parameters that conflict | [`ParamSet`] |
 //! | hold a resource and change the world | [`World::resource_scope`] |
-//! | look at whatever an entity has | [`World::components`] |
+//! | look at whatever an entity has | [`World::debug`] to print it, [`World::components`] |
+//! | run a system once | [`World::run_system`] |
+//! | group components in a struct | [`derive(Bundle)`](derive@Bundle) |
+//! | save an entity's handle | [`Entity::to_bits`] |
 //! | tell systems that something happened | [`EventWriter`], [`EventReader`]; call [`World::end_frame`] once per frame |
 //! | act at once when something happens | [`World::observe`] with [`On`], [`Signal`]; [`Hooks`] for a component's author |
 //! | process only what changed | [`Changed`], [`Added`], [`MaybeChanged`], [`Ref`] |

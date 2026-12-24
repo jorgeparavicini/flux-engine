@@ -1,15 +1,15 @@
-error[E0277]: `fn() {run}` is not a system that returns `bool`
+error[E0277]: `fn() {run}` is not a run condition
  --> tests/compile_fail/not_a_condition.rs:7:25
   |
 7 |     let _ = walk.run_if(run);
-  |                  ------ ^^^ not such a system
+  |                  ------ ^^^ not a condition
   |                  |
   |                  required by a bound introduced by this call
   |
-  = help: the trait `IntoSystem<_, bool>` is not implemented for fn item `fn() {run}`
-  = note: a system is a function whose arguments are all system parameters, such as `Query<..>`, `Res<..>`, `ResMut<..>`, `Commands`, `EventReader<..>` or `&mut World`
+  = help: the trait `IntoCondition<_>` is not implemented for fn item `fn() {run}`
+  = note: a condition is a function that returns `bool`, takes only system parameters such as `Query<..>` and `Res<..>`, and changes nothing
 note: required by a bound in `run_if`
  --> src/schedule/config.rs
   |
-  |     fn run_if<M, C: IntoSystem<M, bool>>(self, condition: C) -> Systems {
-  |                     ^^^^^^^^^^^^^^^^^^^ required by this bound in `IntoSystems::run_if`
+  |     fn run_if<M, C: IntoCondition<M>>(self, condition: C) -> Systems {
+  |                     ^^^^^^^^^^^^^^^^ required by this bound in `IntoSystems::run_if`

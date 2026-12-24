@@ -60,7 +60,8 @@ impl Behaviour {
 
 #[derive(Debug, Clone, Copy)]
 struct Condition {
-    /// Whether it is given after the system was added, if it is for the set.
+    /// Whether it is given after the system was added, if it is for the set, or
+    /// after the system was ordered.
     is_late: bool,
     /// Whether it is given for the system's set rather than the system.
     for_set: bool,
@@ -215,15 +216,19 @@ fn add(schedule: &mut Schedule, n: usize, plan: &Plan, reports: &Reports) {
     };
     let before = plan.order.iter().filter(|(first, _)| *first == n);
     let before: Vec<usize> = before.map(|(_, second)| *second).collect();
+    let for_set = condition.filter(|condition| condition.for_set);
+    let for_system = condition.filter(|condition| !condition.for_set);
+    let early = for_system.filter(|condition| !condition.is_late);
     let constrain = |mut systems: flux_ecs::Systems| {
         systems = systems.in_set(Nth(n));
+        if early.is_some() {
+            systems = systems.run_if(ask.clone());
+        }
         for &second in &before {
             systems = systems.before(Nth(second));
         }
         systems
     };
-    let for_set = condition.filter(|condition| condition.for_set);
-    let is_for_system = condition.is_some() && for_set.is_none();
     if for_set.is_some_and(|condition| !condition.is_late) {
         schedule.run_set_if(Nth(n), ask.clone());
     }
@@ -270,7 +275,7 @@ fn add(schedule: &mut Schedule, n: usize, plan: &Plan, reports: &Reports) {
                 .in_set(Nth(n)),
         ),
     };
-    schedule.add(if is_for_system {
+    schedule.add(if for_system.is_some_and(|condition| condition.is_late) {
         systems.run_if(ask.clone())
     } else {
         systems
