@@ -426,6 +426,9 @@ fn an_entity_can_be_observed_by_itself() {
 
 #[test]
 fn a_failing_observer_is_reported_by_the_schedule_and_stays() {
+    #[derive(Resource)]
+    struct Missing;
+
     let mut world = World::new();
     world.observe(|_: On<Add, Health>, _: Res<Missing>| {});
     world.observe(|on: On<Add, Health>| -> Result<(), &str> {
@@ -435,9 +438,6 @@ fn a_failing_observer_is_reported_by_the_schedule_and_stays() {
             Ok(())
         }
     });
-    #[derive(Resource)]
-    struct Missing;
-
     let mut schedule = Schedule::new();
     schedule.add(|world: &mut World| {
         world.spawn_batch((0..2).map(Health));

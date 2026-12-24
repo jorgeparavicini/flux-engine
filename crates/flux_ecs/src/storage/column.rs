@@ -3,6 +3,7 @@
 use crate::component::ComponentInfo;
 use crate::tick::{Run, Stamp, Tick, Ticks};
 use std::alloc::{Layout, handle_alloc_error};
+use std::ops::Range;
 use std::ptr::NonNull;
 
 /// Rows that share a pair of change ticks.
@@ -158,17 +159,20 @@ impl Column {
         self.enter(row, source.ticks(source_row));
     }
 
-    /// Records that a value added at `now`, the world's latest tick, occupies
-    /// `row`.
+    /// Records that values added at `now`, the world's latest tick, occupy
+    /// `rows`, the last ones.
     #[inline]
-    pub fn enter_new(&mut self, row: usize, now: Tick) {
-        if row.is_multiple_of(BLOCK_ROWS) {
-            self.blocks.push(Ticks::added_at(now));
-        } else {
-            self.blocks[row / BLOCK_ROWS] = Ticks::added_at(now);
+    pub fn enter_new(&mut self, rows: Range<usize>, now: Tick) {
+        if rows.is_empty() {
+            return;
         }
-        if let Some(rows) = &mut self.rows {
-            rows.push(Ticks::added_at(now));
+        // The first may share its block with older rows. The newest ticks of
+        // the block are now these.
+        self.blocks.truncate(rows.start / BLOCK_ROWS);
+        let blocks = rows.end.div_ceil(BLOCK_ROWS);
+        self.blocks.resize_with(blocks, || Ticks::added_at(now));
+        if let Some(ticks) = &mut self.rows {
+            ticks.resize_with(rows.end, || Ticks::added_at(now));
         }
     }
 
@@ -196,7 +200,7 @@ impl Column {
 
     /// Records that `run` may write any of `rows`.
     #[inline]
-    pub fn set_blocks_changed(&self, rows: std::ops::Range<usize>, tick: Tick) {
+    pub fn set_blocks_changed(&self, rows: Range<usize>, tick: Tick) {
         for block in &self.blocks[rows.start / BLOCK_ROWS..rows.end.div_ceil(BLOCK_ROWS)] {
             block.set_changed(tick);
         }

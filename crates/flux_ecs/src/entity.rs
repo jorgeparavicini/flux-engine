@@ -182,15 +182,7 @@ impl Entities {
 
     #[inline]
     fn alloc_in(&mut self, state: State) -> Entity {
-        if self.free.is_empty() {
-            let page = self.free_pages.pop().unwrap_or_else(|| {
-                self.next_page += 1;
-                self.next_page - 1
-            });
-            self.free
-                .extend((0..PAGE).rev().map(|offset| index_in(page, offset)));
-        }
-        let index = self.free.pop().expect("refilled above");
+        let index = self.free.pop().unwrap_or_else(|| self.start_page());
         let slot = self.slots.get_mut(index as usize);
         slot.state = state;
         self.alive += 1;
@@ -198,6 +190,18 @@ impl Entities {
             index,
             generation: slot.generation,
         }
+    }
+
+    /// Frees the slots of an unused page, and returns the first.
+    #[cold]
+    fn start_page(&mut self) -> u32 {
+        let page = self.free_pages.pop().unwrap_or_else(|| {
+            self.next_page += 1;
+            self.next_page - 1
+        });
+        self.free
+            .extend((1..PAGE).rev().map(|offset| index_in(page, offset)));
+        index_in(page, 0)
     }
 
     /// Records where a live entity's row is.

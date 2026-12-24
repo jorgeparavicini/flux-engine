@@ -149,13 +149,23 @@ impl<DataState, FilterState, DataPlan: Copy, FilterPlan: Copy>
             self.world == world.id(),
             "a query was prepared for one world and used on another"
         );
-        let tables = &world.structure.tables;
-        for (id, table) in tables.iter_from(self.by_table.len()) {
+        if self.by_table.len() < world.structure.tables.len() {
+            self.catch_up::<D, F>(world);
+        }
+        // SAFETY: passed on from the caller.
+        unsafe { Query::new(world, self, run) }
+    }
+
+    #[cold]
+    fn catch_up<D, F>(&mut self, world: &World)
+    where
+        D: QueryData<State = DataState, Plan = DataPlan>,
+        F: QueryFilter<State = FilterState, Plan = FilterPlan>,
+    {
+        for (id, table) in world.structure.tables.iter_from(self.by_table.len()) {
             let plans = D::plan(&self.data, table).zip(F::plan(&self.filter, table));
             self.matched.extend(plans.map(|plans| (id, plans)));
             self.by_table.push(plans);
         }
-        // SAFETY: passed on from the caller.
-        unsafe { Query::new(world, self, run) }
     }
 }

@@ -4,6 +4,7 @@ use super::AbortOnUnwind;
 use super::column::Column;
 use crate::component::{ComponentId, Components};
 use crate::entity::Entity;
+use crate::tick::Tick;
 use std::alloc::Layout;
 
 /// Marks a component that a table does not have.
@@ -182,6 +183,16 @@ impl Table {
         self.reserve(1);
         self.entities.push(entity);
         self.len() - 1
+    }
+
+    /// Records that the rows from `first` on were added at `now`, the world's
+    /// latest tick.
+    #[inline]
+    pub(crate) fn enter_new(&mut self, first: usize, now: Tick) {
+        let rows = first..self.len();
+        for column in &mut self.columns {
+            column.enter_new(rows.clone(), now);
+        }
     }
 
     /// Takes `row` out by moving the last row into it, and returns the entity

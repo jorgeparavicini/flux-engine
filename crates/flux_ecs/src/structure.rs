@@ -381,9 +381,11 @@ impl Structure {
     pub(crate) fn spawner(&mut self, id: BundleId, tick: Tick) -> Spawner<'_> {
         let plan = self.insert_plan(TableId::EMPTY, id);
         let plan = &self.inserts.list[plan];
+        let table = self.tables.get_mut(plan.to);
         Spawner {
             entities: &mut self.entities,
-            table: self.tables.get_mut(plan.to),
+            first: table.len(),
+            table,
             sparse: &mut self.sparse,
             plan,
             tick,
@@ -442,6 +444,7 @@ impl Structure {
             fields: &plan.fields,
             position: 0,
             replaced: Positions::NONE,
+            enters_ticks: true,
         };
         // SAFETY: the bundle holds all its values. After this, its replaced
         // fields hold the old values and the others have been moved out of,
@@ -612,10 +615,13 @@ impl Structure {
     }
 }
 
-/// Spawns entities into one table.
+/// Spawns entities into one table. Their ticks are entered all at once when
+/// it is dropped.
 pub struct Spawner<'a> {
     entities: &'a mut Entities,
     table: &'a mut Table,
+    /// The first row spawned.
+    first: usize,
     sparse: &'a mut [Option<SparseSet>],
     plan: &'a InsertPlan,
     tick: Tick,
@@ -645,6 +651,7 @@ impl Spawner<'_> {
             fields: &self.plan.fields,
             position: 0,
             replaced: Positions::NONE,
+            enters_ticks: false,
         };
         // SAFETY: a table reached from the empty one has only columns that
         // the bundle fills. The bundle is not dropped, and as the entity is
@@ -658,6 +665,15 @@ impl Spawner<'_> {
             self.entities.tie(entity, Tie::Sparse);
         }
         entity
+    }
+}
+
+impl Drop for Spawner<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let guard = AbortOnUnwind::arm();
+        self.table.enter_new(self.first, self.tick);
+        guard.disarm();
     }
 }
 
@@ -732,11 +748,15 @@ struct Writer<'a> {
     fields: &'a [Field],
     position: usize,
     replaced: Positions,
+    /// Whether to enter the ticks of new values in the table, rather than
+    /// leave that to the caller.
+    enters_ticks: bool,
 }
 
 impl Visitor for Writer<'_> {
     #[inline]
     unsafe fn field<T: Component>(&mut self, value: *mut T) {
+        let mut enters_ticks = self.enters_ticks;
         let (table, column, row, is_new) = match self.fields[self.position] {
             Field::New(column) => (&mut *self.table, column, self.row, true),
             Field::Replace(column) => (&mut *self.table, column, self.row, false),
@@ -749,6 +769,7 @@ impl Visitor for Writer<'_> {
                 } else {
                     // SAFETY: the only column is written right below.
                     let row = unsafe { set.push(self.entity) };
+                    enters_ticks = true;
                     (set.table_mut(), 0, row, true)
                 }
             }
@@ -761,7 +782,9 @@ impl Visitor for Writer<'_> {
             let slot = column.ptr(row).cast::<T>();
             if is_new {
                 slot.copy_from_nonoverlapping(value, 1);
-                column.enter_new(row, self.tick);
+                if enters_ticks {
+                    column.enter_new(row..row + 1, self.tick);
+                }
             } else {
                 slot.swap(value);
                 column.set_changed(row, self.tick);

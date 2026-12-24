@@ -1,16 +1,19 @@
 use super::config::Label;
+use super::execute::Progress;
 use super::{ImplicitOrder, Node, Schedule};
 use crate::World;
 use crate::access::SystemAccess;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 /// What to run when: stages one after another, and within a stage each
 /// system as soon as those before it are done.
 pub struct Plan {
     pub stages: Vec<Stage>,
+    /// By node: how far it got in the current run.
+    pub progress: Box<[Progress]>,
     pub implicit: Vec<ImplicitOrder>,
 }
 
@@ -34,6 +37,8 @@ pub struct Step {
     pub followers: Vec<usize>,
     /// How many steps of this stage this one waits for.
     pub waits_for: usize,
+    /// How many of those are still to be done, while the stage runs.
+    pub waiting: AtomicUsize,
     /// The nodes this one was told to go after. If one of them failed, this
     /// one does not run.
     pub needs: Vec<usize>,
@@ -41,9 +46,6 @@ pub struct Step {
     pub gates: Vec<Arc<AtomicBool>>,
     /// The first of the lanes that belong to this system.
     pub first_lane: usize,
-    /// Position in the stage, which is also how many ticks after its start
-    /// the system runs.
-    pub offset: u64,
     /// Whether it has to run on the thread that runs the schedule.
     pub is_pinned: bool,
 }
@@ -129,15 +131,19 @@ impl Plan {
                 node,
                 followers: Vec::new(),
                 waits_for,
+                waiting: AtomicUsize::new(0),
                 needs: needs[at].iter().map(|&earlier| order[earlier]).collect(),
                 gates: gates_of(schedule, node).cloned().collect(),
                 first_lane: stage.lanes,
-                offset: offset as u64,
                 is_pinned: access(at).uses_non_send(),
             });
             stage.lanes += access(at).commands();
         }
-        Self { stages, implicit }
+        Self {
+            stages,
+            progress: nodes.iter().map(|_| Progress::default()).collect(),
+            implicit,
+        }
     }
 }
 

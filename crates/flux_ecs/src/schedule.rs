@@ -242,7 +242,7 @@ impl Schedule {
         non_send: &mut NonSendResources,
     ) -> Result<(), ScheduleError> {
         self.prepare(world);
-        let plan = self.plan.as_ref().expect("just prepared");
+        let plan = self.plan.as_mut().expect("just prepared");
         execute::run(&mut self.nodes, plan, world, non_send, self.single_threaded)
     }
 

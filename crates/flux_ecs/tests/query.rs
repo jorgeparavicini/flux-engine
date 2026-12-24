@@ -320,9 +320,12 @@ fn parallel_results_come_in_visiting_order() {
 fn shrinking_changes_nothing_but_memory() {
     let mut world = World::new();
     let entities = world.spawn_batch((0..100).map(|n| (A(n), S(n))));
-    world.despawn_batch(entities.iter().copied().skip(3));
+    for &entity in &entities[3..] {
+        world.despawn(entity);
+    }
     world.shrink_to_fit();
-    world.insert_batch([(entities[0], Tag), (entities[2], Tag)]);
+    world.insert(entities[0], Tag);
+    world.insert(entities[2], Tag);
     world.shrink_to_fit();
     world.spawn((A(100), S(100)));
     let mut state = world.query::<(&A, &S)>();

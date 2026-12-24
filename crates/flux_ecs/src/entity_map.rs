@@ -25,12 +25,20 @@ impl<T: Copy + Default> EntityMap<T> {
         }
     }
 
+    #[inline]
     pub fn get_mut(&mut self, index: usize) -> &mut T {
-        let page = index / PAGE;
+        if !matches!(self.pages.get(index / PAGE), Some(Some(_))) {
+            self.add_page(index / PAGE);
+        }
+        let page = self.pages[index / PAGE].as_mut();
+        &mut page.expect("just made sure")[index % PAGE]
+    }
+
+    #[cold]
+    fn add_page(&mut self, page: usize) {
         if page >= self.pages.len() {
             self.pages.resize_with(page + 1, || None);
         }
-        let page = self.pages[page].get_or_insert_with(|| Box::new([T::default(); PAGE]));
-        &mut page[index % PAGE]
+        self.pages[page] = Some(Box::new([T::default(); PAGE]));
     }
 }

@@ -874,7 +874,7 @@ fn conditions_are_asked_in_the_order_given() {
     let mut world = World::new();
     world.insert_resource(Log::default());
     schedule.run(&mut world).unwrap();
-    assert!(world.resource::<Log>().unwrap().0.is_empty());
+    assert_eq!(world.resource::<Log>().unwrap().0, [""; 0]);
     world.insert_resource(Counter(0));
     schedule.run(&mut world).unwrap();
     assert_eq!(world.resource::<Log>().unwrap().0, ["one"]);

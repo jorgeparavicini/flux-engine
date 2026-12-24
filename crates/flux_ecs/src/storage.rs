@@ -85,6 +85,11 @@ impl Tables {
     }
 
     #[inline]
+    pub const fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    #[inline]
     pub fn get(&self, id: TableId) -> &Table {
         &self.list[id.index()]
     }
