@@ -1,4 +1,4 @@
-error[E0277]: the trait bound `Hit: Signal` is not satisfied
+error[E0277]: `Hit` is not a signal
  --> tests/compile_fail/not_a_signal.rs:5:13
   |
 5 | fn react(_: On<Hit>) {}
@@ -9,6 +9,7 @@ help: the trait `Signal` is not implemented for `Hit`
   |
 3 | struct Hit;
   | ^^^^^^^^^^
+  = note: write `impl Signal for Hit {}`, or observe a component with `On<Add, C>`
 help: the following other types implement trait `Observable<C>`
  --> src/observer.rs
   |
