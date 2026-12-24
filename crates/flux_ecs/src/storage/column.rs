@@ -181,6 +181,21 @@ impl Column {
         }
     }
 
+    /// [`enter_new`](Self::enter_new) for several rows, the last ones.
+    pub fn enter_all_new(&mut self, rows: Range<usize>, now: Tick) {
+        if rows.is_empty() {
+            return;
+        }
+        // The first may share its block with older rows, whose newest ticks
+        // are now these.
+        self.blocks.truncate(rows.start / BLOCK_ROWS);
+        let blocks = rows.end.div_ceil(BLOCK_ROWS);
+        self.blocks.resize_with(blocks, || Ticks::added_at(now));
+        if let Some(ticks) = &mut self.rows {
+            ticks.resize_with(rows.end, || Ticks::added_at(now));
+        }
+    }
+
     /// Records that a value with `ticks` now occupies `row`.
     #[inline]
     fn enter(&mut self, row: usize, ticks: &Ticks) {

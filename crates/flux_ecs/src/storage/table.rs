@@ -4,7 +4,9 @@ use super::AbortOnUnwind;
 use super::column::Column;
 use crate::component::{ComponentId, Components};
 use crate::entity::Entity;
+use crate::tick::Tick;
 use std::alloc::Layout;
+use std::ops::Range;
 
 /// Marks a component that a table does not have.
 const NO_COLUMN: u16 = u16::MAX;
@@ -183,6 +185,31 @@ impl Table {
         self.reserve(1);
         self.entities.push(entity);
         self.len() - 1
+    }
+
+    /// The number of rows there is room for.
+    pub(crate) const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Makes the rows up to `end` part of the table, as added at `now`.
+    /// `name` appends an entity for each.
+    ///
+    /// # Safety
+    ///
+    /// Every column is initialised up to there, which is within capacity.
+    pub(crate) unsafe fn extend_to(
+        &mut self,
+        end: usize,
+        now: Tick,
+        name: impl FnOnce(Range<usize>, &mut Vec<Entity>),
+    ) {
+        let rows = self.len()..end;
+        name(rows.clone(), &mut self.entities);
+        assert!(self.len() == end, "every row has an entity");
+        for column in &mut self.columns {
+            column.enter_all_new(rows.clone(), now);
+        }
     }
 
     /// Takes `row` out by moving the last row into it, and returns the entity

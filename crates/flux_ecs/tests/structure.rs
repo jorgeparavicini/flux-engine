@@ -878,3 +878,48 @@ fn a_lent_resource_comes_back() {
     assert!(catch_unwind(scope).is_err());
     assert_eq!(world.remove_resource(), Some(Map(2)));
 }
+
+#[test]
+fn batches_of_any_size_fill_gaps_and_grow_tables() {
+    #[derive(Component)]
+    struct Number(u32);
+    #[derive(Component)]
+    struct Kept(#[expect(dead_code, reason = "counts itself")] Counted);
+    let alive = Arc::new(AtomicIsize::new(0));
+    let mut world = World::new();
+    let mut expected = Vec::new();
+    let sizes = if cfg!(miri) {
+        vec![1, 30, 300]
+    } else {
+        vec![1, 30, 300, 5000, 7]
+    };
+    for (round, size) in sizes.into_iter().enumerate() {
+        let numbers = (0..size).map(|n| n + 10_000 * u32::try_from(round).unwrap());
+        // An iterator that does not say how long it is makes the table grow
+        // halfway through.
+        let bundles = numbers.clone().filter(|_| true);
+        let entities =
+            world.spawn_batch(bundles.map(|n| (Number(n), Kept(Counted::new(&alive, false)))));
+        expected.extend(entities.into_iter().zip(numbers));
+        // Leaves gaps among the ids for the next round.
+        for (entity, _) in expected.extract_if(.., |(_, n)| n.is_multiple_of(3)) {
+            world.despawn(entity);
+        }
+    }
+    let mut all = world.query::<(Entity, &Number)>();
+    let mut found: Vec<_> = all
+        .on(&mut world)
+        .iter()
+        .map(|(entity, n)| (entity, n.0))
+        .collect();
+    found.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(found, expected);
+    for &(entity, n) in &expected {
+        assert_eq!(world.get::<Number>(entity).unwrap().0, n);
+    }
+    assert_eq!(
+        alive.load(Ordering::Relaxed),
+        isize::try_from(expected.len()).unwrap()
+    );
+}

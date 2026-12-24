@@ -17,6 +17,7 @@ use crate::requirement::Value;
 use crate::storage::{AbortOnUnwind, Column, SparseSet, Table, Tables};
 use crate::tick::Tick;
 use std::mem::ManuallyDrop;
+use std::ptr::NonNull;
 
 /// Every entity of a world and every component value.
 #[derive(Default)]
@@ -712,6 +713,111 @@ impl Spawner<'_> {
             self.entities.tie(entity, Tie::Sparse);
         }
         entity
+    }
+}
+
+impl Spawner<'_> {
+    /// Creates an entity from each bundle, as [`spawn`](Self::spawn) does.
+    pub fn spawn_all<B: Bundle>(&mut self, bundles: impl Iterator<Item = B>) -> Vec<Entity> {
+        self.reserve(bundles.size_hint().0);
+        if self.plan.has_sparse || !self.plan.defaults.is_empty() {
+            return bundles
+                .map(|bundle| self.spawn(self.complete(bundle)))
+                .collect();
+        }
+        let first = self.table.len();
+        let mut rows = NewRows {
+            entities: self.entities,
+            columns: Vec::new(),
+            end: first,
+            table: self.table,
+            plan: self.plan,
+            tick: self.tick,
+        };
+        rows.find_columns();
+        bundles.for_each(|bundle| rows.push(bundle));
+        drop(rows);
+        self.table.entities()[first..].to_vec()
+    }
+}
+
+/// Rows being written past the end of a table, by bundles that fill all of its
+/// columns and nothing else. They become entities together, when there is no
+/// more room or this is dropped.
+struct NewRows<'a> {
+    entities: &'a mut Entities,
+    table: &'a mut Table,
+    plan: &'a InsertPlan,
+    tick: Tick,
+    /// By bundle component: its column's first value.
+    columns: Vec<NonNull<u8>>,
+    /// The rows below this are written.
+    end: usize,
+}
+
+impl NewRows<'_> {
+    fn find_columns(&mut self) {
+        let fields = self.plan.fields.iter();
+        let columns = fields.map(|field| match field {
+            Field::New(column) => self.table.column(*column).base(),
+            Field::Replace(_) | Field::Sparse(_) => unreachable!("only new columns are filled"),
+        });
+        self.columns = columns.collect();
+    }
+
+    #[inline]
+    fn push<B: Bundle>(&mut self, bundle: B) {
+        /// Writes the values of a bundle to one row.
+        struct RowWriter<'a> {
+            columns: std::slice::Iter<'a, NonNull<u8>>,
+            row: usize,
+        }
+        impl Visitor for RowWriter<'_> {
+            #[inline]
+            unsafe fn field<T: Component>(&mut self, value: *mut T) {
+                let column = self.columns.next().expect("one per component");
+                // SAFETY: plans pair every field with the column of its
+                // component, which has room for the row. The caller vouches
+                // for `value`.
+                unsafe {
+                    let slot = column.cast::<T>().add(self.row);
+                    slot.as_ptr().copy_from_nonoverlapping(value, 1);
+                }
+            }
+        }
+
+        if self.end == self.table.capacity() {
+            self.finish();
+            self.table.reserve(1);
+            self.find_columns();
+        }
+        let mut bundle = ManuallyDrop::new(bundle);
+        let mut writer = RowWriter {
+            columns: self.columns.iter(),
+            row: self.end,
+        };
+        // SAFETY: the bundle is ours, and moved out of here.
+        unsafe { B::visit(&raw mut *bundle, &mut writer) };
+        self.end += 1;
+    }
+
+    fn finish(&mut self) {
+        let (entities, to) = (&mut *self.entities, self.plan.to);
+        let guard = AbortOnUnwind::arm();
+        // SAFETY: the bundles filled every column of the rows below `end`.
+        unsafe {
+            self.table.extend_to(self.end, self.tick, |rows, names| {
+                let rows = location_of(to, rows.start).row..location_of(to, rows.end).row;
+                entities.alloc_rows(to, rows, names);
+            });
+        }
+        guard.disarm();
+    }
+}
+
+impl Drop for NewRows<'_> {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 

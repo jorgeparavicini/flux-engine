@@ -113,12 +113,10 @@ impl World {
         let is_reactive = self.structure.bundles.info(id).is_reactive;
         let mut spawner = self.structure.spawner(id, self.tick);
         let bundles = bundles.into_iter();
-        spawner.reserve(bundles.size_hint().0);
         if !is_reactive {
-            return bundles
-                .map(|bundle| spawner.spawn(spawner.complete(bundle)))
-                .collect();
+            return spawner.spawn_all(bundles);
         }
+        spawner.reserve(bundles.size_hint().0);
         // Completed first: user code that panics halfway would leave entities
         // that nothing reacted to.
         #[expect(clippy::needless_collect, reason = "it changes when user code runs")]

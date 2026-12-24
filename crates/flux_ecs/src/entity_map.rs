@@ -34,6 +34,14 @@ impl<T: Copy + Default> EntityMap<T> {
         &mut page.expect("just made sure")[index % PAGE]
     }
 
+    /// All values of a page.
+    pub fn page_mut(&mut self, page: usize) -> &mut [T; PAGE] {
+        if !matches!(self.pages.get(page), Some(Some(_))) {
+            self.add_page(page);
+        }
+        self.pages[page].as_mut().expect("just made sure")
+    }
+
     #[cold]
     fn add_page(&mut self, page: usize) {
         if page >= self.pages.len() {

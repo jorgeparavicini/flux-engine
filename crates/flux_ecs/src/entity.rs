@@ -3,6 +3,7 @@
 use crate::entity_map::{EntityMap, PAGE};
 use std::fmt;
 use std::num::NonZeroU32;
+use std::ops::Range;
 
 /// A handle to one entity of one world.
 ///
@@ -211,13 +212,46 @@ impl Entities {
     /// Frees the slots of an unused page, and returns the first.
     #[cold]
     fn start_page(&mut self) -> u32 {
-        let page = self.free_pages.pop().unwrap_or_else(|| {
-            self.next_page += 1;
-            self.next_page - 1
-        });
+        let page = self.take_page();
         self.free
             .extend((1..PAGE).rev().map(|offset| index_in(page, offset)));
         index_in(page, 0)
+    }
+
+    fn take_page(&mut self) -> u32 {
+        self.free_pages.pop().unwrap_or_else(|| {
+            self.next_page += 1;
+            self.next_page - 1
+        })
+    }
+
+    /// Adds a new entity to `names` for each of `rows` in `table`: the same as
+    /// [`alloc_at`](Self::alloc_at) would yield, but faster for many.
+    pub fn alloc_rows(&mut self, table: TableId, mut rows: Range<u32>, names: &mut Vec<Entity>) {
+        while !rows.is_empty() {
+            if !self.free.is_empty() || rows.len() < PAGE {
+                let row = rows.start;
+                names.push(self.alloc_at(Location { table, row }));
+                rows.start += 1;
+                continue;
+            }
+            let page = self.take_page();
+            let slots = self.slots.page_mut(page as usize).iter_mut();
+            let first = index_in(page, 0);
+            names.extend(
+                slots
+                    .zip(first..)
+                    .zip(rows.by_ref())
+                    .map(|((slot, index), row)| {
+                        slot.state = State(Location { table, row });
+                        Entity {
+                            index,
+                            generation: slot.generation,
+                        }
+                    }),
+            );
+            self.alive += PAGE;
+        }
     }
 
     /// Records where a live entity's row is.
@@ -427,6 +461,29 @@ mod tests {
         assert_eq!(new.index(), old.index());
         assert!(entities.is_alive(new) && !entities.is_alive(old));
         assert_eq!(entities.location(old), None);
+    }
+
+    #[test]
+    fn many_at_once_are_the_same_as_one_by_one() {
+        let count = u32::try_from(3 * PAGE + 7).unwrap();
+        let (mut one, mut many) = (Entities::default(), Entities::default());
+        for entities in [&mut one, &mut many] {
+            let first: Vec<Entity> = (0..10).map(|_| entities.alloc()).collect();
+            first.into_iter().step_by(3).for_each(|entity| {
+                entities.free(entity);
+            });
+        }
+        let table = TableId(1);
+        let single: Vec<Entity> = (0..count)
+            .map(|row| one.alloc_at(Location { table, row }))
+            .collect();
+        let mut names = Vec::new();
+        many.alloc_rows(table, 0..count, &mut names);
+        assert_eq!(names, single);
+        assert_eq!(many.len(), one.len());
+        for (row, &entity) in (0..).zip(&names) {
+            assert_eq!(many.location(entity), Some(Location { table, row }));
+        }
     }
 
     #[test]
