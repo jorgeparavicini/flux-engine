@@ -19,11 +19,11 @@ note: required by a bound in `Query`
   | pub struct Query<'w, 's, D: QueryData, F: QueryFilter = ()> {
   |                                           ^^^^^^^^^^^ required by this bound in `Query`
 
-error[E0277]: `for<'a, 'b, 'c> fn(Query<'a, 'b, &'c Health, Changed<Health>>) {react}` is not a system
+error[E0277]: `for<'a, 'b, 'c> fn(Query<'a, 'b, &'c Health, Changed<Health>>) {react}` is not a system that returns `_`
  --> tests/compile_fail/changed_untracked.rs:9:39
   |
 9 |     flux_ecs::World::new().run_system(react).unwrap();
-  |                            ---------- ^^^^^ not a system
+  |                            ---------- ^^^^^ not such a system
   |                            |
   |                            required by a bound introduced by this call
   |

@@ -62,7 +62,12 @@ impl Plan {
         for &(first, condition) in &inherited {
             constraints[first].push(condition);
         }
-        let order = sort(schedule, &gates, &constraints);
+        let mut order = sort(schedule, &gates, &constraints);
+        // Nobody wants to know what the conditions of an empty set say.
+        order.retain(|&node| {
+            let answer = nodes[node].opens.as_ref();
+            answer.is_none_or(|answer| gates.iter().any(|gates| has(gates, answer)))
+        });
         let mut position = vec![0; nodes.len()];
         for (at, &node) in order.iter().enumerate() {
             position[node] = at;
@@ -333,11 +338,9 @@ fn gates(schedule: &Schedule, after: &mut [Vec<usize>]) -> Vec<Gates> {
             set_position: position(answer),
         })
     });
-    let conditions: Vec<Condition<'_>> = conditions.collect();
-    for unused in conditions.iter().filter(|unused| unused.guarded.is_empty()) {
-        // Nobody wants to know, so it is not asked.
-        gates[unused.node].push(Arc::default());
-    }
+    let conditions: Vec<Condition<'_>> = conditions
+        .filter(|condition| !condition.guarded.is_empty())
+        .collect();
     for outer in &conditions {
         for inner in conditions.iter().filter(|inner| inner.node != outer.node) {
             if outer.comes_before(inner) && !has(&gates[inner.node], outer.answer) {

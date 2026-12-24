@@ -123,8 +123,9 @@ impl Resources {
     /// Puts back what [`lend`](Self::lend) took out at `lent`, over anything
     /// that took its place meanwhile, and returns that.
     pub fn put_back<T: Resource>(&mut self, cell: Cell, lent: Tick, now: Tick) -> Option<Cell> {
-        // Someone may have looked for changes meanwhile, and found none.
-        if cell.ticks.changed() == lent {
+        // Whoever looked for changes meanwhile found no resource, and will not
+        // look that far back again.
+        if now > lent {
             cell.ticks.set_changed(now);
         }
         let id = self.register::<T>();

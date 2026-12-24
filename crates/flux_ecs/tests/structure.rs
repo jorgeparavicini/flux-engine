@@ -862,6 +862,34 @@ fn sources_go_before_their_targets_across_relations() {
 }
 
 #[test]
+fn a_dying_entity_lets_go_of_what_dies_before_it() {
+    #[derive(Component)]
+    #[component(relation, on_remove = target_is_alive)]
+    struct Likes(Entity);
+    fn target_is_alive(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
+        let target = world.get::<Likes>(entities[0]).unwrap().0;
+        assert!(world.is_alive(target));
+        world.resource_mut::<Partings>().unwrap().0 += 1;
+    }
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Partings(u32);
+
+    for reversed in [false, true] {
+        let mut world = World::new();
+        world.insert_resource(Partings::default());
+        let root = world.spawn(());
+        let mut pair = [(); 2].map(|()| world.spawn(ChildOf(root)));
+        if reversed {
+            pair.reverse();
+        }
+        world.insert(pair[0], Likes(pair[1]));
+        world.despawn(root);
+        assert!(world.is_empty());
+        assert_eq!(world.resource(), Some(&Partings(1)));
+    }
+}
+
+#[test]
 fn what_nobody_observes_any_more_costs_nothing() {
     #[derive(Component)]
     #[component(on_add = count)]

@@ -11,7 +11,7 @@ use crate::observer::{Cause, Signal, Trigger};
 use crate::reaction::Lifecycle;
 use crate::relation::OnTargetDespawn;
 use crate::structure::Positions;
-use crate::system::{Fallible, Host, IntoSystem, SystemError, SystemOutput, SystemRunner};
+use crate::system::{Host, IntoSystem, SystemError, SystemOutput, SystemRunner, fallible};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 /// How long a chain of commands, each caused by the previous one, may get
@@ -151,7 +151,7 @@ impl World {
                 "an observer needs exactly one `On` parameter to say what it reacts to"
             );
         }
-        let system = SystemRunner::new(Box::new(Fallible(system.into_system())), self);
+        let system = SystemRunner::new(Box::new(fallible(system.into_system())), self);
         let access = system.access();
         assert!(
             !access.is_exclusive() && !access.uses_non_send(),

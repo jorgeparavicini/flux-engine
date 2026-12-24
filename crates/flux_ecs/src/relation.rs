@@ -95,7 +95,7 @@ impl RelationKind {
 pub struct Links {
     sources: FastMap<Entity, Vec<Entity>>,
     by_source: EntityMap<Link>,
-    /// When any source last lost its target.
+    /// When any living source last lost its target.
     last_unlinked: Tick,
 }
 
@@ -105,7 +105,7 @@ struct Link {
     /// Its target, and its position among that target's sources. The target is
     /// recorded so that unlinking never asks the component.
     target: Option<(Entity, u32)>,
-    /// When it last lost a target.
+    /// When it lost its target, if it has none.
     unlinked: Tick,
 }
 
@@ -119,31 +119,46 @@ impl Links {
         self.last_unlinked
     }
 
-    /// When the entity lately in the place of `source` last lost its target.
+    /// When `source`, which is alive, lost its target; zero if it has one, or
+    /// never had.
     pub fn unlinked(&self, source: Entity) -> Tick {
         self.by_source.get(source.index()).unlinked
     }
 
-    pub fn link(&mut self, source: Entity, target: Entity, now: Tick) {
-        self.unlink(source, now);
+    pub fn link(&mut self, source: Entity, target: Entity) {
+        self.detach(source);
         // Before the source is listed, as it may run out of memory.
         let link = self.by_source.get_mut(source.index());
         let sources = self.sources.entry(target).or_default();
         let position = u32::try_from(sources.len()).expect("fewer sources than entities");
         sources.push(source);
-        link.target = Some((target, position));
+        *link = Link {
+            target: Some((target, position)),
+            unlinked: Tick::ZERO,
+        };
     }
 
-    /// Forgets `source`'s link, if it has one.
+    /// Records that `source` lost its target, if it had one.
     pub fn unlink(&mut self, source: Entity, now: Tick) {
+        if self.detach(source) {
+            self.by_source.get_mut(source.index()).unlinked = now;
+            self.last_unlinked = now;
+        }
+    }
+
+    /// Forgets `source`, which is dying.
+    pub fn forget(&mut self, source: Entity) {
+        if self.detach(source) || self.unlinked(source) != Tick::ZERO {
+            *self.by_source.get_mut(source.index()) = Link::default();
+        }
+    }
+
+    /// Takes `source` off its target's list. Returns false if it has none.
+    fn detach(&mut self, source: Entity) -> bool {
         let Some((target, position)) = self.by_source.get(source.index()).target else {
-            return;
+            return false;
         };
-        *self.by_source.get_mut(source.index()) = Link {
-            target: None,
-            unlinked: now,
-        };
-        self.last_unlinked = now.max(self.last_unlinked);
+        self.by_source.get_mut(source.index()).target = None;
         let sources = self.sources.get_mut(&target).expect("linked above");
         sources.swap_remove(position as usize);
         if let Some(moved) = sources.get(position as usize) {
@@ -151,5 +166,6 @@ impl Links {
         } else if sources.is_empty() {
             self.sources.remove(&target);
         }
+        true
     }
 }

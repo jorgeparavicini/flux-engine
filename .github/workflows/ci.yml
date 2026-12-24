@@ -115,7 +115,8 @@ jobs:
       - run: cargo miri test -p flux_ecs ${{ matrix.tests }}
         env:
           # The pool's threads outlive the tests, and its dependencies turn
-          # integers into pointers.
+          # integers into pointers. With one CPU, the default, it is not used.
           MIRIFLAGS: >-
             -Zmiri-ignore-leaks -Zmiri-permissive-provenance
-            -Zmiri-disable-isolation ${{ matrix.flags }}
+            -Zmiri-disable-isolation -Zmiri-num-cpus=4
+            ${{ matrix.flags }}

@@ -189,10 +189,16 @@ impl SystemAccess {
     /// For one parameter of this system, to be [merged](Self::merge) once it
     /// is known not to conflict.
     pub(crate) fn nested(&self) -> Self {
+        self.nested_in(self.system)
+    }
+
+    /// [`nested`](Self::nested), for a part of the system with a name of its
+    /// own.
+    pub(crate) fn nested_in(&self, part: &'static str) -> Self {
         Self {
             commands: self.commands,
             earlier_commands: self.commands,
-            ..Self::new(self.system)
+            ..Self::new(part)
         }
     }
 

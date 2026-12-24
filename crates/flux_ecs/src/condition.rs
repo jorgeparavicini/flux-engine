@@ -23,8 +23,9 @@ use crate::entity::Lane;
 use crate::event::EventReader;
 use crate::query::{Query, QueryFilter};
 use crate::resource::{Res, Resource};
-use crate::system::{BoxError, Host, IntoSystem, ParamError, System};
-use crate::tick::Run;
+use crate::system::{BoxError, Host, IntoSystem, ParamError, System, Then};
+use crate::tick::{Run, Tick};
+use std::any::type_name;
 use std::marker::PhantomData;
 
 /// The opposite of another condition. One that cannot be asked, for lack of its
@@ -45,8 +46,11 @@ pub const fn not<M, C: IntoSystem<M, bool>>(condition: C) -> impl IntoSystem<Of<
     Not(condition)
 }
 
-/// Whether one of two conditions holds. The second is only asked if the first
-/// says no, or cannot be asked.
+/// Whether one of two conditions holds.
+///
+/// Both are asked every time, so that neither falls behind on changes and events. One that cannot be asked, for
+/// lack of its [`Single`](crate::Single) entity, does not count; if the other
+/// says no, this cannot be asked either.
 ///
 /// For conditions that all have to hold, call
 /// [`run_if`](crate::IntoSystems::run_if) several times.
@@ -88,75 +92,112 @@ pub fn on_event<E: Send + Sync + 'static>(mut events: EventReader<'_, '_, E>) ->
 #[doc(hidden)]
 pub struct Of<M>(PhantomData<M>);
 
-/// See [`not`]; around a function, or the system made of it.
+/// See [`not`].
 struct Not<C>(C);
 
 impl<M, C: IntoSystem<M, bool>> IntoSystem<Of<M>, bool> for Not<C> {
     const OBSERVES: usize = C::OBSERVES;
-    type System = Not<C::System>;
+    type System = Then<C::System, fn(bool) -> Result<bool, BoxError>, bool>;
 
     fn into_system(self) -> Self::System {
-        Not(self.0.into_system())
+        Then::named(type_name::<Self>(), self.0.into_system(), |answer| {
+            Ok(!answer)
+        })
     }
 }
 
-// SAFETY: everything but the answer is the inner system's.
-unsafe impl<S: System<Out = bool>> System for Not<S> {
-    type Out = bool;
-
-    fn name(&self) -> &'static str {
-        self.0.name()
-    }
-
-    fn init(&mut self, world: &mut World, access: &mut SystemAccess) {
-        self.0.init(world, access);
-    }
-
-    unsafe fn run(
-        &mut self,
-        host: Host<'_>,
-        run: Run,
-        first_lane: Lane,
-        deferred: &mut [Deferred],
-    ) -> Result<bool, BoxError> {
-        // SAFETY: passed on from the caller.
-        Ok(!unsafe { self.0.run(host, run, first_lane, deferred) }?)
-    }
-}
-
-/// See [`or`]; around functions, or the systems made of them.
+/// See [`or`].
 struct Or<A, B>(A, B);
 
 impl<M, N, A: IntoSystem<M, bool>, B: IntoSystem<N, bool>> IntoSystem<Of<(M, N)>, bool>
     for Or<A, B>
 {
     const OBSERVES: usize = A::OBSERVES + B::OBSERVES;
-    type System = Or<A::System, B::System>;
+    type System = Either<A::System, B::System>;
 
     fn into_system(self) -> Self::System {
-        Or(self.0.into_system(), self.1.into_system())
+        Either {
+            name: type_name::<Self>(),
+            first: Asked::new(self.0.into_system()),
+            second: Asked::new(self.1.into_system()),
+        }
+    }
+}
+
+/// The system that [`or`] makes.
+struct Either<A, B> {
+    name: &'static str,
+    first: Asked<A>,
+    second: Asked<B>,
+}
+
+/// One of several conditions in a system. It keeps track of when it was last
+/// asked, as it may fail when others do not.
+struct Asked<S> {
+    condition: S,
+    last: Tick,
+}
+
+impl<S: System<Out = bool>> Asked<S> {
+    const fn new(condition: S) -> Self {
+        Self {
+            condition,
+            last: Tick::ZERO,
+        }
+    }
+
+    fn init(&mut self, world: &mut World, access: &mut SystemAccess) {
+        let mut own = access.nested_in(self.condition.name());
+        self.condition.init(world, &mut own);
+        assert!(
+            own.is_read_only(),
+            "run condition `{}` changes the world; conditions may only read",
+            self.condition.name()
+        );
+        access.merge(&own);
+        self.last = Tick::ZERO;
+    }
+
+    /// The answer; `None` if the condition cannot be asked.
+    ///
+    /// # Safety
+    ///
+    /// As for [`System::run`].
+    unsafe fn ask(
+        &mut self,
+        host: Host<'_>,
+        now: Tick,
+        first_lane: Lane,
+        deferred: &mut [Deferred],
+    ) -> Result<Result<bool, BoxError>, BoxError> {
+        let run = Run {
+            last: self.last,
+            this: now,
+        };
+        // SAFETY: passed on from the caller.
+        match unsafe { self.condition.run(host, run, first_lane, deferred) } {
+            Ok(answer) => {
+                self.last = now;
+                Ok(Ok(answer))
+            }
+            Err(error) if ParamError::is_benign(&error) => Ok(Err(error)),
+            Err(error) => Err(format!("`{}`: {error}", self.condition.name()).into()),
+        }
     }
 }
 
 // SAFETY: declares what both use. They run one after the other, and neither
 // changes anything.
-unsafe impl<A: System<Out = bool>, B: System<Out = bool>> System for Or<A, B> {
+unsafe impl<A: System<Out = bool>, B: System<Out = bool>> System for Either<A, B> {
     type Out = bool;
 
     fn name(&self) -> &'static str {
-        self.0.name()
+        self.name
     }
 
     fn init(&mut self, world: &mut World, access: &mut SystemAccess) {
-        self.0.init(world, access);
-        let mut second = access.nested();
-        self.1.init(world, &mut second);
-        access.merge(&second);
-        assert!(
-            access.is_read_only(),
-            "a condition combined with `{}` changes the world; conditions may only read",
-            self.0.name()
-        );
+        self.first.init(world, access);
+        self.second.init(world, access);
     }
 
     unsafe fn run(
@@ -167,12 +208,17 @@ unsafe impl<A: System<Out = bool>, B: System<Out = bool>> System for Or<A, B> {
         deferred: &mut [Deferred],
     ) -> Result<bool, BoxError> {
         // SAFETY: passed on from the caller.
-        match unsafe { self.0.run(host, run, first_lane, deferred) } {
-            Ok(true) => return Ok(true),
-            Err(error) if !ParamError::is_benign(&error) => return Err(error),
-            Ok(false) | Err(_) => {}
-        }
+        let first = unsafe { self.first.ask(host, run.this, first_lane, deferred) }?;
         // SAFETY: as above.
-        unsafe { self.1.run(host, run, first_lane, deferred) }
+        let second = unsafe { self.second.ask(host, run.this, first_lane, deferred) };
+        match (first, second) {
+            // Then it does not matter what is wrong with the other.
+            (Ok(true), _) => Ok(true),
+            (first, second) => match (first, second?) {
+                (_, Ok(true)) => Ok(true),
+                (Err(unasked), _) | (_, Err(unasked)) => Err(unasked),
+                (Ok(_), Ok(_)) => Ok(false),
+            },
+        }
     }
 }

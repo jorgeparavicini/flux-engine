@@ -103,7 +103,7 @@ impl World {
         let mut spawner = self.structure.spawner(id, self.tick);
         let entity = spawner.spawn(spawner.complete(bundle));
         if self.structure.bundles.info(id).is_reactive {
-            self.structure.link(entity, id, self.tick);
+            self.structure.link(entity, id);
             self.reacting(|world| world.arrived_new(id, &[entity]));
         }
         entity
@@ -131,7 +131,7 @@ impl World {
         let complete = complete.into_iter();
         let entities: Vec<Entity> = complete.map(|bundle| spawner.spawn(bundle)).collect();
         for &entity in &entities {
-            self.structure.link(entity, id, self.tick);
+            self.structure.link(entity, id);
         }
         if !entities.is_empty() {
             self.reacting(|world| world.arrived_new(id, &entities));
@@ -200,10 +200,10 @@ impl World {
                 }
             }
         }
+        // Even those of entities that are about to die, which would outlive
+        // their target otherwise.
         for (source, relation) in unlinked {
-            if !seen.contains(&source) {
-                self.remove_component(source, relation);
-            }
+            self.remove_component(source, relation);
         }
         for entity in doomed {
             self.despawn_one(entity);

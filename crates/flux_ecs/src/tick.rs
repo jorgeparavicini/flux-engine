@@ -106,6 +106,75 @@ impl<'w> Stamp<'w> {
     }
 }
 
+/// Shared access to a component, with what is known about its changes. Ask for
+/// it in a query in place of `&T`:
+///
+/// ```
+/// use flux_ecs::{Component, Query, Ref, World};
+///
+/// #[derive(Component)]
+/// #[component(tracked)]
+/// struct Health(u32);
+///
+/// fn draw_bars(healths: Query<Ref<Health>>) {
+///     for health in &healths {
+///         let color = if health.is_changed() { "red" } else { "green" };
+///         println!("{} in {color}", health.0);
+///     }
+/// }
+/// # let mut world = World::new();
+/// # world.spawn(Health(3));
+/// # world.run_system(draw_bars).unwrap();
+/// ```
+///
+/// Only for components that are [`Tracked`](crate::Tracked).
+pub struct Ref<'w, T> {
+    value: &'w T,
+    ticks: &'w Ticks,
+    run: Run,
+}
+
+impl<T> Copy for Ref<'_, T> {}
+
+impl<T> Clone for Ref<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'w, T> Ref<'w, T> {
+    pub(crate) const fn new(value: &'w T, ticks: &'w Ticks, run: Run) -> Self {
+        Self { value, ticks, run }
+    }
+
+    /// The value, for as long as the world is borrowed.
+    #[must_use]
+    pub const fn into_inner(self) -> &'w T {
+        self.value
+    }
+
+    /// Whether the entity received the component since this system last ran.
+    #[must_use]
+    pub fn is_added(&self) -> bool {
+        self.ticks.added() > self.run.last
+    }
+
+    /// Whether the component was added or written since this system last ran.
+    #[must_use]
+    pub fn is_changed(&self) -> bool {
+        self.ticks.changed() > self.run.last
+    }
+}
+
+impl<T> Deref for Ref<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        self.value
+    }
+}
+
 /// Mutable access that records a change only when it is used to write.
 ///
 /// Reading through it, or fetching it and doing nothing, changes nothing.

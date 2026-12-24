@@ -3,8 +3,8 @@
 use flux_ecs::{
     Added, BoxError, Changed, ChildOf, Commands, Component, Entity, EventReader, EventWriter,
     IntoSystems, Local, MaybeChanged, NonSend, NonSendMut, NonSendResources, ParamSet, Query,
-    QueryState, Res, ResMut, Resource, Schedule, Single, Sources, SystemParam, SystemSet, With,
-    Without, World, condition, propagate,
+    QueryState, Ref, Res, ResMut, Resource, Schedule, Single, Sources, SystemParam, SystemSet,
+    With, Without, World, condition, propagate,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
@@ -192,7 +192,9 @@ fn systems_that_do_not_conflict_run_at_the_same_time() {
     fn right(_: Query<&mut A, Without<Tag>>) {
         MEETING.wait();
     }
-    if thread::available_parallelism().is_ok_and(|threads| threads.get() > 1) {
+    let has_pool = thread::available_parallelism().is_ok_and(|threads| threads.get() > 1);
+    assert!(has_pool || !cfg!(miri), "run Miri with `-Zmiri-num-cpus=4`");
+    if has_pool {
         schedule((left, right)).run(&mut World::new()).unwrap();
     }
 }
@@ -1125,7 +1127,8 @@ fn a_panic_that_is_hidden_still_counts_as_a_failure() {
     });
     let mut world = World::new();
     world.insert_resource(Log::default());
-    schedule.run(&mut world).unwrap();
+    let error = schedule.run(&mut world).unwrap_err();
+    assert!(error.to_string().contains("panicked"), "{error}");
     assert_eq!(world.resource::<Log>().unwrap().0, ["two"]);
     assert_eq!(world.len(), 0);
 }
@@ -1215,4 +1218,105 @@ fn a_world_replaced_by_a_command_is_noticed() {
     });
     assert!(message.contains("replaced the world"), "{message}");
     assert_eq!(world.len(), 0, "nothing meant for the old one");
+}
+
+/// Neither falls behind because the other said yes, or could not be asked.
+#[test]
+fn both_halves_of_an_or_keep_up() {
+    fn is_hurt(player: Single<Ref<T>, With<Tag>>) -> bool {
+        player.is_changed()
+    }
+    let never = || condition::on_event::<u64>;
+    let mut schedule = schedule((
+        one.run_if(condition::or(
+            condition::on_event::<u8>,
+            condition::on_event::<u16>,
+        )),
+        two.run_if(condition::or(is_hurt, never())),
+        three.run_if(condition::not(condition::or(is_hurt, never()))),
+        four.run_if(condition::not(condition::or(never(), is_hurt))),
+    ));
+    let mut world = World::new();
+    let mut run = |world: &mut World| {
+        world.insert_resource(Log::default());
+        schedule.run(world).unwrap();
+        world.remove_resource::<Log>().unwrap().0
+    };
+    // Without a player nobody can tell, whichever way it is put.
+    assert_eq!(run(&mut world), [""; 0]);
+    world.send_event(1_u8);
+    world.send_event(1_u16);
+    assert_eq!(run(&mut world), ["one"]);
+    assert_eq!(run(&mut world), [""; 0], "both were read");
+    let player = world.spawn((T(1), Tag));
+    assert_eq!(
+        run(&mut world),
+        ["two"],
+        "new, although others were asked before"
+    );
+    assert_eq!(run(&mut world), ["three", "four"]);
+    world.get_mut::<T>(player).unwrap().0 = 2;
+    assert_eq!(run(&mut world), ["two"]);
+}
+
+#[test]
+fn a_combined_condition_says_which_part_failed() {
+    fn no() -> bool {
+        false
+    }
+    fn high_score(score: Res<Counter>) -> bool {
+        score.0 > 100
+    }
+    let mut schedule = schedule(one.run_if(condition::or(no, condition::not(high_score))));
+    let error = schedule.run(&mut World::new()).unwrap_err().to_string();
+    let (_, reason) = error.split_once(" failed: ").unwrap();
+    assert!(reason.contains("high_score"), "{error}");
+}
+
+#[test]
+fn conditions_of_an_empty_set_do_not_get_in_the_way() {
+    #[derive(Debug, PartialEq)]
+    struct Nobody;
+    impl SystemSet for Nobody {}
+    fn anything(_: &World) -> bool {
+        true
+    }
+    fn write(_: Query<&mut A>) {}
+    let mut schedule = schedule(write);
+    schedule.run_set_if(Nobody, anything);
+    let mut world = World::new();
+    assert_eq!(schedule.implicit_order(&mut world), []);
+    assert!(!schedule.describe(&mut world).contains("anything"));
+}
+
+#[test]
+fn losing_a_target_is_told_from_dying_and_from_getting_another() {
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Orphans(Vec<Entity>);
+    fn find(all: Query<Entity>, links: Sources<ChildOf>, mut orphans: ResMut<Orphans>) {
+        orphans.0 = all
+            .iter()
+            .filter(|&entity| links.lost_target(entity))
+            .collect();
+        assert!(orphans.0.is_empty() || links.any_lost_target());
+    }
+    let mut world = World::new();
+    world.insert_resource(Orphans::default());
+    let parent = world.spawn(());
+    let children = world.spawn_batch((0..3).map(|_| ChildOf(parent)));
+    let mut schedule = schedule(find);
+    schedule.run(&mut world).unwrap();
+    world.remove::<ChildOf>(children[0]);
+    world.insert(children[1], ChildOf(children[0]));
+    world.remove::<ChildOf>(children[2]);
+    world.despawn(children[2]);
+    let new = world.spawn(());
+    schedule.run(&mut world).unwrap();
+    assert_eq!(
+        world.resource::<Orphans>().unwrap().0,
+        [children[0]],
+        "not {new:?}"
+    );
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.resource(), Some(&Orphans::default()));
 }

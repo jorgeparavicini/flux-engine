@@ -57,7 +57,7 @@
 //! | look at whatever an entity has | [`World::components`] |
 //! | tell systems that something happened | [`EventWriter`], [`EventReader`]; call [`World::end_frame`] once per frame |
 //! | act at once when something happens | [`World::observe`] with [`On`], [`Signal`]; [`Hooks`] for a component's author |
-//! | process only what changed | [`Changed`], [`Added`], [`MaybeChanged`] |
+//! | process only what changed | [`Changed`], [`Added`], [`MaybeChanged`], [`Ref`] |
 //! | put entities in a hierarchy | [`ChildOf`], [`Sources`], [`propagate`]; [`Relation`] for other links |
 //! | order systems | [`before`](IntoSystems::before), [`after`](IntoSystems::after), [`chain`](IntoSystems::chain), [`SystemSet`] |
 //! | run systems only sometimes | [`run_if`](IntoSystems::run_if), [`condition`] |
@@ -145,7 +145,7 @@ pub use system::{
     BoxError, IntoSystem, Local, NonSend, NonSendMut, ParamSet, Single, Sources, SystemError,
     SystemParam,
 };
-pub use tick::Mut;
+pub use tick::{Mut, Ref};
 pub use world::{DeferredWorld, ObserverId, World};
 
 /// What the derives expand to; not for direct use.

@@ -1,10 +1,5 @@
 use super::{Bound, Node};
-use crate::World;
-use crate::access::SystemAccess;
-use crate::command::Deferred;
-use crate::entity::Lane;
-use crate::system::{BoxError, Fallible, Host, IntoSystem, ONLY_OBSERVERS, System, SystemOutput};
-use crate::tick::Run;
+use crate::system::{IntoSystem, ONLY_OBSERVERS, System, SystemOutput, Then, fallible};
 use std::any::{Any, TypeId, type_name};
 use std::fmt;
 use std::ops::Range;
@@ -239,45 +234,12 @@ where
         Systems {
             nodes: vec![Node {
                 labels: vec![Label::of_function::<F>()],
-                ..Node::new(Fallible(self.into_system()))
+                ..Node::new(fallible(self.into_system()))
             }],
             chained: Vec::new(),
             parts: vec![Range { start: 0, end: 1 }],
             conditions: Vec::new(),
         }
-    }
-}
-
-/// A run condition: a system that notes its answer for others to see.
-struct Gate<S> {
-    condition: S,
-    is_open: Arc<AtomicBool>,
-}
-
-// SAFETY: everything but the result is the inner system's.
-unsafe impl<S: System<Out = bool>> System for Gate<S> {
-    type Out = ();
-
-    fn name(&self) -> &'static str {
-        self.condition.name()
-    }
-
-    fn init(&mut self, world: &mut World, access: &mut SystemAccess) {
-        self.condition.init(world, access);
-    }
-
-    unsafe fn run(
-        &mut self,
-        host: Host<'_>,
-        run: Run,
-        first_lane: Lane,
-        deferred: &mut [Deferred],
-    ) -> Result<(), BoxError> {
-        // SAFETY: passed on from the caller.
-        let answer = unsafe { self.condition.run(host, run, first_lane, deferred) }?;
-        // Relaxed: whoever looks is ordered after this system.
-        self.is_open.store(answer, Ordering::Relaxed);
-        Ok(())
     }
 }
 
@@ -297,10 +259,12 @@ impl Node {
     pub fn gate<M, C: IntoSystem<M, bool>>(condition: C) -> (Self, Arc<AtomicBool>) {
         const { assert!(C::OBSERVES == 0, "{}", ONLY_OBSERVERS) };
         let is_open = Arc::new(AtomicBool::new(false));
-        let gate = Gate {
-            condition: condition.into_system(),
-            is_open: Arc::clone(&is_open),
-        };
+        let answer = Arc::clone(&is_open);
+        let gate = Then::new(condition.into_system(), move |says_yes| {
+            // Relaxed: whoever looks is ordered after this system.
+            answer.store(says_yes, Ordering::Relaxed);
+            Ok(())
+        });
         let node = Self {
             opens: Some(Arc::clone(&is_open)),
             ..Self::new(gate)

@@ -236,7 +236,8 @@ impl Schedule {
     /// schedule.run(&mut World::new()).unwrap();
     /// ```
     ///
-    /// A system that `around` does not run counts as skipped. It is called on
+    /// A system that `around` does not run counts as skipped, and one that
+    /// panics as failed, even if `around` catches that. It is called on
     /// the thread the system runs on.
     pub fn around(
         &mut self,

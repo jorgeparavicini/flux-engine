@@ -71,8 +71,8 @@ pub unsafe trait System: Send + Sync + 'static {
 /// assert_eq!(world.len(), 1);
 /// ```
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` is not a system",
-    label = "not a system",
+    message = "`{Self}` is not a system that returns `{Out}`",
+    label = "not such a system",
     note = "a system is a function whose arguments are all system parameters, such as `Query<..>`, `Res<..>`, `ResMut<..>`, `Commands`, `EventReader<..>` or `&mut World`"
 )]
 pub trait IntoSystem<Marker, Out>: 'static {
@@ -111,19 +111,49 @@ impl<E: Into<BoxError> + 'static> SystemOutput for Result<(), E> {
     }
 }
 
-/// Turns what a system returns into whether it failed.
-pub struct Fallible<S>(pub S);
+/// A system whose output goes through a function.
+pub struct Then<S, F, Out> {
+    name: &'static str,
+    system: S,
+    map: F,
+    _out: PhantomData<fn() -> Out>,
+}
 
-// SAFETY: everything but the result is the inner system's.
-unsafe impl<S: System<Out: SystemOutput>> System for Fallible<S> {
-    type Out = ();
+impl<S: System, F: FnMut(S::Out) -> Result<Out, BoxError>, Out> Then<S, F, Out> {
+    pub fn new(system: S, map: F) -> Self {
+        Self::named(system.name(), system, map)
+    }
+
+    pub const fn named(name: &'static str, system: S, map: F) -> Self {
+        Self {
+            name,
+            system,
+            map,
+            _out: PhantomData,
+        }
+    }
+}
+
+/// A system that fails if the given one returns an error.
+pub fn fallible(system: impl System<Out: SystemOutput>) -> impl System<Out = ()> {
+    Then::new(system, SystemOutput::into_result)
+}
+
+// SAFETY: everything but the output is the inner system's.
+unsafe impl<S, F, Out> System for Then<S, F, Out>
+where
+    S: System,
+    F: FnMut(S::Out) -> Result<Out, BoxError> + Send + Sync + 'static,
+    Out: 'static,
+{
+    type Out = Out;
 
     fn name(&self) -> &'static str {
-        self.0.name()
+        self.name
     }
 
     fn init(&mut self, world: &mut World, access: &mut SystemAccess) {
-        self.0.init(world, access);
+        self.system.init(world, access);
     }
 
     unsafe fn run(
@@ -132,9 +162,10 @@ unsafe impl<S: System<Out: SystemOutput>> System for Fallible<S> {
         run: Run,
         first_lane: Lane,
         deferred: &mut [Deferred],
-    ) -> Result<(), BoxError> {
+    ) -> Result<Out, BoxError> {
         // SAFETY: passed on from the caller.
-        unsafe { self.0.run(host, run, first_lane, deferred) }?.into_result()
+        let out = unsafe { self.system.run(host, run, first_lane, deferred) }?;
+        (self.map)(out)
     }
 }
 

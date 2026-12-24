@@ -497,7 +497,7 @@ impl Structure {
         if plan.has_sparse {
             self.entities.tie(entity, Tie::Sparse);
         }
-        self.link(entity, id, tick);
+        self.link(entity, id);
         received
     }
 
@@ -533,13 +533,13 @@ impl Structure {
 
     /// Brings the links of `entity` up to date with the relations in bundle
     /// `id`, which it just received.
-    pub(crate) fn link(&mut self, entity: Entity, id: BundleId, now: Tick) {
+    pub(crate) fn link(&mut self, entity: Entity, id: BundleId) {
         for position in 0..self.bundles.info(id).relations.len() {
             let relation = self.bundles.info(id).relations[position];
             let target = self.target_of(entity, relation).expect("just received");
             let index = self.relations.iter_mut().find(|index| index.id == relation);
             let links = &mut index.expect("registered as a relation").links;
-            links.link(entity, target, now);
+            links.link(entity, target);
             self.entities.tie(entity, Tie::Source);
             if self.entities.is_alive(target) {
                 self.entities.tie(target, Tie::Target);
@@ -649,7 +649,7 @@ impl Structure {
         let (location, ties) = self.entities.free(entity);
         if ties.has(Tie::Source) {
             for index in &mut self.relations {
-                index.links.unlink(entity, Tick::ZERO);
+                index.links.forget(entity);
             }
         }
         let Some(location) = location else {

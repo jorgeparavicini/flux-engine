@@ -477,16 +477,17 @@ impl<'w, R: Relation> Sources<'w, R> {
         self.links.sources(target)
     }
 
-    /// Whether `source` lost its `R`, or had it replaced, since this system
-    /// last ran. In rare cases it was not `source`, but a dead entity whose
-    /// place in storage it took over.
+    /// Whether `source`, which is alive, lost its `R` since this system last
+    /// ran, and has not got another. For entities whose `R` changed there is
+    /// [`Changed`](crate::Changed).
     #[must_use]
     pub fn lost_target(&self, source: Entity) -> bool {
         self.links.unlinked(source) > self.run.last
     }
 
-    /// Whether any entity lost its `R`, or had it replaced, since this system
-    /// last ran.
+    /// Whether there may be entities that [lost their
+    /// target](Self::lost_target). Those that died with their `R` do not
+    /// count.
     #[must_use]
     #[expect(
         clippy::missing_const_for_fn,

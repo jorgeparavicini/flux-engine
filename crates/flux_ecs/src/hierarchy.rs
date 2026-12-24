@@ -175,8 +175,9 @@ impl Marks {
         total: usize,
     ) {
         self.by_entity.clear();
-        self.everything = (own.count() + others.count()) * FEW > total;
-        if self.everything {
+        let news = own.count() + others.count();
+        self.everything = news * FEW > total;
+        if self.everything || news == 0 {
             return;
         }
         for entity in own.iter().chain(others) {

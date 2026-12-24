@@ -1,3 +1,4 @@
+use super::filter::TracksRows;
 use super::shape::Shape;
 use super::term::{Row, TableView, Term, Values};
 use crate::Entity;
@@ -5,12 +6,14 @@ use crate::access::QueryAccess;
 use crate::component::{Component, ComponentId, Storage, Untracked, Writes, WritesInPlace};
 use crate::storage::Table;
 use crate::structure::Structure;
+use crate::tick::Ref;
 use std::marker::PhantomData;
 use std::ops::Range;
 
 /// What a query fetches from each entity.
 ///
 /// - `&T` and `&mut T`: a component the entity must have;
+/// - [`Ref<T>`]: like `&T`, and knows whether it changed;
 /// - `Option<D>`: `D` if the entity has it;
 /// - [`Has<T>`]: whether it has `T`;
 /// - [`Entity`]: its handle;
@@ -149,6 +152,55 @@ unsafe impl<T: Component> Contiguous for &T {
         unsafe { std::slice::from_raw_parts(values.ptr(rows.start).as_ptr(), rows.len()) }
     }
 }
+
+// SAFETY: as for `&T`.
+unsafe impl<T: Component<Writes: TracksRows>> Term for Ref<'_, T> {
+    const SELECTS_ROWS: bool = <&T as Term>::SELECTS_ROWS;
+    type State = ComponentId;
+    type Plan = usize;
+    type Columns<'w> = Values<'w, T>;
+
+    fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
+        <&T>::init(structure, access)
+    }
+
+    fn plan(id: &ComponentId, table: &Table) -> Option<usize> {
+        <&T>::plan(id, table)
+    }
+
+    #[inline]
+    unsafe fn bind<'w>(id: &ComponentId, plan: usize, view: TableView<'w>) -> Values<'w, T> {
+        // SAFETY: passed on from the caller.
+        unsafe { <&T>::bind(id, plan, view) }
+    }
+
+    #[inline]
+    fn selects(values: &Values<'_, T>, row: Row) -> bool {
+        <&T>::selects(values, row)
+    }
+
+    fn sparse(id: &ComponentId, out: &mut Vec<ComponentId>) {
+        <&T>::sparse(id, out);
+    }
+}
+
+// SAFETY: fetches just `T`, for reading.
+unsafe impl<T: Component<Writes: TracksRows>> QueryData for Ref<'_, T> {
+    const SHAPE: &'static Shape = <&T as QueryData>::SHAPE;
+    type ReadOnly = Self;
+    type Item<'w> = Ref<'w, T>;
+
+    #[inline]
+    unsafe fn item<'w>(values: &Self::Columns<'w>, row: Row) -> Ref<'w, T> {
+        let row = values.row(row).expect("the row was selected");
+        // SAFETY: as for `&T`.
+        let value = unsafe { values.ptr(row).as_ref() };
+        Ref::new(value, values.column.ticks(row), values.run)
+    }
+}
+
+// SAFETY: only reads.
+unsafe impl<T: Component<Writes: TracksRows>> ReadOnlyQueryData for Ref<'_, T> {}
 
 // SAFETY: as for `&T`, with a write declared.
 unsafe impl<T: Component<Writes: WritesInPlace>> Term for &mut T {

@@ -5,6 +5,9 @@ use std::sync::LazyLock;
 #[derive(Component)]
 pub struct Selected;
 
+#[derive(Component)]
+pub struct Burning(pub f32);
+
 type Columns = (Vec<Transform>, Vec<Position>, Vec<Rotation>, Vec<Velocity>);
 
 /// Bulk creation wants columns, which are made in advance.
@@ -28,6 +31,10 @@ impl Engine for Flecs {
         world
             .component::<Selected>()
             .add_trait::<flecs::CanToggle>();
+        world
+            .component::<Burning>()
+            .add_trait::<flecs::Sparse>()
+            .add_trait::<flecs::DontFragment>();
         world
     }
 
@@ -108,6 +115,18 @@ impl Engine for Flecs {
     fn remove_each(world: &mut World, entities: &[Entity]) {
         for &entity in entities {
             world.entity_from_id(entity).remove(Stunned::id());
+        }
+    }
+
+    fn attach_each(world: &mut World, entities: &[Entity]) {
+        for &entity in entities {
+            world.entity_from_id(entity).set(Burning(1.0));
+        }
+    }
+
+    fn detach_each(world: &mut World, entities: &[Entity]) {
+        for &entity in entities {
+            world.entity_from_id(entity).remove(Burning::id());
         }
     }
 

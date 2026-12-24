@@ -201,6 +201,10 @@ impl Running<'_> {
         }));
         let mishap = match result {
             Ok(Some(Ok(()))) => return progress.set(Progress::DONE),
+            Ok(None) if progress.is(Progress::FAILED) => Mishap::Error(SystemError {
+                system: node_name,
+                source: "it panicked, which the function given to `around` kept quiet".into(),
+            }),
             Ok(None) => return,
             Ok(Some(Err(error))) if error.is_benign() => return progress.set(Progress::IDLE),
             Ok(Some(Err(error))) => Mishap::Error(error),

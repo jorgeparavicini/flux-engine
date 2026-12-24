@@ -3,7 +3,7 @@
 mod function;
 mod param;
 
-pub use function::{Fallible, IntoSystem, System, SystemOutput};
+pub use function::{IntoSystem, System, SystemOutput, Then, fallible};
 pub use param::{
     Local, NonSend, NonSendMut, ParamError, ParamSet, Single, Sources, SystemCx, SystemParam,
 };
