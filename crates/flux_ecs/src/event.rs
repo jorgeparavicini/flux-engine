@@ -161,12 +161,16 @@ unsafe impl<E: Send + Sync + 'static> SystemParam for EventReader<'_, '_, E> {
         let events = unsafe { cx.world.resources.get::<Events<E>>(state.events) };
         let (events, _) = events.ok_or_else(ParamError::missing::<Events<E>>)?;
         let (start, tick) = state.started;
-        if tick > cx.run.last {
+        // Within a run, a `ParamSet` may fetch the reader several times.
+        let is_first_fetch = tick != cx.run.this;
+        if is_first_fetch && tick > cx.run.last {
             state.next = start;
         }
         let missed = events.first.saturating_sub(state.next);
         state.next += missed;
-        state.started = (state.next, cx.run.this);
+        if is_first_fetch {
+            state.started = (state.next, cx.run.this);
+        }
         Ok(EventReader {
             events,
             next: &mut state.next,

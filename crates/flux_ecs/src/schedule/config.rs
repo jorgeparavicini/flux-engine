@@ -293,6 +293,8 @@ unsafe impl<S: System<Out = bool>> System for Gate<S> {
         first_lane: Lane,
         deferred: &mut [Deferred],
     ) -> Result<(), BoxError> {
+        // A condition that cannot be asked must not leave its last answer.
+        self.is_open.store(false, Ordering::Relaxed);
         // SAFETY: passed on from the caller.
         let answer = unsafe { self.condition.run(host, run, first_lane, deferred) }?;
         // Relaxed: whoever looks is ordered after this system.

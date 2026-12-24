@@ -2,8 +2,9 @@
 
 use flux_ecs::{
     Added, BoxError, Changed, ChildOf, Commands, Component, Entity, EventReader, EventWriter,
-    IntoSystems, Local, MaybeChanged, NonSend, NonSendMut, NonSendResources, Query, Res, ResMut,
-    Resource, Schedule, Single, Sources, SystemParam, SystemSet, With, Without, World, propagate,
+    IntoSystems, Local, MaybeChanged, NonSend, NonSendMut, NonSendResources, ParamSet, Query, Res,
+    ResMut, Resource, Schedule, Single, Sources, SystemParam, SystemSet, With, Without, World,
+    propagate,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
@@ -774,4 +775,39 @@ fn a_failed_reader_gets_its_events_again() {
     schedule.run(&mut world).unwrap_err();
     schedule.run(&mut world).unwrap();
     schedule.run(&mut world).unwrap();
+}
+
+#[test]
+fn a_condition_that_cannot_be_asked_says_no() {
+    fn is_low(player: Single<&A, With<Tag>>) -> bool {
+        player.0 == 0
+    }
+    fn beat(mut counter: ResMut<Counter>) {
+        counter.0 += 1;
+    }
+    let mut world = World::new();
+    world.insert_resource(Counter(0));
+    let player = world.spawn((A(0), Tag));
+    let mut schedule = schedule(beat.run_if(is_low));
+    schedule.run(&mut world).unwrap();
+    world.despawn(player);
+    schedule.run(&mut world).unwrap();
+    assert_eq!(world.resource(), Some(&Counter(1)));
+}
+
+#[test]
+fn a_reader_in_a_param_set_reads_every_event_once() {
+    fn relay(mut set: ParamSet<(EventReader<u8>, EventWriter<u8>)>, mut counter: ResMut<Counter>) {
+        while let Some(event) = { set.p0().read().next().copied() } {
+            counter.0 += 1;
+            if event > 0 {
+                set.p1().send(event - 1);
+            }
+        }
+    }
+    let mut world = World::new();
+    world.insert_resource(Counter(0));
+    world.send_event(3_u8);
+    schedule(relay).run(&mut world).unwrap();
+    assert_eq!(world.resource(), Some(&Counter(4)));
 }

@@ -81,7 +81,7 @@ impl World {
 
     /// Reacts to `entities` having received bundle `id`.
     pub(super) fn arrived(&mut self, id: BundleId, entities: &[Entity], replaced: Replaced) {
-        if !self.structure.bundles.info(id).is_reactive {
+        if entities.is_empty() || !self.structure.bundles.info(id).is_reactive {
             return;
         }
         for position in 0..self.structure.bundles.info(id).relations.len() {
