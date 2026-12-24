@@ -40,6 +40,34 @@ impl Column {
         }
     }
 
+    /// A column of a type without data, which only has ticks.
+    pub const fn without_values(layout: Layout) -> Self {
+        assert!(layout.size() == 0, "there would be values");
+        Self {
+            data: layout.dangling_ptr(),
+            item: layout,
+            drop: None,
+            blocks: Vec::new(),
+            rows: None,
+        }
+    }
+
+    pub const fn layout(&self) -> Layout {
+        self.item
+    }
+
+    /// Records in the block of `row`, if necessary a new one, that something
+    /// with `ticks` is there. Only for columns
+    /// [`without_values`](Self::without_values).
+    #[inline]
+    pub fn note(&mut self, row: usize, ticks: TicksRef<'_>) {
+        let block = row / BLOCK_ROWS;
+        if block >= self.blocks.len() {
+            self.blocks.resize_with(block + 1, Ticks::default);
+        }
+        self.blocks[block].merge(ticks);
+    }
+
     /// The memory that `rows` values take, or `None` if that is too much.
     pub fn layout_for(&self, rows: usize) -> Option<Layout> {
         self.item.repeat(rows).ok().map(|(layout, _)| layout)

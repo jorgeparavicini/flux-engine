@@ -69,6 +69,13 @@ impl Ticks {
         }
     }
 
+    pub fn copy_of(ticks: TicksRef<'_>) -> Self {
+        Self {
+            added: AtomicTick::new(ticks.added.get()),
+            changed: AtomicTick::new(ticks.changed.get()),
+        }
+    }
+
     pub const fn by_ref(&self) -> TicksRef<'_> {
         TicksRef {
             added: &self.added,

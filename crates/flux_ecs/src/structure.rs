@@ -8,14 +8,15 @@
 
 use crate::Entity;
 use crate::bundle::{Bundle, BundleId, BundleInfo, Bundles, Visitor};
-use crate::component::{Component, ComponentId, Components, Storage};
+use crate::component::{Component, ComponentId, Components, Home};
 use crate::entity::{Entities, Location, TableId, Tie, Ties};
 use crate::hash::FastMap;
 use crate::reaction::Lifecycle;
 use crate::relation::{Links, RelationKind};
 use crate::requirement::Value;
-use crate::storage::{AbortOnUnwind, Column, SparseSet, Table, Tables};
+use crate::storage::{AbortOnUnwind, Column, Flags, SparseSet, Table, Tables};
 use crate::tick::Tick;
+use std::alloc::Layout;
 use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::ptr::NonNull;
@@ -26,16 +27,28 @@ pub struct Structure {
     pub(crate) components: Components,
     pub(crate) entities: Entities,
     pub(crate) tables: Tables,
-    /// By component id; `None` for components kept in tables.
+    /// By component id; `None` for components kept elsewhere.
     sparse: Vec<Option<SparseSet>>,
     /// The components kept in sparse sets.
     sparse_ids: Vec<ComponentId>,
     /// Whether something reacts when one of those leaves.
     has_reacting_sparse: bool,
+    /// Whether something reacts when a flag leaves.
+    has_reacting_flags: bool,
+    /// Stands in for the column of a flag that nobody in a table has.
+    no_flags: NoFlags,
     relations: Vec<RelationIndex>,
     pub(crate) bundles: Bundles,
     inserts: Plans<InsertPlan>,
     removals: Plans<RemovePlan>,
+}
+
+struct NoFlags(Column);
+
+impl Default for NoFlags {
+    fn default() -> Self {
+        Self(Column::without_values(Layout::new::<()>()))
+    }
 }
 
 /// One plan per table and bundle, made when first needed.
@@ -94,7 +107,10 @@ struct InsertPlan {
     /// Required components the entity may lack, by position in the bundle's
     /// list, and where they go.
     defaults: Box<[(usize, Field)]>,
+    /// Whether anything goes to a sparse set.
     has_sparse: bool,
+    /// Whether all there is goes to new columns.
+    is_dense: bool,
 }
 
 /// Where a bundle component goes.
@@ -106,6 +122,8 @@ enum Field {
     Replace(usize),
     /// A sparse set, where only the entity itself tells if it had a value.
     Sparse(ComponentId),
+    /// A flag of the table, with the same reservation.
+    Flag(ComponentId),
 }
 
 /// What removing a bundle from an entity of some table takes.
@@ -226,7 +244,7 @@ impl Structure {
     fn prepare_new_storage(&mut self) {
         for id in self.components.ids().skip(self.sparse.len()) {
             let info = self.components.info(id);
-            let is_sparse = info.storage == Storage::Sparse;
+            let is_sparse = info.home == Home::Set;
             let set = is_sparse.then(|| SparseSet::new(Table::new([id].into(), &self.components)));
             // Running out of memory must not leave anything listed twice.
             self.sparse.reserve(1);
@@ -244,7 +262,7 @@ impl Structure {
                 });
             }
         }
-        self.update_reacting_sparse();
+        self.update_reacting();
     }
 
     pub(crate) fn shrink_to_fit(&mut self) {
@@ -258,7 +276,12 @@ impl Structure {
         self.sparse[id.index()].as_ref()
     }
 
-    /// The sparse components that `entity` has.
+    /// The column to use for a flag that nobody in a table has.
+    pub(crate) const fn no_flags(&self) -> &Column {
+        &self.no_flags.0
+    }
+
+    /// The components in sparse sets that `entity` has.
     pub(crate) fn sparse_of(&self, entity: Entity) -> impl Iterator<Item = ComponentId> {
         let has_any = self.entities.is_alive(entity) && self.entities.ties(entity).has(Tie::Sparse);
         let candidates = if has_any { &*self.sparse_ids } else { &[] };
@@ -279,6 +302,7 @@ impl Structure {
             || location.is_some_and(|at| {
                 let table = self.tables.get(at.table);
                 !table.reacting_to_leaving().is_empty()
+                    || (self.has_reacting_flags && !table.flags.is_empty())
             })
     }
 
@@ -296,13 +320,17 @@ impl Structure {
         info.reactions.set(lifecycle, yes || has_hook);
         self.bundles.update_reactions(&self.components);
         self.tables.update_reactions(&self.components);
-        self.update_reacting_sparse();
+        self.update_reacting();
     }
 
-    fn update_reacting_sparse(&mut self) {
-        let mut sparse = self.sparse_ids.iter();
-        self.has_reacting_sparse =
-            sparse.any(|&id| self.components.info(id).reactions.on_leaving());
+    fn update_reacting(&mut self) {
+        let reacts = |home| {
+            let infos = self.components.ids().map(|id| self.components.info(id));
+            let mut infos = infos.filter(|info| info.home == home);
+            infos.any(|info| info.reactions.on_leaving())
+        };
+        (self.has_reacting_sparse, self.has_reacting_flags) =
+            (reacts(Home::Set), reacts(Home::Flag));
     }
 
     #[must_use]
@@ -317,26 +345,34 @@ impl Structure {
         Some(&index.links)
     }
 
-    /// The table and row that hold `entity`'s value of component `id`.
+    /// The column and row that hold `entity`'s value of component `id`.
     #[inline]
     #[must_use]
-    pub(crate) fn find(&self, entity: Entity, id: ComponentId) -> Option<(&Table, usize, usize)> {
+    pub(crate) fn find(&self, entity: Entity, id: ComponentId) -> Option<(&Column, usize)> {
         let location = self.entities.location(entity)?;
-        if let Some(Some(set)) = self.sparse.get(id.index()) {
-            return Some((set.table(), 0, set.row(entity)?));
+        let (table, row) = (self.tables.get(location.table), location.row as usize);
+        if let Some(column) = table.column_index(id) {
+            return Some((table.column(column), row));
         }
-        let table = self.tables.get(location.table);
-        Some((table, table.column_index(id)?, location.row as usize))
+        if let Some(Some(set)) = self.sparse.get(id.index()) {
+            return Some((set.table().column(0), set.row(entity)?));
+        }
+        let flags = table.flags.get(id).filter(|flags| flags.has(row))?;
+        Some((flags.column(), row))
     }
 
     /// The components of a live entity.
     pub(crate) fn components_of(&self, entity: Entity) -> impl Iterator<Item = ComponentId> {
-        let table = self
-            .entities
-            .location(entity)
-            .map(|at| self.tables.get(at.table));
-        let in_table = table.map_or(&[][..], Table::components).iter().copied();
-        in_table.chain(self.sparse_of(entity))
+        let location = self.entities.location(entity);
+        let at = location.map(|at| (self.tables.get(at.table), at.row as usize));
+        let in_table = at.map_or(&[][..], |(table, _)| table.components());
+        let flags = at.into_iter().flat_map(|(table, row)| table.flags.of(row));
+        let flags = flags.map(Flags::id);
+        in_table
+            .iter()
+            .copied()
+            .chain(self.sparse_of(entity))
+            .chain(flags)
     }
 
     /// The position of the plan for inserting `bundle` into an entity of
@@ -349,18 +385,20 @@ impl Structure {
         let required = &self.bundles.info(bundle).required;
         let required = required.iter().map(|requirement| requirement.id);
         let all = || ids.iter().copied().chain(required.clone());
-        let is_sparse = |id: ComponentId| self.sparse[id.index()].is_some();
+        let home = |id: ComponentId| self.components.info(id).home;
         let mut target = self.tables.get(from).components().to_vec();
-        target.extend(all().filter(|&id| !is_sparse(id)));
+        target.extend(all().filter(|&id| home(id) == Home::Table));
         target.sort_unstable();
         target.dedup();
         let to = self.tables.get_or_create(&target, &self.components);
 
         let (before, after) = (self.tables.get(from), self.tables.get(to));
-        let field = |id| match after.column_index(id) {
-            None => Field::Sparse(id),
-            Some(column) if before.has(id) => Field::Replace(column),
-            Some(column) => Field::New(column),
+        let field = |id| match (home(id), after.column_index(id)) {
+            (Home::Set, _) => Field::Sparse(id),
+            (Home::Flag, _) => Field::Flag(id),
+            (Home::Table, Some(column)) if before.has(id) => Field::Replace(column),
+            (Home::Table, Some(column)) => Field::New(column),
+            (Home::Table, None) => unreachable!("it is among the target's components"),
         };
         let defaults = required.clone().map(field).enumerate();
         let plan = InsertPlan {
@@ -370,7 +408,8 @@ impl Structure {
             defaults: defaults
                 .filter(|(_, field)| !matches!(field, Field::Replace(_)))
                 .collect(),
-            has_sparse: all().any(is_sparse),
+            has_sparse: all().any(|id| home(id) == Home::Set),
+            is_dense: required.len() == 0 && all().all(|id| home(id) == Home::Table),
         };
         self.inserts.add(from, bundle, plan)
     }
@@ -427,11 +466,9 @@ impl Structure {
             let from = location.map_or(TableId::EMPTY, |location| location.table);
             let plan = self.insert_plan(from, id);
             let plan = &self.inserts.list[plan];
-            let sparse = &self.sparse;
             incoming.defaults =
                 make_defaults(plan, self.bundles.info(id), &self.components, |id| {
-                    let set = sparse[id.index()].as_ref();
-                    set.is_some_and(|set| set.row(entity).is_some())
+                    self.find(entity, id).is_some()
                 });
         }
         incoming
@@ -532,10 +569,10 @@ impl Structure {
     #[must_use]
     pub(crate) fn target_of(&self, entity: Entity, id: ComponentId) -> Option<Entity> {
         let kind = self.components.info(id).relation?;
-        let (table, column, row) = self.find(entity, id)?;
+        let (column, row) = self.find(entity, id)?;
         // SAFETY: the row exists and the column holds the relation `kind`
         // describes.
-        Some(unsafe { kind.target(table.column(column).ptr(row)) })
+        Some(unsafe { kind.target(column.ptr(row)) })
     }
 
     /// Brings the links of `entity` up to date with the relations in bundle
@@ -561,6 +598,11 @@ impl Structure {
             return;
         };
         let from = location.table;
+        let table = self.tables.get_mut(from);
+        for &id in &self.bundles.info(id).components {
+            // First, so that they are not taken along.
+            table.flags.clear(id, location.row as usize);
+        }
         let plan = self.remove_plan(from, id);
         let plan = &self.removals.list[plan];
         if plan.to != from {
@@ -617,15 +659,20 @@ impl Structure {
     ) -> Option<T> {
         let location = self.entities.location(entity)?;
         let plan = self.remove_plan(location.table, bundle);
-        let (table, column, row) = self.find(entity, id)?;
+        let (column, row) = self.find(entity, id)?;
         // Until the row is gone, the value exists twice.
         let guard = AbortOnUnwind::arm();
         // SAFETY: the row exists and the column holds `T`s. The value left
         // behind ends up past the last row, where nobody drops it.
-        let value = unsafe { table.column(column).ptr(row).cast::<T>().read() };
+        let value = unsafe { column.ptr(row).cast::<T>().read() };
         unlink(&mut self.relations, id, entity, now);
         if let Some(set) = &mut self.sparse[id.index()] {
             set.detach(entity);
+            guard.disarm();
+            return Some(value);
+        }
+        if Home::of::<T>() == Home::Flag {
+            self.tables.get_mut(location.table).flags.clear(id, row);
             guard.disarm();
             return Some(value);
         }
@@ -758,7 +805,7 @@ impl Spawner<'_> {
     /// Creates an entity from each bundle, as [`spawn`](Self::spawn) does.
     pub fn spawn_all<B: Bundle>(&mut self, bundles: impl Iterator<Item = B>) -> Vec<Entity> {
         self.reserve(bundles.size_hint().0);
-        if self.plan.has_sparse || !self.plan.defaults.is_empty() {
+        if !self.plan.is_dense {
             return bundles
                 .map(|bundle| self.spawn(self.complete(bundle)))
                 .collect();
@@ -798,7 +845,7 @@ impl NewRows<'_> {
         let fields = self.plan.fields.iter();
         let columns = fields.map(|field| match field {
             Field::New(column) => self.table.column(*column).base(),
-            Field::Replace(_) | Field::Sparse(_) => unreachable!("only new columns are filled"),
+            _ => unreachable!("only new columns are filled"),
         });
         self.columns = columns.collect();
     }
@@ -888,9 +935,9 @@ fn location_of(table: TableId, row: usize) -> Location {
 ///
 /// # Safety
 ///
-/// `from` is where a row of `source` is, `kept` pairs columns of the same component, and the caller
-/// initialises the remaining columns of the new row before anything else uses
-/// the table.
+/// `from` is where a row of `source` is, `kept` pairs columns of the same
+/// component, and the caller initialises the remaining columns of the new row
+/// before anything else uses the table.
 #[inline]
 unsafe fn move_row(
     entities: &mut Entities,
@@ -910,6 +957,9 @@ unsafe fn move_row(
         // SAFETY: the same component; the source row is detached below and
         // this value of it is never dropped.
         unsafe { target.column_mut(new_column).move_from(new_row, value, row) };
+    }
+    if !source.flags.is_empty() {
+        target.flags.copy_from(new_row, &source.flags, row);
     }
     // SAFETY: `row` exists.
     if let Some(moved) = unsafe { source.detach(row) } {
@@ -935,17 +985,17 @@ fn make_defaults(
     plan: &InsertPlan,
     info: &BundleInfo,
     components: &Components,
-    has_sparse: impl Fn(ComponentId) -> bool,
+    has: impl Fn(ComponentId) -> bool,
 ) -> Option<Vec<Missing>> {
     #[cold]
     fn make(
         plan: &InsertPlan,
         info: &BundleInfo,
         components: &Components,
-        has_sparse: impl Fn(ComponentId) -> bool,
+        has: impl Fn(ComponentId) -> bool,
     ) -> Vec<Missing> {
         let missing = plan.defaults.iter().filter(|(_, field)| match field {
-            Field::Sparse(id) => !has_sparse(*id),
+            Field::Sparse(id) | Field::Flag(id) => !has(*id),
             Field::New(_) | Field::Replace(_) => true,
         });
         missing
@@ -960,7 +1010,7 @@ fn make_defaults(
             .collect()
     }
 
-    (!plan.defaults.is_empty()).then(|| make(plan, info, components, has_sparse))
+    (!plan.defaults.is_empty()).then(|| make(plan, info, components, has))
 }
 
 /// Writes the values of a bundle into storage.
@@ -1002,6 +1052,7 @@ impl Writer<'_> {
                 };
                 (set.table_mut().column_mut(0), row, is_new)
             }
+            Field::Flag(_) => unreachable!("flags have no value to write"),
         }
     }
 
@@ -1017,6 +1068,11 @@ impl Writer<'_> {
         defaults
             .into_iter()
             .map(|missing| {
+                if let Field::Flag(id) = missing.field {
+                    let layout = missing.value.layout();
+                    self.table.flags.set(id, layout, self.row, tick);
+                    return info.required[missing.position].id;
+                }
                 // SAFETY: the value is written right below, and is of the type
                 // that the plan found the column for.
                 unsafe {
@@ -1038,6 +1094,16 @@ impl Visitor for Writer<'_> {
     #[inline(always)]
     unsafe fn field<T: Component>(&mut self, value: *mut T) {
         let (field, tick) = (self.fields[self.position], self.tick);
+        if let Field::Flag(id) = field {
+            // The value has neither data nor a destructor: it is moved by not
+            // looking at it again.
+            let layout = Layout::new::<T>();
+            if !self.table.flags.set(id, layout, self.row, tick) {
+                self.replaced.insert(self.position);
+            }
+            self.position += 1;
+            return;
+        }
         // SAFETY: plans pair every field with the column of its component, so
         // the slot is a `T`: uninitialised if new, initialised otherwise. The
         // caller vouches for `value`.

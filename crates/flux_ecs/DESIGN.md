@@ -24,7 +24,7 @@ Each uses only itself and those before it:
 |---|---|
 | ids and time | `entity`, `entity_map`, `hash`, `tick` |
 | types | `component`, `requirement`, `bundle`, `relation`, `reaction` |
-| storage | `storage`: columns, tables, sparse sets |
+| storage | `storage`: columns, tables, flags, sparse sets |
 | structure | `structure`: every change to what entities have |
 | world | `world`, `resource`, `event`, `command`, `query`, `access`, `system`, `observer` |
 | on top | `schedule`, `hierarchy`, `condition` |
@@ -45,10 +45,16 @@ of holes, and a hop per lookup. What they are otherwise good for needs only
 among threads by rows, independently of blocks.
 
 **Sparse sets for components that come and go.** `#[component(sparse)]` keeps a
-component out of the table, so adding or removing it moves nothing. A sparse
-marker is also how something is switched on and off; there is no enable bit. A
-query that needs a sparse component follows the smallest such set if that is
-cheaper than scanning the tables.
+component out of the table's columns, so adding or removing it moves nothing. A
+query that needs one follows the smallest such set if that is cheaper than
+scanning the tables.
+
+**Bits for markers.** A sparse component without data is not in a set but a bit
+per row, next to the table's columns. Queries test 64 rows at once, so it is as
+quick to filter by as to toggle: this is how to switch something on and off. The
+price is that the table's other components are not packed: a query for one marked
+entity in a thousand looks at a bit of each. A table has no bits for markers that
+none of its entities ever had.
 
 **Changes are planned once.** The table reached by inserting or removing a
 bundle, and the column copies that takes, are kept per table and bundle. That
@@ -87,8 +93,9 @@ neighbours. `#[component(tracked)]` adds ticks per entity, which `Added` and
 when it is written through. Using the exact filters on an untracked component
 does not compile, so neither ever surprises.
 
-Sparse components always have ticks per entity: neighbours in a sparse set may
-belong to different tables, which systems may write at the same time.
+Components in sparse sets always have ticks per entity: neighbours there may
+belong to different tables, which systems may write at the same time. A marker
+kept as bits has ticks per block, unless it is tracked, which puts it in a set.
 
 Moving between tables is no change. An entity takes its ticks along.
 
@@ -96,7 +103,7 @@ Moving between tables is no change. An entity takes its ticks along.
 
 A `Term`, something fetched or filtered by, resolves in steps, each as early as
 possible: `init` once, `plan` once per table (kept), `bind` once per visit of a
-table, and the rest per block or row. Iteration is a sequence of *spans*, runs
+table, and the rest per block, per 64 rows or per row. Iteration is a sequence of *spans*, runs
 of rows of one table; `iter`, `chunks_mut` and the parallel methods differ only
 in what they do with them.
 
@@ -193,5 +200,5 @@ misses no change.
 | stages | a system waiting for commands it does not need |
 | ids that do not depend on timing | commands inside `par_for_each`; use `par_filter_map` |
 | ties per entity, not a list of its sparse sets | despawning an entity with sparse components asks every sparse set |
-| sparse markers, not enable bits in tables, nor an archetype level above tables as in bevy | a marker is either quick to toggle (sparse) or quick to filter by (in tables), not both; `chunks_mut` on sparse ones |
+| markers as bits in tables, not an archetype level above them as in bevy | entities with the same markers lying side by side, and thus `chunks_mut` on them; a table with many different markers looks through a list of them |
 | entity slots in pages, so that threads can hand out ids in bulk | half a nanosecond per lookup |

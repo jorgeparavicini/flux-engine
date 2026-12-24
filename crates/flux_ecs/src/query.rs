@@ -394,7 +394,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     {
         const {
             assert!(
-                !D::SELECTS_ROWS && !F::SELECTS_ROWS,
+                !Columns::<D, F>::SELECTS_ROWS && !Columns::<D, F>::SELECTS_BITS,
                 "this query selects single entities, which have no slices"
             );
         }
@@ -462,6 +462,8 @@ impl<D: QueryData, F: QueryFilter> Copy for Columns<'_, D, F> {}
 impl<D: QueryData, F: QueryFilter> Columns<'_, D, F> {
     /// Whether single rows of a span may still be rejected.
     const SELECTS_ROWS: bool = D::SELECTS_ROWS || F::SELECTS_ROWS;
+    /// Whether rows of a span may be rejected 64 at a time.
+    const SELECTS_BITS: bool = D::SELECTS_BITS || F::SELECTS_BITS;
 
     #[inline]
     fn selects(&self, row: Row) -> bool {

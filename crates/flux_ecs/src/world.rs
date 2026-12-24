@@ -303,9 +303,9 @@ impl World {
     fn values(&self, entity: Entity) -> impl Iterator<Item = (&ComponentInfo, *const u8)> {
         let ids = self.structure.components_of(entity);
         ids.filter_map(move |id| {
-            let (table, column, row) = self.structure.find(entity, id)?;
+            let (column, row) = self.structure.find(entity, id)?;
             // SAFETY: the row exists.
-            let value = unsafe { table.column(column).ptr(row) };
+            let value = unsafe { column.ptr(row) };
             Some((self.structure.components.info(id), value.cast_const()))
         })
     }
@@ -409,10 +409,10 @@ impl World {
     #[must_use]
     pub fn get<T: Component>(&self, entity: Entity) -> Option<&T> {
         let id = self.structure.components.get::<T>()?;
-        let (table, column, row) = self.structure.find(entity, id)?;
+        let (column, row) = self.structure.find(entity, id)?;
         // SAFETY: the row exists, the column holds `T`s, and every writer
         // needs the world mutably.
-        Some(unsafe { &*table.column(column).ptr(row).cast::<T>() })
+        Some(unsafe { &*column.ptr(row).cast::<T>() })
     }
 
     /// Mutable access to `entity`'s `T`: a `&mut T`, or a [`Mut`] if `T` is
@@ -422,8 +422,7 @@ impl World {
         entity: Entity,
     ) -> Option<<T::Writes as WritesInPlace>::Mut<'_, T>> {
         let id = self.structure.components.get::<T>()?;
-        let (table, column, row) = self.structure.find(entity, id)?;
-        let column = table.column(column);
+        let (column, row) = self.structure.find(entity, id)?;
         if !<T::Writes as crate::component::Writes>::TRACKS_ROWS {
             column.set_changed(row, self.tick);
         }

@@ -2,6 +2,7 @@
 
 use super::AbortOnUnwind;
 use super::column::Column;
+use super::flags::FlagSet;
 use crate::component::{ComponentId, Components};
 use crate::entity::Entity;
 use crate::tick::Tick;
@@ -28,6 +29,8 @@ pub struct Table {
     /// The components that something reacts to when they leave.
     reacting_to_leaving: Box<[ComponentId]>,
     entities: Vec<Entity>,
+    /// Components without data that some of the entities have.
+    pub(crate) flags: FlagSet,
     /// Rows every column has room for.
     capacity: usize,
 }
@@ -64,6 +67,7 @@ impl Table {
             components,
             lookup: lookup.into(),
             entities: Vec::new(),
+            flags: FlagSet::default(),
             capacity: 0,
         };
         table.update_reactions(infos);
@@ -139,6 +143,7 @@ impl Table {
 
     /// Gives back the room for rows there are not.
     pub(crate) fn shrink_to_fit(&mut self) {
+        self.flags.shrink_to_fit();
         if self.len() < self.capacity {
             self.resize(self.len());
             self.entities.shrink_to_fit();
@@ -229,6 +234,7 @@ impl Table {
             // SAFETY: both rows exist.
             unsafe { column.swap_with_last(row, last) };
         }
+        self.flags.swap_remove(row, last);
         self.entities.swap_remove(row);
         (row != last).then(|| self.entities[row])
     }

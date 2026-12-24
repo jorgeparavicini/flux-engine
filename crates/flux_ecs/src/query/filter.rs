@@ -1,6 +1,6 @@
 use super::term::{Row, TableView, Term, Values};
 use crate::access::QueryAccess;
-use crate::component::{Component, ComponentId, Storage, Writes};
+use crate::component::{Component, ComponentId, Home, Storage, Writes};
 use crate::storage::Table;
 use crate::structure::Structure;
 use crate::tick::AtomicTick;
@@ -23,6 +23,7 @@ pub struct With<T>(PhantomData<fn() -> T>);
 // while systems run.
 unsafe impl<T: Component> Term for With<T> {
     const SELECTS_ROWS: bool = <&T as Term>::SELECTS_ROWS;
+    const SELECTS_BITS: bool = <&T as Term>::SELECTS_BITS;
     type State = ComponentId;
     type Plan = usize;
     type Columns<'w> = Values<'w, T>;
@@ -46,6 +47,11 @@ unsafe impl<T: Component> Term for With<T> {
     }
 
     #[inline]
+    fn bits(values: &Values<'_, T>, word: usize) -> u64 {
+        values.bits(word)
+    }
+
+    #[inline]
     fn selects(values: &Values<'_, T>, row: Row) -> bool {
         <&T>::selects(values, row)
     }
@@ -63,9 +69,10 @@ pub struct Without<T>(PhantomData<fn() -> T>);
 // SAFETY: as for `With`.
 unsafe impl<T: Component> Term for Without<T> {
     const SELECTS_ROWS: bool = <&T as Term>::SELECTS_ROWS;
+    const SELECTS_BITS: bool = <&T as Term>::SELECTS_BITS;
     type State = ComponentId;
     type Plan = ();
-    /// Set for sparse components.
+    /// Set for components that are not kept in tables.
     type Columns<'w> = Option<Values<'w, T>>;
 
     fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
@@ -86,6 +93,14 @@ unsafe impl<T: Component> Term for Without<T> {
             Storage::Table => None,
             // SAFETY: 0 is the plan of every sparse component.
             Storage::Sparse => Some(unsafe { Values::bind(id, 0, view) }),
+        }
+    }
+
+    #[inline]
+    fn bits(values: &Option<Values<'_, T>>, word: usize) -> u64 {
+        match (Home::of::<T>(), values) {
+            (Home::Flag, Some(values)) => !values.bits(word),
+            _ => !0,
         }
     }
 
@@ -128,7 +143,8 @@ macro_rules! tick_filter {
         // SAFETY: declares a read of `T`, and reads its ticks.
         unsafe impl<T: Component<Writes: $bound>> Term for $name<T> {
             const SELECTS_ROWS: bool = $precise || <&T as Term>::SELECTS_ROWS;
-            const SELECTS_BLOCKS: bool = matches!(T::STORAGE, Storage::Table);
+            const SELECTS_BITS: bool = <&T as Term>::SELECTS_BITS;
+            const SELECTS_BLOCKS: bool = !matches!(Home::of::<T>(), Home::Set);
             type State = ComponentId;
             type Plan = usize;
             type Columns<'w> = TickColumn<'w, T>;
@@ -158,8 +174,15 @@ macro_rules! tick_filter {
             #[inline]
             fn selects_block(ticks: &TickColumn<'_, T>, block: usize) -> bool {
                 let values = &ticks.values;
-                T::STORAGE == Storage::Sparse
-                    || values.column.blocks()[block].$tick.get() > values.run.last
+                // A flag may have no ticks where nobody has it.
+                let ticks = values.column.blocks().get(block);
+                Home::of::<T>() == Home::Set
+                    || ticks.is_some_and(|ticks| ticks.$tick.get() > values.run.last)
+            }
+
+            #[inline]
+            fn bits(ticks: &TickColumn<'_, T>, word: usize) -> u64 {
+                ticks.values.bits(word)
             }
 
             #[inline]
@@ -167,8 +190,8 @@ macro_rules! tick_filter {
                 let Some(row) = ticks.values.row(row) else {
                     return false;
                 };
-                // Sparse components have ticks per row whether tracked or not.
-                let is_precise = $precise || T::STORAGE == Storage::Sparse;
+                // Sparse sets have ticks per row whether tracked or not.
+                let is_precise = $precise || Home::of::<T>() == Home::Set;
                 !is_precise || ticks.rows[row].get() > ticks.values.run.last
             }
 
@@ -296,6 +319,7 @@ macro_rules! or_filter {
         // query as a whole. An element without a plan is never consulted.
         unsafe impl<$($t: EntityFilter),*> Term for Or<($($t,)*)> {
             const SELECTS_ROWS: bool = false $(|| $t::SELECTS_ROWS)*;
+            const SELECTS_BITS: bool = false $(|| $t::SELECTS_BITS)*;
             const SELECTS_BLOCKS: bool = false $(|| $t::SELECTS_BLOCKS)*;
             type State = ($($t::State,)*);
             type Plan = ($(Option<$t::Plan>,)*);
@@ -326,6 +350,11 @@ macro_rules! or_filter {
             #[inline]
             fn selects_block(columns: &Self::Columns<'_>, block: usize) -> bool {
                 false $(|| columns.$i.is_some_and(|columns| $t::selects_block(&columns, block)))*
+            }
+
+            #[inline]
+            fn bits(columns: &Self::Columns<'_>, word: usize) -> u64 {
+                0 $(| columns.$i.map_or(0, |columns| $t::bits(&columns, word)))*
             }
 
             #[inline]

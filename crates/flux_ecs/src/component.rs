@@ -72,10 +72,34 @@ pub trait Component: Send + Sync + Sized + 'static {
 pub enum Storage {
     /// Next to the entity's other components: the fastest to iterate.
     Table,
-    /// In a set of its own, so adding and removing it moves nothing else.
-    /// For components that come and go, and markers that switch things on
-    /// and off.
+    /// Apart from the entity's other components, so adding and removing it moves
+    /// nothing else. For components that come and go, and markers that switch
+    /// things on and off. A marker without data takes a bit, and is as quick to
+    /// filter by as it is to toggle, unless it is [`Tracked`].
     Sparse,
+}
+
+/// How a component is kept to do what its author asked for with [`Storage`].
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Home {
+    /// In a column of the entity's table.
+    Table,
+    /// In a sparse set.
+    Set,
+    /// As a bit next to the entity's row.
+    Flag,
+}
+
+impl Home {
+    pub const fn of<T: Component>() -> Self {
+        let has_data =
+            size_of::<T>() > 0 || std::mem::needs_drop::<T>() || <T::Writes as Writes>::TRACKS_ROWS;
+        match T::STORAGE {
+            Storage::Table => Self::Table,
+            Storage::Sparse if has_data => Self::Set,
+            Storage::Sparse => Self::Flag,
+        }
+    }
 }
 
 /// A way of writing a component; see [`Component::Writes`].
@@ -161,7 +185,7 @@ pub struct ComponentInfo {
     pub as_any: fn(*const u8) -> *const dyn Any,
     /// See [`Component::debug`]. Takes a pointer to a value.
     pub debug: unsafe fn(*const u8) -> Option<*const dyn fmt::Debug>,
-    pub storage: Storage,
+    pub home: Home,
     pub track_rows: bool,
     pub hooks: Hooks,
     /// When something reacts: a hook, or an observer.
@@ -200,11 +224,11 @@ impl Components {
             drop: std::mem::needs_drop::<T>().then_some(drop_values::<T> as _),
             as_any: |value| value.cast::<T>() as *const dyn Any,
             debug: debug::<T>,
-            storage: T::STORAGE,
+            home: Home::of::<T>(),
             // Entities of different tables sit side by side in a sparse set, so
             // systems that filter by table may write neighbours at the same
             // time. Shared ticks would let them overwrite each other's.
-            track_rows: <T::Writes as Writes>::TRACKS_ROWS || T::STORAGE == Storage::Sparse,
+            track_rows: <T::Writes as Writes>::TRACKS_ROWS || Home::of::<T>() == Home::Set,
             hooks: T::HOOKS,
             reactions: Reactions::of(&T::HOOKS),
             relation,

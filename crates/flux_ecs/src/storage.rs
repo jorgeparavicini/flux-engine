@@ -2,10 +2,12 @@
 //! or queries; [`structure`](crate::structure) is its only writer.
 
 mod column;
+mod flags;
 mod sparse;
 mod table;
 
 pub use column::{BLOCK_ROWS, Column};
+pub use flags::{Flags, WORD_ROWS, is_set};
 pub use sparse::SparseSet;
 pub use table::Table;
 

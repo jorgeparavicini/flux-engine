@@ -2,7 +2,7 @@ use super::term::Driver;
 use super::{Columns, Query, QueryData, QueryError, QueryFilter, ReadOnlyQueryData, Row, Term};
 use crate::Entity;
 use crate::entity::TableId;
-use crate::storage::{BLOCK_ROWS, SparseSet};
+use crate::storage::{BLOCK_ROWS, SparseSet, WORD_ROWS};
 use std::hint::cold_path;
 use std::iter::FusedIterator;
 use std::ops::Range;
@@ -110,7 +110,7 @@ impl<'w> Trail<'w> {
             }
             let index = at.row as usize;
             let columns = columns.as_ref().expect("bound above");
-            if !columns.next_blocks(index, index + 1).is_empty() {
+            if columns.may_select(index) {
                 return Some((index, Driver::new(self.set, row)));
             }
         }
@@ -203,7 +203,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
                 return Some(row..row + 1);
             }
         };
-        if !Columns::<D, F>::SELECTS_ROWS {
+        if !Columns::<D, F>::SELECTS_ROWS && !Columns::<D, F>::SELECTS_BITS {
             columns.touch(rows.clone());
         }
         self.columns = Some(columns);
@@ -213,7 +213,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Spans<'w, 's, D, F> {
     /// How many rows are still to come, if that can be told without looking at
     /// them.
     fn remaining(&self) -> Option<usize> {
-        if Columns::<D, F>::SELECTS_ROWS || D::SELECTS_BLOCKS || F::SELECTS_BLOCKS {
+        let is_picky = Columns::<D, F>::SELECTS_ROWS || Columns::<D, F>::SELECTS_BITS;
+        if is_picky || D::SELECTS_BLOCKS || F::SELECTS_BLOCKS {
             return None;
         }
         let tables = &self.query.world.structure.tables;
@@ -287,6 +288,35 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
         start.max(first * BLOCK_ROWS)..end.min((last + 1) * BLOCK_ROWS)
     }
 
+    /// Whether a row is rejected neither with its block nor with its word.
+    #[inline]
+    fn may_select(&self, row: usize) -> bool {
+        let bits = D::bits(&self.data, row / WORD_ROWS) & F::bits(&self.filter, row / WORD_ROWS);
+        !self.next_blocks(row, row + 1).is_empty() && bits & (1 << (row % WORD_ROWS)) != 0
+    }
+
+    /// Takes the next up to 64 rows off a span. Returns the first and, lowest
+    /// bit first, which of them are not rejected; `None` if none are left.
+    #[inline]
+    fn next_bits(&self, rows: &mut Range<usize>) -> Option<(usize, u64)> {
+        while rows.start < rows.end {
+            let word = rows.start / WORD_ROWS;
+            let first = word * WORD_ROWS;
+            let end = rows.end.min(first + WORD_ROWS);
+            let in_span = (!0 << (rows.start - first)) & (!0 >> (first + WORD_ROWS - end));
+            rows.start = end;
+            let bits = in_span & D::bits(&self.data, word) & F::bits(&self.filter, word);
+            if bits != 0 {
+                if !Self::SELECTS_ROWS {
+                    // They share a block, so one stands for all.
+                    self.touch(first..first + 1);
+                }
+                return Some((first, bits));
+            }
+        }
+        None
+    }
+
     /// The item at `row` of a span, unless the row is rejected.
     ///
     /// # Safety
@@ -314,7 +344,7 @@ impl<'w, D: QueryData, F: QueryFilter> Columns<'w, D, F> {
     /// the item does not alias others.
     #[inline]
     pub unsafe fn get(&self, entity: Entity, index: usize) -> Result<D::Item<'w>, QueryError> {
-        if self.next_blocks(index, index + 1).is_empty() {
+        if !self.may_select(index) {
             return Err(QueryError::NoMatch(entity));
         }
         if !Self::SELECTS_ROWS {
@@ -359,11 +389,37 @@ pub struct QueryIter<'w, 's, D: QueryData, F: QueryFilter = ()> {
     spans: Spans<'w, 's, D, F>,
     /// What is left of the current span.
     rows: Range<usize>,
+    /// If rows are looked at 64 at a time: the first of those that are, and
+    /// which of them are still to be visited.
+    bits: (usize, u64),
 }
 
 impl<'w, 's, D: QueryData, F: QueryFilter> From<Spans<'w, 's, D, F>> for QueryIter<'w, 's, D, F> {
     fn from(spans: Spans<'w, 's, D, F>) -> Self {
-        Self { spans, rows: 0..0 }
+        Self {
+            spans,
+            rows: 0..0,
+            bits: (0, 0),
+        }
+    }
+}
+
+impl<D: QueryData, F: QueryFilter> QueryIter<'_, '_, D, F> {
+    /// The next row of the current span that is not rejected along with those
+    /// around it.
+    #[expect(clippy::inline_always, reason = "as for `next`")]
+    #[inline(always)]
+    fn next_row(&mut self) -> Option<usize> {
+        if !Columns::<D, F>::SELECTS_BITS {
+            return self.rows.next();
+        }
+        if self.bits.1 == 0 {
+            self.bits = self.spans.columns.as_ref()?.next_bits(&mut self.rows)?;
+        }
+        let (first, bits) = &mut self.bits;
+        let row = *first + bits.trailing_zeros() as usize;
+        *bits &= *bits - 1;
+        Some(row)
     }
 }
 
@@ -377,9 +433,9 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            for row in self.rows.by_ref() {
+            while let Some(row) = self.next_row() {
                 // SAFETY: there are only rows once there are columns, which
-                // they are a span of, and the range yields each once.
+                // they are a span of, and each is yielded once.
                 let item = unsafe {
                     let columns = self.spans.columns.unwrap_unchecked();
                     columns.visit_at(row, self.spans.driver)
@@ -426,17 +482,35 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
             }
             return state;
         }
-        let mut current = Some(self.rows);
-        while let Some(rows) = current {
-            if let Some(columns) = self.spans.columns {
+        while let Some(row) = self.next_row() {
+            // SAFETY: as in `next`.
+            let item = unsafe { self.spans.columns.unwrap_unchecked().visit_at(row, None) };
+            if let Some(item) = item {
+                state = visit(state, item);
+            }
+        }
+        while let Some(mut rows) = self.spans.next() {
+            let Some(columns) = self.spans.columns else {
+                break;
+            };
+            // SAFETY: as in `next`.
+            let item = |row| unsafe { columns.visit_at(row, None) };
+            if Columns::<D, F>::SELECTS_BITS {
+                while let Some((first, mut bits)) = columns.next_bits(&mut rows) {
+                    while bits != 0 {
+                        if let Some(item) = item(first + bits.trailing_zeros() as usize) {
+                            state = visit(state, item);
+                        }
+                        bits &= bits - 1;
+                    }
+                }
+            } else {
                 for row in rows {
-                    // SAFETY: as in `next`.
-                    if let Some(item) = unsafe { columns.visit_at(row, None) } {
+                    if let Some(item) = item(row) {
                         state = visit(state, item);
                     }
                 }
             }
-            current = self.spans.next();
         }
         state
     }
@@ -449,6 +523,7 @@ impl<D: ReadOnlyQueryData, F: QueryFilter> Clone for QueryIter<'_, '_, D, F> {
         Self {
             spans: self.spans.clone(),
             rows: self.rows.clone(),
+            bits: self.bits,
         }
     }
 }

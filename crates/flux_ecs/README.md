@@ -90,8 +90,9 @@ that shows how the pieces fit together.
   There are no sync points to place.
 - **A failing system cancels what was told to go after it**, not the frame. When
   it runs again it misses no change, nor any event that is still there.
-- **Two kinds of storage.** Tables for speed; `#[component(sparse)]` for what
-  comes and goes.
+- **Storage to suit.** Tables for speed; `#[component(sparse)]` for what comes
+  and goes. Sparse markers are single bits: toggling one moves nothing, and
+  queries test 64 entities at once.
 - **Change detection you can choose.** `#[component(tracked)]` is exact per
   entity; everything else is tracked per 256 rows for next to nothing.
 - **Required components.** `#[component(requires(Velocity, Health = Health(100)))]`

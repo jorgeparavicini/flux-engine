@@ -105,6 +105,8 @@ impl Query<'_> {
             unsafe impl ::flux_ecs::__private::Term for #name {
                 const SELECTS_ROWS: bool =
                     <#fields as ::flux_ecs::__private::Term>::SELECTS_ROWS;
+                const SELECTS_BITS: bool =
+                    <#fields as ::flux_ecs::__private::Term>::SELECTS_BITS;
                 const SELECTS_BLOCKS: bool =
                     <#fields as ::flux_ecs::__private::Term>::SELECTS_BLOCKS;
                 type State = <#fields as ::flux_ecs::__private::Term>::State;
@@ -138,6 +140,11 @@ impl Query<'_> {
                 #[inline]
                 fn selects_block(columns: &Self::Columns<'_>, block: usize) -> bool {
                     <#fields as ::flux_ecs::__private::Term>::selects_block(columns, block)
+                }
+
+                #[inline]
+                fn bits(columns: &Self::Columns<'_>, word: usize) -> u64 {
+                    <#fields as ::flux_ecs::__private::Term>::bits(columns, word)
                 }
 
                 #[inline]

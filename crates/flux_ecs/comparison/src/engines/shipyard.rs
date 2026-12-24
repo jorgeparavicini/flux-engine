@@ -1,5 +1,5 @@
 use crate::{Data, Engine, Position, Stunned, Velocity, body, integrate_row};
-use shipyard::{EntityId, Get, IntoIter, View, ViewMut, World};
+use shipyard::{EntitiesView, EntityId, Get, IntoIter, Remove, View, ViewMut, World};
 
 #[derive(shipyard::Component)]
 pub struct Selected;
@@ -75,27 +75,35 @@ impl Engine for Shipyard {
     }
 
     fn add_each(world: &mut World, entities: &[EntityId]) {
-        for &entity in entities {
-            world.add_component(entity, (Stunned(1.0),));
-        }
+        world.run(|all: EntitiesView, mut components: ViewMut<Stunned>| {
+            for &entity in entities {
+                all.add_component(entity, &mut components, Stunned(1.0));
+            }
+        });
     }
 
     fn remove_each(world: &mut World, entities: &[EntityId]) {
-        for &entity in entities {
-            world.remove::<(Stunned,)>(entity);
-        }
+        world.run(|mut components: ViewMut<Stunned>| {
+            for &entity in entities {
+                components.remove(entity);
+            }
+        });
     }
 
     fn select(world: &mut World, entities: &[EntityId]) {
-        for &entity in entities {
-            world.add_component(entity, (Selected,));
-        }
+        world.run(|all: EntitiesView, mut components: ViewMut<Selected>| {
+            for &entity in entities {
+                all.add_component(entity, &mut components, Selected);
+            }
+        });
     }
 
     fn deselect(world: &mut World, entities: &[EntityId]) {
-        for &entity in entities {
-            world.remove::<(Selected,)>(entity);
-        }
+        world.run(|mut components: ViewMut<Selected>| {
+            for &entity in entities {
+                components.remove(entity);
+            }
+        });
     }
 
     fn selected(_world: &mut World) {}

@@ -3,7 +3,7 @@ use super::shape::Shape;
 use super::term::{Row, TableView, Term, Values};
 use crate::Entity;
 use crate::access::QueryAccess;
-use crate::component::{Component, ComponentId, Storage, Untracked, Writes, WritesInPlace};
+use crate::component::{Component, ComponentId, Home, Storage, Untracked, Writes, WritesInPlace};
 use crate::storage::Table;
 use crate::structure::Structure;
 use crate::tick::Ref;
@@ -93,7 +93,8 @@ fn init_component<T: Component>(
 // SAFETY: declares a read of `T`, and only reads it. For sparse components,
 // `selects` rejects the entities without one.
 unsafe impl<T: Component> Term for &T {
-    const SELECTS_ROWS: bool = matches!(T::STORAGE, Storage::Sparse);
+    const SELECTS_ROWS: bool = matches!(Home::of::<T>(), Home::Set);
+    const SELECTS_BITS: bool = matches!(Home::of::<T>(), Home::Flag);
     type State = ComponentId;
     type Plan = usize;
     type Columns<'w> = Values<'w, T>;
@@ -113,12 +114,17 @@ unsafe impl<T: Component> Term for &T {
     }
 
     #[inline]
+    fn bits(values: &Values<'_, T>, word: usize) -> u64 {
+        values.bits(word)
+    }
+
+    #[inline]
     fn selects(values: &Values<'_, T>, row: Row) -> bool {
         values.row(row).is_some()
     }
 
     fn sparse(&id: &ComponentId, out: &mut Vec<ComponentId>) {
-        if T::STORAGE == Storage::Sparse {
+        if Home::of::<T>() == Home::Set {
             out.push(id);
         }
     }
@@ -156,6 +162,7 @@ unsafe impl<T: Component> Contiguous for &T {
 // SAFETY: as for `&T`.
 unsafe impl<T: Component<Writes: TracksRows>> Term for Ref<'_, T> {
     const SELECTS_ROWS: bool = <&T as Term>::SELECTS_ROWS;
+    const SELECTS_BITS: bool = <&T as Term>::SELECTS_BITS;
     type State = ComponentId;
     type Plan = usize;
     type Columns<'w> = Values<'w, T>;
@@ -172,6 +179,11 @@ unsafe impl<T: Component<Writes: TracksRows>> Term for Ref<'_, T> {
     unsafe fn bind<'w>(id: &ComponentId, plan: usize, view: TableView<'w>) -> Values<'w, T> {
         // SAFETY: passed on from the caller.
         unsafe { <&T>::bind(id, plan, view) }
+    }
+
+    #[inline]
+    fn bits(values: &Values<'_, T>, word: usize) -> u64 {
+        values.bits(word)
     }
 
     #[inline]
@@ -205,6 +217,7 @@ unsafe impl<T: Component<Writes: TracksRows>> ReadOnlyQueryData for Ref<'_, T> {
 // SAFETY: as for `&T`, with a write declared.
 unsafe impl<T: Component<Writes: WritesInPlace>> Term for &mut T {
     const SELECTS_ROWS: bool = <&T as Term>::SELECTS_ROWS;
+    const SELECTS_BITS: bool = <&T as Term>::SELECTS_BITS;
     type State = ComponentId;
     type Plan = usize;
     type Columns<'w> = Values<'w, T>;
@@ -221,6 +234,11 @@ unsafe impl<T: Component<Writes: WritesInPlace>> Term for &mut T {
     unsafe fn bind<'w>(id: &ComponentId, plan: usize, view: TableView<'w>) -> Values<'w, T> {
         // SAFETY: passed on from the caller.
         unsafe { <&T>::bind(id, plan, view) }
+    }
+
+    #[inline]
+    fn bits(values: &Values<'_, T>, word: usize) -> u64 {
+        values.bits(word)
     }
 
     #[inline]
@@ -249,7 +267,7 @@ unsafe impl<T: Component<Writes: WritesInPlace>> QueryData for &mut T {
     #[inline]
     unsafe fn item<'w>(values: &Self::Columns<'w>, row: Row) -> Self::Item<'w> {
         let row = values.row(row).expect("the row was selected");
-        if !T::Writes::TRACKS_ROWS && T::STORAGE == Storage::Sparse {
+        if !T::Writes::TRACKS_ROWS && Home::of::<T>() != Home::Table {
             values.column.set_changed(row, values.run.this);
         }
         // SAFETY: the row exists; the declared write and the caller exclude
@@ -458,6 +476,7 @@ macro_rules! tuple_term {
         #[allow(unused_variables, clippy::unused_unit, reason = "the empty tuple")]
         unsafe impl<$($t: Term),*> Term for ($($t,)*) {
             const SELECTS_ROWS: bool = false $(|| $t::SELECTS_ROWS)*;
+            const SELECTS_BITS: bool = false $(|| $t::SELECTS_BITS)*;
             const SELECTS_BLOCKS: bool = false $(|| $t::SELECTS_BLOCKS)*;
             type State = ($($t::State,)*);
             type Plan = ($($t::Plan,)*);
@@ -484,6 +503,11 @@ macro_rules! tuple_term {
             #[inline]
             fn selects_block(columns: &Self::Columns<'_>, block: usize) -> bool {
                 true $(&& $t::selects_block(&columns.$i, block))*
+            }
+
+            #[inline]
+            fn bits(columns: &Self::Columns<'_>, word: usize) -> u64 {
+                !0 $(& $t::bits(&columns.$i, word))*
             }
 
             #[inline]
