@@ -1,7 +1,7 @@
 //! One component's values for the rows of a table, type-erased.
 
 use super::history::{History, Place};
-use crate::component::{ComponentInfo, Home};
+use crate::component::ComponentInfo;
 use std::alloc::{Layout, handle_alloc_error};
 use std::ptr::NonNull;
 
@@ -28,8 +28,7 @@ impl Column {
             data: info.layout.dangling_ptr(),
             item: info.layout,
             drop: info.drop,
-            // Neighbours in a sparse set have nothing in common.
-            history: History::new(info.home != Home::Set, info.track_rows),
+            history: History::new(info.home.keeps_blocks(), info.track_rows),
         }
     }
 

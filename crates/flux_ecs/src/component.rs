@@ -100,6 +100,19 @@ impl Home {
             Storage::Sparse => Self::Flag,
         }
     }
+
+    /// Whether changes are recorded by block, as neighbours are visited
+    /// together. In a sparse set they have nothing in common, and may even be
+    /// written by different systems at the same time.
+    pub const fn keeps_blocks(self) -> bool {
+        !matches!(self, Self::Set)
+    }
+
+    /// Whether changes are recorded by row, given whether the component is
+    /// tracked.
+    pub const fn keeps_rows(self, is_tracked: bool) -> bool {
+        is_tracked || !self.keeps_blocks()
+    }
 }
 
 /// A way of writing a component; see [`Component::Writes`].
@@ -225,10 +238,7 @@ impl Components {
             as_any: |value| value.cast::<T>() as *const dyn Any,
             debug: debug::<T>,
             home: Home::of::<T>(),
-            // Entities of different tables sit side by side in a sparse set, so
-            // systems that filter by table may write neighbours at the same
-            // time. Shared ticks would let them overwrite each other's.
-            track_rows: <T::Writes as Writes>::TRACKS_ROWS || Home::of::<T>() == Home::Set,
+            track_rows: Home::of::<T>().keeps_rows(<T::Writes as Writes>::TRACKS_ROWS),
             hooks: T::HOOKS,
             reactions: Reactions::of(&T::HOOKS),
             relation,

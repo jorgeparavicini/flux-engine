@@ -68,9 +68,10 @@ const FEW: usize = 8;
 /// either component are left alone. Values are only written if they differ, so
 /// `Changed<Global>` finds just what moved. Nothing is computed unless
 /// something about the entity or above it changed, so what stands still costs
-/// next to nothing, and entities that are [`Disabled`](crate::Disabled) are
-/// kept up to date all the same; make `Own` [`Tracked`] to have this work for single
+/// next to nothing; make `Own` [`Tracked`] to have this work for single
 /// entities rather than blocks of them.
+///
+/// Entities that are [`Disabled`](crate::Disabled) are kept up to date, too.
 ///
 /// ```
 /// use flux_ecs::{ChildOf, Component, Schedule, World, propagate};
@@ -146,11 +147,14 @@ where
             child: &child,
             marks: &marks,
         };
-        rayon_core::in_place_scope(|scope| {
+        if rayon_core::current_num_threads() == 1 {
             // SAFETY: an entity has one parent, so starting from entities
             // without any, each entity below is reached exactly once.
-            unsafe { tree.descend(below, scope) };
-        });
+            unsafe { tree.descend(below, None) };
+        } else {
+            // SAFETY: as above.
+            rayon_core::in_place_scope(|scope| unsafe { tree.descend(below, Some(scope)) });
+        }
     }
 }
 
@@ -234,38 +238,46 @@ where
     G: Component<Writes = Tracked> + Clone + PartialEq,
     F: Fn(&G, &L) -> G + Send + Sync,
 {
-    /// Brings everything on the stack, and below that, up to date. Whenever
-    /// there is a lot to do, half of it is left to whoever has time, so this
-    /// does not nest however deep the hierarchy is.
+    /// Brings everything on the stack, and below that, up to date. In a scope,
+    /// whenever there is a lot to do, half of it is left to whoever has time, so
+    /// this does not nest however deep the hierarchy is.
     ///
     /// # Safety
     ///
     /// No other thread reaches the same entities, and none is reached twice.
-    unsafe fn descend<'scope>(&'scope self, mut stack: Vec<Below<'w, G>>, scope: &Scope<'scope>)
-    where
+    unsafe fn descend<'scope>(
+        &'scope self,
+        mut stack: Vec<Below<'w, G>>,
+        scope: Option<&Scope<'scope>>,
+    ) where
         'w: 'scope,
     {
-        let leave_to_others = |half: Vec<Below<'w, G>>| {
+        let leave_to_others = |scope: &Scope<'scope>, half: Vec<Below<'w, G>>| {
             // SAFETY: different entries, and different siblings, have disjoint
             // descendants.
-            scope.spawn(move |scope| unsafe { self.descend(half, scope) });
+            scope.spawn(move |scope| unsafe { self.descend(half, Some(scope)) });
         };
         while let Some(mut below) = stack.pop() {
-            while below.siblings.len() > SPLIT {
+            while let Some(scope) = scope
+                && below.siblings.len() > SPLIT
+            {
                 let (left, right) = below.siblings.split_at(below.siblings.len() / 2);
-                leave_to_others(vec![Below {
+                let right = Below {
                     siblings: right,
                     parent: below.parent.clone(),
                     ..below
-                }]);
+                };
+                leave_to_others(scope, vec![right]);
                 below.siblings = left;
             }
             for &entity in below.siblings {
                 // SAFETY: guaranteed by the caller.
                 stack.extend(unsafe { self.visit(entity, &below) });
             }
-            if stack.len() > SPLIT {
-                leave_to_others(stack.split_off(stack.len() / 2));
+            if let Some(scope) = scope
+                && stack.len() > SPLIT
+            {
+                leave_to_others(scope, stack.split_off(stack.len() / 2));
             }
         }
     }

@@ -414,14 +414,14 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 4 } else { 400 }))]
     #[test]
     fn schedules_keep_their_promises(plan in plan()) {
-        let run = |single_threaded| {
+        let run = |plan: &Plan, single_threaded| {
             let mut world = World::new();
             let reports = Reports::new(Mutex::new(Notes::new(false)));
             let mut schedule = Schedule::new();
             schedule.single_threaded(single_threaded);
             schedule.run_set_if(Group, || true);
             for n in 0..SYSTEMS {
-                add(&mut schedule, n, &plan, &reports);
+                add(&mut schedule, n, plan, &reports);
             }
             [false, true].map(|is_second_run| {
                 world.insert_resource(Cell::<0>(Vec::new()));
@@ -438,10 +438,15 @@ proptest! {
                 (reports.lock().unwrap().reports.clone(), left)
             })
         };
-        let on_pool = run(false);
+        let on_pool = run(&plan, false);
         for (plan, (reports, left)) in [plan.clone(), plan.second()].iter().zip(&on_pool) {
             check(plan, reports, &left.iter().map(|(_, by)| *by).collect());
         }
-        prop_assert_eq!(on_pool, run(true), "threads make a difference");
+        prop_assert_eq!(&on_pool, &run(&plan, true), "threads make a difference");
+        if plan.order.is_empty() {
+            // The condition of the group has nothing to go after.
+            let without = Plan { group: vec![false; SYSTEMS], ..plan };
+            prop_assert_eq!(on_pool, run(&without, true), "a condition makes a difference");
+        }
     }
 }

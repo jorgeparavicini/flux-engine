@@ -7,7 +7,7 @@
 //! back to the caller, in the [`Incoming`] that brought the new ones.
 
 use crate::Entity;
-use crate::bundle::{Bundle, BundleId, BundleInfo, Bundles, Visitor};
+use crate::bundle::{Bundle, BundleId, BundleInfo, BundleOf, Bundles, Visitor};
 use crate::component::{Component, ComponentId, Components, Home};
 use crate::entity::{Entities, Location, TableId, Ties};
 use crate::hash::RecentMap;
@@ -16,6 +16,7 @@ use crate::relation::{Links, RelationKind};
 use crate::requirement::Value;
 use crate::storage::{AbortOnUnwind, Column, Flags, Place, SparseSet, Table, Tables};
 use crate::tick::Tick;
+use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::ptr::NonNull;
@@ -196,11 +197,13 @@ pub struct Insertion<B: Bundle> {
     ties: Ties,
 }
 
-impl<B: Bundle> Insertion<B> {
-    /// See [`Incoming::held`].
-    pub const fn held(&self) -> Positions {
-        self.incoming.held()
-    }
+/// What came of an [`Insertion`]. The values that were replaced are dropped with
+/// it.
+pub struct Inserted<B: Bundle> {
+    /// Holds what the bundle replaced.
+    pub replaced: Incoming<B>,
+    /// What the entity got in addition because the bundle requires it.
+    pub required: Vec<ComponentId>,
 }
 
 impl Structure {
@@ -217,13 +220,13 @@ impl Structure {
     ///
     /// If `B` contains a component twice, or too many.
     #[inline]
-    pub(crate) fn register_bundle<B: Bundle>(&mut self) -> BundleId {
+    pub(crate) fn register_bundle<B: Bundle>(&mut self) -> BundleOf<B> {
         let known = self.bundles.get::<B>();
         known.unwrap_or_else(|| self.register_new_bundle::<B>())
     }
 
     #[cold]
-    fn register_new_bundle<B: Bundle>(&mut self) -> BundleId {
+    fn register_new_bundle<B: Bundle>(&mut self) -> BundleOf<B> {
         let mut ids = Vec::new();
         B::register(&mut self.components, &mut ids);
         // Even if the bundle is rejected, its components are known now.
@@ -438,10 +441,13 @@ impl Structure {
         self.removals.add(from, bundle, plan)
     }
 
-    /// Gets ready to spawn entities with exactly the components of bundle
-    /// `id`.
+    /// Gets ready to spawn entities with exactly the components of a bundle.
     #[inline]
-    pub(crate) fn spawner(&mut self, id: BundleId, tick: Tick) -> Spawner<'_> {
+    pub(crate) fn spawner<B: Bundle>(
+        &mut self,
+        BundleOf { id, .. }: BundleOf<B>,
+        tick: Tick,
+    ) -> Spawner<'_, B> {
         let plan = self.insert_plan(TableId::EMPTY, id);
         let plan = &self.inserts.list[plan];
         Spawner {
@@ -452,16 +458,17 @@ impl Structure {
             info: self.bundles.info(id),
             plan,
             tick,
+            _bundle: PhantomData,
         }
     }
 
-    /// Prepares to insert `bundle`, whose id is `id`, into `entity`, along with
+    /// Prepares to insert `bundle` into `entity`, along with
     /// the components that it requires and the entity lacks. `None` if the
     /// entity is dead. This runs user code, so it comes before anything else.
     pub(crate) fn prepare<B: Bundle>(
         &mut self,
         entity: Entity,
-        id: BundleId,
+        BundleOf { id, .. }: BundleOf<B>,
         bundle: B,
     ) -> Option<Insertion<B>> {
         let (location, ties) = self.entities.whereabouts(entity)?;
@@ -484,20 +491,15 @@ impl Structure {
         })
     }
 
-    /// Swaps a bundle into its entity. One without a location gets one. Returns
-    /// the components it received because others require them.
-    pub(crate) fn insert<B: Bundle>(
-        &mut self,
-        insertion: &mut Insertion<B>,
-        tick: Tick,
-    ) -> Vec<ComponentId> {
+    /// Swaps a bundle into its entity. One without a location gets one.
+    pub(crate) fn insert<B: Bundle>(&mut self, insertion: Insertion<B>, tick: Tick) -> Inserted<B> {
         let Insertion {
-            ref mut incoming,
+            mut incoming,
             bundle: id,
             entity,
             location,
             ties,
-        } = *insertion;
+        } = insertion;
         debug_assert_eq!(location, self.entities.location(entity), "it has moved");
         let from = location.map_or(TableId::EMPTY, |location| location.table);
         let plan = self.insert_plan(from, id);
@@ -556,7 +558,10 @@ impl Structure {
             self.entities.tie(entity, plan.sets);
         }
         self.link(entity, id);
-        received
+        Inserted {
+            replaced: incoming,
+            required: received,
+        }
     }
 
     /// Brings entities that systems reserved to life, given how many each lane
@@ -667,14 +672,14 @@ impl Structure {
         true
     }
 
-    /// Takes `T`, whose id is `id` and whose bundle is `bundle`, off `entity`.
+    /// Takes `T`, whose bundle is `bundle`, off `entity`.
     pub(crate) fn take<T: Component>(
         &mut self,
         entity: Entity,
-        id: ComponentId,
-        bundle: BundleId,
+        BundleOf { id: bundle, .. }: BundleOf<T>,
         now: Tick,
     ) -> Option<T> {
+        let id = self.bundles.info(bundle).components[0];
         let location = self.entities.location(entity)?;
         let home = Home::of::<T>();
         let plan = (home == Home::Table).then(|| self.remove_plan(location.table, bundle));
@@ -759,7 +764,7 @@ impl Structure {
 }
 
 /// Spawns entities into one table.
-pub struct Spawner<'a> {
+pub struct Spawner<'a, B> {
     entities: &'a mut Entities,
     table: &'a mut Table,
     sets: &'a mut [Option<SparseSet>],
@@ -767,9 +772,10 @@ pub struct Spawner<'a> {
     info: &'a BundleInfo,
     plan: &'a InsertPlan,
     tick: Tick,
+    _bundle: PhantomData<fn(B)>,
 }
 
-impl Spawner<'_> {
+impl<B: Bundle> Spawner<'_, B> {
     /// Makes room for `count` entities.
     pub fn reserve(&mut self, count: usize) {
         self.table.reserve(count);
@@ -777,16 +783,15 @@ impl Spawner<'_> {
 
     /// Adds the components that the bundle's own ones require.
     #[inline]
-    pub fn complete<B: Bundle>(&self, bundle: B) -> Incoming<B> {
+    pub fn complete(&self, bundle: B) -> Incoming<B> {
         let mut incoming = Incoming::new(bundle);
         incoming.defaults = make_defaults(self.plan, self.info, self.components, |_| false);
         incoming
     }
 
-    /// Creates an entity from the bundle this spawner was made for. Its
-    /// relations are not [linked](Structure::link) yet. Runs no user code.
+    /// Creates an entity from a bundle. Its relations are not [linked](Structure::link) yet. Runs no user code.
     #[inline]
-    pub fn spawn<B: Bundle>(&mut self, mut incoming: Incoming<B>) -> Entity {
+    pub fn spawn(&mut self, mut incoming: Incoming<B>) -> Entity {
         self.table.reserve(1);
         let row = self.table.len();
         let guard = AbortOnUnwind::arm();
@@ -818,11 +823,9 @@ impl Spawner<'_> {
         }
         entity
     }
-}
 
-impl Spawner<'_> {
     /// Creates an entity from each bundle, as [`spawn`](Self::spawn) does.
-    pub fn spawn_all<B: Bundle>(&mut self, bundles: impl Iterator<Item = B>) -> Vec<Entity> {
+    pub fn spawn_all(&mut self, bundles: impl Iterator<Item = B>) -> Vec<Entity> {
         self.reserve(bundles.size_hint().0);
         if !self.plan.is_dense {
             return bundles

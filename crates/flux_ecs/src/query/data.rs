@@ -35,7 +35,8 @@ pub unsafe trait QueryData: Term {
     /// What each entity yields.
     type Item<'w>;
 
-    /// Records that a span of rows may be written, before any item is made.
+    /// Records that rows may be written, before any item is made: a whole span, or
+    /// a single row if the query picks them.
     #[inline]
     fn touch(_columns: &Self::Columns<'_>, _rows: Range<usize>) {}
 

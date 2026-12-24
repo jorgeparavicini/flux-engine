@@ -19,10 +19,17 @@ pub trait QueryFilter: Term {}
 /// Hides an entity from every query that does not mention this component, be it
 /// as `With<Disabled>`, `Has<Disabled>` or otherwise.
 ///
-/// It is for entities that wait to be used again. They keep their components,
-/// and whatever names them directly, such as [`World::get`](crate::World::get),
-/// still reaches them. So does [`propagate`](crate::propagate), and a parent's
-/// children are not hidden along with it.
+/// It is for entities that wait to be used again. They keep their components, and
+/// [`World::get`](crate::World::get) still reaches them. Queries do not, not even
+/// by [`get`](crate::Query::get), and neither do the queries of observers: one
+/// that cleans up after despawned entities should mention [`EvenDisabled`].
+///
+/// To remove the component is not a change to the others, so filters such as
+/// [`Added`] do not pass because of it. Observe [`Remove`](crate::Remove) of
+/// `Disabled` to act on that. The entity still has it at that moment.
+///
+/// Children are not hidden along with their parent, and
+/// [`propagate`](crate::propagate) keeps hidden entities up to date.
 ///
 /// ```
 /// use flux_ecs::{Component, Disabled, Entity, EvenDisabled, World};
@@ -43,7 +50,26 @@ pub trait QueryFilter: Term {}
 pub struct Disabled;
 
 /// Passes every entity, those that are [`Disabled`] too.
-pub type EvenDisabled = Or<(With<Disabled>, Without<Disabled>)>;
+pub struct EvenDisabled;
+
+// SAFETY: touches nothing.
+unsafe impl Term for EvenDisabled {
+    type State = ();
+    type Plan = ();
+    type Columns<'w> = ();
+
+    fn init(structure: &mut Structure, access: &mut QueryAccess) {
+        access.mention(structure.register::<Disabled>());
+    }
+
+    fn plan((): &(), _table: &Table) -> Option<()> {
+        Some(())
+    }
+
+    unsafe fn bind((): &(), (): (), _view: TableView<'_>) {}
+}
+
+impl QueryFilter for EvenDisabled {}
 
 /// Passes entities that have a `T`.
 pub struct With<T>(PhantomData<fn() -> T>);
@@ -172,14 +198,16 @@ macro_rules! tick_filter {
         unsafe impl<T: Component<Writes: $bound>> Term for $name<T> {
             const SELECTS_ROWS: bool = $precise || <&T as Term>::SELECTS_ROWS;
             const SELECTS_BITS: bool = <&T as Term>::SELECTS_BITS;
-            const SELECTS_BLOCKS: bool = !matches!(Home::of::<T>(), Home::Set);
+            const SELECTS_BLOCKS: bool = Home::of::<T>().keeps_blocks();
             type State = ComponentId;
             type Plan = usize;
             type Columns<'w> = TickColumn<'w, T>;
 
             fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
                 let id = <&T>::init(structure, access);
-                access.judge_by_block(id);
+                if Self::SELECTS_BLOCKS && !$precise {
+                    access.judge_by_block(id);
+                }
                 id
             }
 
@@ -206,7 +234,7 @@ macro_rules! tick_filter {
                 let values = &ticks.values;
                 // A flag may have no ticks where nobody has it.
                 let ticks = values.changes().blocks.get(block);
-                Home::of::<T>() == Home::Set
+                !Self::SELECTS_BLOCKS
                     || ticks.is_some_and(|ticks| ticks.$tick.get() > values.run.last)
             }
 
@@ -220,8 +248,8 @@ macro_rules! tick_filter {
                 let Some(row) = ticks.values.row(row) else {
                     return false;
                 };
-                // Sparse sets have ticks per row whether tracked or not.
-                let is_precise = $precise || Home::of::<T>() == Home::Set;
+                let is_precise = Home::of::<T>().keeps_rows($precise);
+                debug_assert!(!is_precise || row < ticks.rows.len(), "see `Home::keeps_rows`");
                 // SAFETY: the caller vouches for the row, and a column that is
                 // judged row by row has ticks for each.
                 let tick = || unsafe { ticks.rows.get_unchecked(row) };

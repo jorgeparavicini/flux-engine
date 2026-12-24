@@ -146,20 +146,23 @@ impl<'w> Changes<'w> {
     #[inline]
     pub fn write(self, row: usize, tick: Tick) {
         if let Some(block) = self.block(row) {
-            block.set(tick);
+            block.raise(tick);
         }
         if let Some(rows) = self.rows {
             rows.changed[row].set(tick);
         }
     }
 
-    /// Records in their blocks that any of `rows`, of which there are some, may
-    /// be written at `tick`.
+    /// Records in their blocks that `rows` may be written at `tick`: either a
+    /// single one, or several while nobody else writes to their blocks.
+    ///
+    /// Whoever picks single rows leaves the others to systems that may be
+    /// running, and must not take back a tick of theirs.
     #[inline]
     pub fn touch(self, rows: Range<usize>, tick: Tick) {
         debug_assert!(!rows.is_empty(), "nothing is not written");
         if rows.len() == 1 {
-            self.blocks[rows.start / BLOCK_ROWS].changed.set(tick);
+            self.blocks[rows.start / BLOCK_ROWS].changed.raise(tick);
             return;
         }
         for block in &self.blocks[rows.start / BLOCK_ROWS..rows.end.div_ceil(BLOCK_ROWS)] {

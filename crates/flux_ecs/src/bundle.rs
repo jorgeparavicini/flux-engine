@@ -4,6 +4,7 @@ use crate::component::{Component, ComponentId, Components, Home};
 use crate::hash::{FastMap, RecentMap};
 use crate::requirement::Requirement;
 use std::any::{TypeId, type_name};
+use std::marker::PhantomData;
 
 /// Components that are spawned, inserted or removed in one go.
 ///
@@ -74,6 +75,29 @@ for_each_tuple!(tuple_bundle, unit);
 /// Index of a bundle type in one world.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct BundleId(u32);
+
+/// The id of bundle type `B`, which nothing but the type itself can give.
+pub struct BundleOf<B> {
+    pub id: BundleId,
+    _bundle: PhantomData<fn() -> B>,
+}
+
+impl<B> Clone for BundleOf<B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B> Copy for BundleOf<B> {}
+
+impl<B> BundleOf<B> {
+    const fn new(id: BundleId) -> Self {
+        Self {
+            id,
+            _bundle: PhantomData,
+        }
+    }
+}
 
 /// What a world knows about a bundle type.
 pub struct BundleInfo {
@@ -164,8 +188,8 @@ pub struct Bundles {
 impl Bundles {
     /// `B`'s id, if it has one.
     #[inline]
-    pub fn get<B: Bundle>(&mut self) -> Option<BundleId> {
-        self.by_type.get(TypeId::of::<B>())
+    pub fn get<B: Bundle>(&mut self) -> Option<BundleOf<B>> {
+        self.by_type.get(TypeId::of::<B>()).map(BundleOf::new)
     }
 
     /// Gives `B`, which consists of `ids`, an id.
@@ -173,7 +197,11 @@ impl Bundles {
     /// # Panics
     ///
     /// If `B` contains a component twice, or too many.
-    pub fn add<B: Bundle>(&mut self, ids: Vec<ComponentId>, components: &Components) -> BundleId {
+    pub fn add<B: Bundle>(
+        &mut self,
+        ids: Vec<ComponentId>,
+        components: &Components,
+    ) -> BundleOf<B> {
         assert!(
             ids.len() <= MAX_FIELDS,
             "bundle `{}` has more than {MAX_FIELDS} components",
@@ -187,19 +215,28 @@ impl Bundles {
                 components.info(*id).name
             );
         }
-        let id = BundleId(u32::try_from(self.infos.len()).expect("out of bundle ids"));
-        self.infos.push(BundleInfo::new(ids.into(), components));
+        let id = match *ids {
+            [id] => self.register_single(id, components),
+            _ => self.push(ids.into(), components),
+        };
         self.by_type.insert(TypeId::of::<B>(), id);
+        BundleOf::new(id)
+    }
+
+    fn push(&mut self, ids: Box<[ComponentId]>, components: &Components) -> BundleId {
+        let id = BundleId(u32::try_from(self.infos.len()).expect("out of bundle ids"));
+        self.infos.push(BundleInfo::new(ids, components));
         id
     }
 
     /// The bundle of just component `id`, for callers that know no type.
     pub fn register_single(&mut self, id: ComponentId, components: &Components) -> BundleId {
-        *self.singles.entry(id).or_insert_with(|| {
-            let bundle = BundleId(u32::try_from(self.infos.len()).expect("out of bundle ids"));
-            self.infos.push(BundleInfo::new([id].into(), components));
-            bundle
-        })
+        if let Some(&bundle) = self.singles.get(&id) {
+            return bundle;
+        }
+        let bundle = self.push([id].into(), components);
+        self.singles.insert(id, bundle);
+        bundle
     }
 
     /// Catches up with reactions added since the bundles were registered.

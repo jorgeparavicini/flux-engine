@@ -105,8 +105,9 @@ impl World {
 
     /// Creates an entity with the bundle's components.
     pub fn spawn<B: Bundle>(&mut self, bundle: B) -> Entity {
-        let id = self.structure.register_bundle::<B>();
-        let mut spawner = self.structure.spawner(id, self.tick);
+        let of_type = self.structure.register_bundle::<B>();
+        let id = of_type.id;
+        let mut spawner = self.structure.spawner(of_type, self.tick);
         let entity = spawner.spawn(spawner.complete(bundle));
         if self.structure.bundles.info(id).is_reactive {
             self.structure.link(entity, id);
@@ -120,9 +121,10 @@ impl World {
     ///
     /// If the iterator panics, what it yielded before is spawned all the same.
     pub fn spawn_batch<B: Bundle>(&mut self, bundles: impl IntoIterator<Item = B>) -> Vec<Entity> {
-        let id = self.structure.register_bundle::<B>();
+        let of_type = self.structure.register_bundle::<B>();
+        let id = of_type.id;
         let is_reactive = self.structure.bundles.info(id).is_reactive;
-        let mut spawner = self.structure.spawner(id, self.tick);
+        let mut spawner = self.structure.spawner(of_type, self.tick);
         let bundles = bundles.into_iter();
         if !is_reactive {
             return spawner.spawn_all(bundles);
@@ -155,8 +157,8 @@ impl World {
     /// Makes room for `count` more entities with exactly the components of
     /// `B`, so that spawning them does not have to grow storage.
     pub fn reserve<B: Bundle>(&mut self, count: usize) {
-        let id = self.structure.register_bundle::<B>();
-        self.structure.spawner(id, self.tick).reserve(count);
+        let of_type = self.structure.register_bundle::<B>();
+        self.structure.spawner(of_type, self.tick).reserve(count);
     }
 
     /// Destroys `entity` and its components. Relations to it end as
@@ -339,20 +341,24 @@ impl World {
     ///
     /// Returns false, and drops the bundle, if the entity is dead.
     pub fn insert<B: Bundle>(&mut self, entity: Entity, bundle: B) -> bool {
-        let id = self.structure.register_bundle::<B>();
-        // Replaced values are dropped with this, at the very end.
-        let Some(mut insertion) = self.structure.prepare(entity, id, bundle) else {
+        let of_type = self.structure.register_bundle::<B>();
+        let Some(insertion) = self.structure.prepare(entity, of_type, bundle) else {
             return false;
         };
-        if self.structure.bundles.info(id).is_reactive {
+        let id = of_type.id;
+        let inserted = if self.structure.bundles.info(id).is_reactive {
             self.reacting(|world| {
                 world.leaving(entity, id, false);
-                let defaults = world.structure.insert(&mut insertion, world.tick);
-                world.arrived(id, &[entity], insertion.held(), &defaults);
-            });
+                let inserted = world.structure.insert(insertion, world.tick);
+                let replaced = inserted.replaced.held();
+                world.arrived(id, &[entity], replaced, &inserted.required);
+                inserted
+            })
         } else {
-            self.structure.insert(&mut insertion, self.tick);
-        }
+            self.structure.insert(insertion, self.tick)
+        };
+        // Runs user code, so it comes last.
+        drop(inserted);
         true
     }
 
@@ -360,21 +366,20 @@ impl World {
     ///
     /// Returns false if the entity is dead.
     pub fn remove<B: Bundle>(&mut self, entity: Entity) -> bool {
-        let id = self.structure.register_bundle::<B>();
-        self.remove_bundle(entity, id)
+        let of_type = self.structure.register_bundle::<B>();
+        self.remove_bundle(entity, of_type.id)
     }
 
     /// Removes `entity`'s `T` and returns it.
     pub fn take<T: Component>(&mut self, entity: Entity) -> Option<T> {
-        let id = self.structure.register::<T>();
         let bundle = self.structure.register_bundle::<T>();
-        if self.structure.bundles.info(bundle).is_reactive {
+        if self.structure.bundles.info(bundle.id).is_reactive {
             self.reacting(|world| {
-                world.leaving(entity, bundle, true);
-                world.structure.take(entity, id, bundle, world.tick)
+                world.leaving(entity, bundle.id, true);
+                world.structure.take(entity, bundle, world.tick)
             })
         } else {
-            self.structure.take(entity, id, bundle, self.tick)
+            self.structure.take(entity, bundle, self.tick)
         }
     }
 

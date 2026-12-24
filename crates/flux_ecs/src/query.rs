@@ -82,7 +82,8 @@ unsafe impl<D: QueryData, F: QueryFilter> Sync for Query<'_, '_, D, F> {}
 pub enum QueryError {
     /// The entity is dead, or its components are not placed yet.
     NoSuchEntity(Entity),
-    /// The entity lacks a component, or a filter rejects it.
+    /// The entity lacks a component, a filter rejects it, or it is
+    /// [`Disabled`] and the query does not mention that.
     NoMatch(Entity),
     /// The entity was asked for twice at once.
     Duplicate(Entity),

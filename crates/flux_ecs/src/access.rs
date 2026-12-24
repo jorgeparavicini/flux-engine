@@ -153,19 +153,19 @@ impl QueryAccess {
 
     /// A component that one writes and the other uses, too.
     ///
-    /// Writers of different entities may run at the same time even if these
-    /// share a block, whose tick may then go back to that of the earlier one.
-    /// Only who judges by block could notice, and only by running between the
-    /// two, so it conflicts with every writer.
-    fn conflict(&self, other: &Self) -> Option<usize> {
+    /// Whoever judges by block sees what happens to entities it is not limited
+    /// to. That is no problem with those of other tables, which share no block.
+    fn conflict(&self, other: &Self) -> Option<Contested> {
         let (ours, theirs) = (&self.components, &other.components);
         if self.tables.exclude_each_other(&other.tables) {
             None
         } else if self.rows.exclude_each_other(&other.rows) {
             let judged = ours.writes.common(&other.judged_by_block);
-            judged.or_else(|| theirs.writes.common(&self.judged_by_block))
+            judged
+                .or_else(|| theirs.writes.common(&self.judged_by_block))
+                .map(Contested::Block)
         } else {
-            ours.conflict(theirs)
+            ours.conflict(theirs).map(Contested::Component)
         }
     }
 }
@@ -174,6 +174,9 @@ impl QueryAccess {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Contested {
     Component(usize),
+    /// A component whose changes one judges by block, while the other writes it for
+    /// different entities of the same blocks.
+    Block(usize),
     Resource(ResourceId),
     /// One of them uses the whole world.
     World,
@@ -182,7 +185,7 @@ pub enum Contested {
 impl Contested {
     pub fn name(self, components: &Components, resources: &Resources) -> &'static str {
         match self {
-            Self::Component(index) => {
+            Self::Component(index) | Self::Block(index) => {
                 let id = components.ids().nth(index).expect("a registered component");
                 components.info(id).name
             }
@@ -355,7 +358,7 @@ impl SystemAccess {
         }
         self.queries.iter().find_map(|query| {
             let mut others = other.queries.iter();
-            others.find_map(|other| query.conflict(other).map(Contested::Component))
+            others.find_map(|other| query.conflict(other))
         })
     }
 

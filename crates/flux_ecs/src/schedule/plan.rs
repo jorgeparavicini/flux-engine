@@ -58,7 +58,7 @@ impl Plan {
         let nodes = &schedule.nodes;
         let (explicit, gates) = explicit_order(schedule);
         let settled = settled_order(schedule, &gates, &explicit);
-        let inherited = inherited_order(schedule, &gates, &settled);
+        let inherited = inherited_order(schedule, &gates, &explicit, &settled);
         let mut constraints = settled;
         for &(first, condition) in &inherited {
             constraints[first].push(condition);
@@ -414,9 +414,13 @@ fn settled_order(schedule: &Schedule, gates: &[Gates], explicit: &[Vec<usize>]) 
 fn inherited_order(
     schedule: &Schedule,
     gates: &[Gates],
+    explicit: &[Vec<usize>],
     settled: &[Vec<usize>],
 ) -> Vec<(usize, usize)> {
     let nodes = &schedule.nodes;
+    // What is merely settled can forbid to inherit something, but is nothing to
+    // inherit: nobody asked for it, and the condition would wait for commands.
+    let mut told = explicit.to_vec();
     let mut after = settled.to_vec();
     let mut inherited = Vec::new();
     for (condition, node) in nodes.iter().enumerate() {
@@ -425,8 +429,9 @@ fn inherited_order(
         let dependents: Vec<usize> = (0..nodes.len()).filter(depends).collect();
         let is_later = reachable(&after, condition);
         for first in 0..nodes.len() {
-            let is_before = after[first].iter().any(|node| dependents.contains(node));
+            let is_before = told[first].iter().any(|node| dependents.contains(node));
             if is_before && !is_later[first] && nodes[first].opens.is_none() {
+                told[first].push(condition);
                 after[first].push(condition);
                 inherited.push((first, condition));
             }

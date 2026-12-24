@@ -58,11 +58,11 @@ struct Observer {
 pub struct ObserverId {
     world: WorldId,
     number: u64,
-    place: Place,
+    scope: Scope,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-enum Place {
+enum Scope {
     Everywhere(Trigger),
     At(Entity),
 }
@@ -114,8 +114,8 @@ impl World {
         observer: S,
     ) -> ObserverId {
         let observer = self.make_observer(observer);
-        let place = Place::Everywhere(observer.trigger);
-        let id = self.name_observer(&observer, place);
+        let scope = Scope::Everywhere(observer.trigger);
+        let id = self.name_observer(&observer, scope);
         let observers = self.observers.by_trigger.entry(observer.trigger);
         observers.or_default().push(observer);
         id
@@ -134,7 +134,7 @@ impl World {
             return None;
         }
         let observer = self.make_observer(observer);
-        let id = self.name_observer(&observer, Place::At(entity));
+        let id = self.name_observer(&observer, Scope::At(entity));
         self.structure.entities.tie(entity, Ties::OBSERVED);
         let observers = self.observers.by_entity.entry(entity);
         observers.or_default().push(observer);
@@ -173,11 +173,11 @@ impl World {
         }
     }
 
-    const fn name_observer(&self, observer: &Observer, place: Place) -> ObserverId {
+    const fn name_observer(&self, observer: &Observer, scope: Scope) -> ObserverId {
         ObserverId {
             world: self.id(),
             number: observer.number,
-            place,
+            scope,
         }
     }
 
@@ -186,9 +186,9 @@ impl World {
         if id.world != self.id() {
             return false;
         }
-        let observers = match id.place {
-            Place::Everywhere(trigger) => self.observers.by_trigger.get_mut(&trigger),
-            Place::At(entity) => self.observers.by_entity.get_mut(&entity),
+        let observers = match id.scope {
+            Scope::Everywhere(trigger) => self.observers.by_trigger.get_mut(&trigger),
+            Scope::At(entity) => self.observers.by_entity.get_mut(&entity),
         };
         let removed = observers.and_then(|observers| {
             let mut all = observers.iter();
@@ -445,8 +445,8 @@ impl World {
     /// anything: whatever they cause happens after all of them are done.
     fn run_observers(&mut self, trigger: Trigger, cause: Cause<'_>) {
         if let Some(mut observers) = self.observers.by_trigger.remove(&trigger) {
-            let place = Place::Everywhere(trigger);
-            let run = || self.run_each(&mut observers, place, trigger, cause);
+            let scope = Scope::Everywhere(trigger);
+            let run = || self.run_each(&mut observers, scope, trigger, cause);
             let result = catch_unwind(AssertUnwindSafe(run));
             self.observers.by_trigger.insert(trigger, observers);
             result.unwrap_or_else(|panic| resume_unwind(panic));
@@ -467,8 +467,8 @@ impl World {
                 entities: std::slice::from_ref(entity),
                 ..cause
             };
-            let place = Place::At(*entity);
-            let run = || self.run_each(&mut observers, place, trigger, cause);
+            let scope = Scope::At(*entity);
+            let run = || self.run_each(&mut observers, scope, trigger, cause);
             let result = catch_unwind(AssertUnwindSafe(run));
             self.observers.by_entity.insert(*entity, observers);
             result.unwrap_or_else(|panic| resume_unwind(panic));
@@ -478,13 +478,13 @@ impl World {
     fn run_each(
         &mut self,
         observers: &mut [Observer],
-        place: Place,
+        scope: Scope,
         trigger: Trigger,
         cause: Cause<'_>,
     ) {
         for observer in observers {
             if observer.trigger == trigger {
-                let id = self.name_observer(observer, place);
+                let id = self.name_observer(observer, scope);
                 let cause = Cause {
                     observer: Some(id),
                     ..cause

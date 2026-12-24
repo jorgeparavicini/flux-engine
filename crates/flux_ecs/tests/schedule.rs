@@ -161,7 +161,8 @@ fn filters_settle_conflicts_wherever_the_component_is_kept() {
     world.run_system(by_set).unwrap();
 
     world.run_system(blocks_by_table).unwrap();
-    panic_message(|| world.run_system(blocks_by_flag).unwrap());
+    let message = panic_message(|| world.run_system(blocks_by_flag).unwrap());
+    assert!(message.contains("looks at neighbours"), "{message}");
     panic_message(|| world.run_system(one_of).unwrap());
 }
 
@@ -1521,4 +1522,108 @@ fn an_exclusive_system_that_failed_sees_the_changes_again() {
     schedule.run(&mut world).unwrap();
     schedule.run(&mut world).unwrap();
     assert_eq!(world.resource::<Seen>().unwrap().0, [1, 1, 0]);
+}
+
+/// Rows know when they changed by themselves, wherever they are.
+#[test]
+fn exact_filters_do_not_conflict_with_writers_of_other_entities() {
+    #[derive(Component)]
+    #[component(sparse)]
+    struct Team;
+    #[derive(Component)]
+    #[component(sparse, tracked)]
+    struct InSet(#[expect(dead_code, reason = "keeps it from being a flag")] u8);
+    #[derive(Component)]
+    #[component(tracked)]
+    struct InTable;
+    type Others<T> = (Without<Team>, Changed<T>);
+    fn sets(_: Query<&mut InSet, With<Team>>, _: Query<&InSet, Others<InSet>>) {}
+    fn tables(_: Query<&mut InTable, With<Team>>, _: Query<&InTable, Others<InTable>>) {}
+    let mut world = World::new();
+    world.run_system(sets).unwrap();
+    world.run_system(tables).unwrap();
+}
+
+/// Nothing orders `look` with the writers, which only see disabled entities. A
+/// block written by both must not end up with the older tick, or `look` would
+/// miss an entity that is enabled later.
+#[test]
+fn a_block_written_by_two_systems_keeps_the_newest_tick() {
+    use flux_ecs::Disabled;
+    #[derive(Component)]
+    #[component(sparse)]
+    struct Slow;
+    type Hidden<F> = (With<Disabled>, F);
+    fn first(mut slow: Query<&mut A, Hidden<With<Slow>>>) {
+        // By the time it looks for something to write, `last` is done.
+        thread::sleep(Duration::from_millis(5));
+        for a in &mut slow {
+            a.0 += 1;
+        }
+    }
+    fn look(changed: Query<&A, MaybeChanged<A>>, mut found: ResMut<Counter>) {
+        found.0 += u32::try_from(changed.count()).unwrap();
+    }
+    fn last(mut quick: Query<&mut A, Hidden<Without<Slow>>>) {
+        for a in &mut quick {
+            a.0 += 1;
+        }
+    }
+    for single_threaded in [true, false] {
+        let mut world = World::new();
+        world.insert_resource(Counter(0));
+        world.spawn((A(0), Disabled, Slow));
+        let quick = world.spawn((A(0), Disabled));
+        let mut schedule = schedule((first, look, last));
+        schedule.single_threaded(single_threaded);
+        schedule.run(&mut world).unwrap();
+        assert_eq!(world.resource::<Counter>().unwrap().0, 0);
+        world.remove::<Disabled>(quick);
+        schedule.run(&mut world).unwrap();
+        assert_eq!(world.resource::<Counter>().unwrap().0, 1);
+    }
+}
+
+#[test]
+fn a_condition_that_holds_changes_nothing() {
+    fn spawn(mut commands: Commands) {
+        commands.spawn(A(0));
+    }
+    fn count(all: Query<&A>, mut found: ResMut<Counter>) {
+        found.0 = u32::try_from(all.count()).unwrap();
+    }
+    fn write(mut counter: ResMut<Counter>) {
+        counter.0 += 1;
+    }
+    let mut world = World::new();
+    world.insert_resource(Counter(9));
+    let mut plain = schedule((spawn, count, write));
+    let mut guarded = schedule((spawn, count.run_if(|| true), write));
+    let implicit = |schedule: &mut Schedule, world: &mut World| {
+        let pairs = schedule.implicit_order(world).iter();
+        pairs
+            .map(|pair| (pair.first, pair.second))
+            .collect::<Vec<_>>()
+    };
+    let expected = implicit(&mut plain, &mut world);
+    assert_eq!(expected.len(), 1);
+    assert_eq!(implicit(&mut guarded, &mut world), expected);
+    guarded.run(&mut world).unwrap();
+    assert_eq!(
+        world.resource::<Counter>(),
+        Some(&Counter(1)),
+        "it saw the commands"
+    );
+}
+
+#[test]
+fn a_schedule_prints_its_systems_at_any_time() {
+    fn think() {}
+    let mut schedule = Schedule::new();
+    let names = |schedule: &Schedule| format!("{schedule:?}").matches("think").count();
+    schedule.add(think);
+    assert_eq!(names(&schedule), 1);
+    schedule.run(&mut World::new()).unwrap();
+    schedule.add(think);
+    assert_eq!(names(&schedule), 2);
 }

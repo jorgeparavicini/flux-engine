@@ -117,6 +117,14 @@ impl Bound {
         };
     }
 
+    fn name(&self) -> &'static str {
+        match self {
+            Self::No(system) => system.name(),
+            Self::Yes(runner) => runner.name(),
+            Self::Changing => "a system that could not be prepared",
+        }
+    }
+
     fn runner(&self) -> &SystemRunner<()> {
         match self {
             Self::Yes(runner) => runner,
@@ -176,7 +184,7 @@ impl std::error::Error for ScheduleError {
 
 impl fmt::Debug for Schedule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let systems = self.nodes.iter().map(|node| node.system.runner().name());
+        let systems = self.nodes.iter().map(|node| node.system.name());
         f.debug_list().entries(systems).finish()
     }
 }

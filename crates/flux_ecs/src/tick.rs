@@ -26,10 +26,8 @@ pub struct Run {
     pub this: Tick,
 }
 
-/// A tick that several threads may write at once.
-///
-/// Those that whoever compares it can tell apart all write the same, and it is
-/// ordered after them, so relaxed operations are enough.
+/// A tick that several threads may use at once. Nothing else hangs on when they
+/// see each other's writes, so relaxed operations are enough.
 #[derive(Debug, Default)]
 pub struct AtomicTick(AtomicU64);
 
@@ -48,9 +46,24 @@ impl AtomicTick {
         self.0.store(tick.0, Ordering::Relaxed);
     }
 
+    /// Records `tick` unless there is a newer one. For ticks shared by values
+    /// that several threads may write at once.
+    #[inline]
+    pub fn raise(&self, tick: Tick) {
+        // Usually somebody has been here in the same run, or nobody else is.
+        if self.get() < tick {
+            self.0.fetch_max(tick.0, Ordering::Relaxed);
+        }
+    }
+
     /// Takes over `other` if it is newer.
+    #[inline]
     fn merge(&mut self, other: &Self) {
-        *self = Self::new(self.get().max(other.get()));
+        let other = other.get().0;
+        let own = self.0.get_mut();
+        if other > *own {
+            *own = other;
+        }
     }
 }
 
@@ -162,7 +175,7 @@ impl<'w> Stamp<'w> {
     fn set(&self) {
         self.own.changed.set(self.run.this);
         if let Some(block) = self.block {
-            block.set(self.run.this);
+            block.raise(self.run.this);
         }
     }
 }

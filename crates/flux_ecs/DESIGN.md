@@ -115,9 +115,9 @@ A query that aliases itself, such as `(&T, &mut T)`, does not compile. Two
 parameters of a system that alias are rejected when the schedule prepares it,
 which is at its first run, unless `With` and `Without` prove them disjoint. For a
 sparse component there is an exception. Two systems may then write entities of the
-same block at the same time, and leave it with the tick of either. Filters such as
-`Changed` look at the ticks of blocks first, so on a component that the other
-query writes they conflict all the same.
+same block at the same time, and it keeps the newest tick. `MaybeChanged` looks at
+nothing else, so what it lets pass would depend on who was first: it conflicts with
+the other query's writes all the same.
 
 ## Resources, relations, events
 

@@ -1,7 +1,7 @@
 //! Components that are nothing but a mark, one bit per row.
 
 use super::history::{BLOCK_ROWS, History};
-use crate::component::ComponentId;
+use crate::component::{ComponentId, Home};
 use crate::tick::{Tick, Ticks, TicksRef};
 
 /// Rows per word of bits.
@@ -32,7 +32,7 @@ impl Flags {
             id,
             words: Vec::new(),
             count: 0,
-            history: History::new(true, false),
+            history: History::new(Home::Flag.keeps_blocks(), Home::Flag.keeps_rows(false)),
         }
     }
 
@@ -40,8 +40,9 @@ impl Flags {
         self.id
     }
 
+    /// A bit per row, as far as there are any; nothing if no row has it.
     pub fn words(&self) -> &[u64] {
-        &self.words
+        if self.count > 0 { &self.words } else { &[] }
     }
 
     pub const fn history(&self) -> &History {
