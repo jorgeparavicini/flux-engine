@@ -541,3 +541,17 @@ fn an_entity_without_a_partner_is_not_changed() {
         .for_each_pair(|_, _| unreachable!("there is no other"));
     assert_eq!(changed.on(&mut world).count(), 0);
 }
+
+#[test]
+fn asking_for_several_in_vain_changes_none() {
+    let mut world = World::new();
+    let alive = world.spawn(A(1));
+    let dead = world.spawn(A(2));
+    world.despawn(dead);
+    let mut changed = world.query_filtered::<&A, MaybeChanged<A>>();
+    assert_eq!(changed.on(&mut world).count(), 1);
+    let mut all = world.query::<&mut A>();
+    let result = all.on(&mut world).get_many_mut([alive, dead]).map(drop);
+    assert_eq!(result, Err(QueryError::NoSuchEntity(dead)));
+    assert_eq!(changed.on(&mut world).count(), 0);
+}

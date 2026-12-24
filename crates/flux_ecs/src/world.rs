@@ -210,15 +210,11 @@ impl World {
         for id in self.structure.reacting_to_despawn(entity) {
             self.notify_leaving(id, entity, true);
         }
-        if self
-            .structure
-            .entities
-            .ties(entity)
-            .intersects(Ties::OBSERVED)
-        {
-            self.forget_observers_of(entity);
-        }
+        let is_observed = self.structure.entities.ties(entity);
+        let is_observed = is_observed.intersects(Ties::OBSERVED);
+        let observers = is_observed.then(|| self.forget_observers_of(entity));
         self.structure.despawn(entity);
+        drop(observers);
     }
 
     /// Destroys all entities there are now, as [`despawn`](Self::despawn) does.
@@ -253,7 +249,7 @@ impl World {
         tables.map(|(_, table)| table.len()).sum()
     }
 
-    /// Whether no entity is alive.
+    /// Whether there are no [`entities`](Self::entities).
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0

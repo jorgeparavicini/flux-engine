@@ -220,13 +220,15 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
                 return Err(QueryError::Duplicate(*entity));
             }
         }
-        // SAFETY: the entities differ, and `self` stays mutably borrowed.
-        let items = entities.map(|entity| unsafe { self.get_unchecked(entity) });
-        let error = items.iter().find_map(|item| item.as_ref().err().copied());
-        error.map_or_else(
-            || Ok(items.map(|item| item.unwrap_or_else(|_| unreachable!("no item is an error")))),
-            Err,
-        )
+        // Looked at first, so that a failure marks nothing as changed.
+        for entity in entities {
+            self.get(entity)?;
+        }
+        Ok(entities.map(|entity| {
+            // SAFETY: the entities differ, and `self` stays mutably borrowed.
+            let item = unsafe { self.get_unchecked(entity) };
+            item.unwrap_or_else(|_| unreachable!("it was just there"))
+        }))
     }
 
     /// Visits every two matches together, each pair once, for things that act on

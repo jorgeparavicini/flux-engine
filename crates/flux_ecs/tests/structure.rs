@@ -1151,3 +1151,50 @@ fn a_hook_may_replace_what_was_just_inserted() {
     world.insert(entity, Boxed(Box::new(5)));
     assert_eq!(*world.get::<Boxed>(entity).unwrap().0, 6);
 }
+
+/// Cleaning up after a panic goes on past the next, and tells about the first.
+#[test]
+fn a_second_panic_leaves_nobody_behind() {
+    #[derive(Component)]
+    #[component(on_remove = protest)]
+    struct Guarded;
+    fn protest(_: &mut DeferredWorld<'_>, _: &[Entity]) {
+        panic!("second");
+    }
+    fn build(mut late: Commands, mut early: Commands) {
+        early.queue(|_| panic!("first"));
+        let parent = early.spawn(Health(1)).id();
+        early.spawn(Health(2));
+        late.spawn((Guarded, ChildOf(parent)));
+    }
+    let mut world = World::new();
+    let run = AssertUnwindSafe(|| world.run_system(build).unwrap());
+    let panic = catch_unwind(run).unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"first"));
+    let known: Vec<Entity> = world.entities().collect();
+    let hidden = |index: u64| {
+        let entity = Entity::from_bits((1 << 32) | index).unwrap();
+        world.is_alive(entity) && !known.contains(&entity)
+    };
+    assert!(!(0..64).any(hidden), "alive, but nowhere");
+}
+
+#[test]
+fn what_an_observer_holds_is_dropped_when_its_entity_is_gone() {
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            assert!(std::thread::panicking(), "dropped");
+        }
+    }
+    struct Ping;
+    impl Signal for Ping {}
+    let mut world = World::new();
+    let entity = world.spawn(Health(1));
+    let bomb = Bomb;
+    world.observe_at(entity, move |_: On<Ping>| {
+        let _ = &bomb;
+    });
+    catch_unwind(AssertUnwindSafe(|| world.despawn(entity))).unwrap_err();
+    assert!(!world.is_alive(entity) && world.is_empty());
+}

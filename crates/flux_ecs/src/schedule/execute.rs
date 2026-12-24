@@ -248,6 +248,16 @@ impl Running<'_> {
     }
 
     fn settle(&self, world: &mut World) -> thread::Result<()> {
+        let mut steps = self.stage.steps.iter();
+        let has_any = steps.any(|step| {
+            // SAFETY: as below.
+            let node = unsafe { &mut *self.nodes[step.node].get() };
+            let mut deferred = node.system.runner_mut().deferred_mut().iter();
+            deferred.any(|deferred| deferred.reserved > 0 || !deferred.queue.is_empty())
+        });
+        if !has_any {
+            return Ok(());
+        }
         let mut systems: Vec<(&mut [Deferred], bool)> = self
             .stage
             .steps

@@ -49,7 +49,7 @@ pub struct UnderWay {
     pub spawned: Vec<Entity>,
 }
 
-struct Observer {
+pub(super) struct Observer {
     number: u64,
     trigger: Trigger,
     system: SystemRunner<()>,
@@ -198,13 +198,15 @@ impl World {
             Some(observers.remove(position))
         });
         let found = removed.is_some();
-        self.forget(removed);
+        drop(self.forget(removed));
         found
     }
 
     /// Accounts for observers that were removed, and drops them. What nobody
     /// observes any more costs nothing any more.
-    fn forget(&mut self, observers: impl IntoIterator<Item = Observer>) {
+    /// Returns the observers, as dropping them runs user code.
+    #[must_use]
+    fn forget(&mut self, observers: impl IntoIterator<Item = Observer>) -> Vec<Observer> {
         let observers: Vec<Observer> = observers.into_iter().collect();
         for Observer { trigger, .. } in &observers {
             let count = self.observers.counts.get_mut(trigger);
@@ -214,6 +216,7 @@ impl World {
                 self.structure.observe(component, lifecycle, false);
             }
         }
+        observers
     }
 
     /// Tells the observers of `S` what happened, and applies their commands.
@@ -269,7 +272,8 @@ impl World {
         result.unwrap_or_else(|panic| {
             pending.push(queue);
             self.despawn_unplaced(&spawned);
-            drop(pending);
+            // The first panic is the one to tell about.
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(pending)));
             resume_unwind(panic)
         })
     }
@@ -371,7 +375,8 @@ impl World {
     fn despawn_unplaced(&mut self, entities: &[Entity]) {
         for &entity in entities {
             if self.is_alive(entity) && self.structure.entities.location(entity).is_none() {
-                self.despawn(entity);
+                // Something has panicked already, and none may be left behind.
+                let _ = catch_unwind(AssertUnwindSafe(|| self.despawn(entity)));
             }
         }
     }
@@ -554,9 +559,10 @@ impl World {
         }
     }
 
-    /// Drops the observers that watched `entity`, which is gone.
-    pub(super) fn forget_observers_of(&mut self, entity: Entity) {
+    /// Takes out the observers that watch `entity`, which is about to go.
+    #[must_use]
+    pub(super) fn forget_observers_of(&mut self, entity: Entity) -> Vec<Observer> {
         let observers = self.observers.by_entity.remove(&entity);
-        self.forget(observers.into_iter().flatten());
+        self.forget(observers.into_iter().flatten())
     }
 }
