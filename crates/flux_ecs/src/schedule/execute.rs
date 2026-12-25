@@ -3,6 +3,7 @@ use super::{Around, Node, ScheduleError, pool};
 use crate::World;
 use crate::command::Deferred;
 use crate::entity::Lane;
+use crate::panics::{attempt, both, go_on};
 use crate::resource::NonSendResources;
 use crate::system::{Host, SystemError};
 use crate::threads;
@@ -10,7 +11,6 @@ use crate::tick::Tick;
 use crate::world::WORLD_REPLACED;
 use std::any::Any;
 use std::cell::UnsafeCell;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -188,7 +188,7 @@ impl Running<'_> {
         let mut run = || unsafe { node.system.runner_mut().run(host, tick, lane) };
         let mut outcome = None;
         // Caught, because other steps may still be using the world.
-        let result = catch_unwind(AssertUnwindSafe(|| match watched {
+        let result = attempt(|| match watched {
             None => outcome = Some(run()),
             Some((around, name)) => {
                 // It is up to `around` whether to call this, and how often.
@@ -201,7 +201,7 @@ impl Running<'_> {
                     }
                 });
             }
-        }));
+        });
         let status = match &outcome {
             Some(Ok(())) => Progress::DONE,
             Some(Err(error)) if error.is_benign() => Progress::IDLE,
@@ -238,13 +238,14 @@ impl Running<'_> {
         } else {
             Ok(())
         };
+        let mut result = Ok(());
         for (_, mishap) in mishaps {
             match mishap {
                 Mishap::Error(error) => failures.push(error),
-                Mishap::Panic(panic) => resume_unwind(panic),
+                Mishap::Panic(panic) => result = both(result, Err::<(), _>(panic)).map(drop),
             }
         }
-        settled.unwrap_or_else(|panic| resume_unwind(panic));
+        go_on(both(result, settled));
     }
 
     fn settle(&self, world: &mut World) -> thread::Result<()> {

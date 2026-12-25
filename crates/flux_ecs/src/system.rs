@@ -14,10 +14,10 @@ use crate::command::Deferred;
 use crate::component::Components;
 use crate::entity::Lane;
 use crate::observer::Cause;
+use crate::panics::{attempt, both, go_on};
 use crate::resource::NonSendResources;
 use crate::tick::{Run, Tick};
 use std::fmt;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr::NonNull;
 
 /// Any error a system may return.
@@ -233,12 +233,10 @@ impl World {
             };
             // SAFETY: the world is borrowed mutably.
             let run = || unsafe { runner.run(host, tick, lane) };
-            let result = catch_unwind(AssertUnwindSafe(run));
+            let result = attempt(run);
             let succeeded = matches!(result, Ok(Ok(_)));
             let settled = world.settle(&mut [(runner.deferred_mut(), succeeded)]);
-            let result = result.unwrap_or_else(|panic| resume_unwind(panic));
-            settled.unwrap_or_else(|panic| resume_unwind(panic));
-            result
+            go_on(both(result, settled)).0
         })
     }
 }

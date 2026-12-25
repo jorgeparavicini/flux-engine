@@ -67,7 +67,7 @@
 //! | put entities in a hierarchy | [`ChildOf`], [`propagate`]; [`Relation`] for other links |
 //! | walk a hierarchy | in a system [`Sources::of`], [`Sources::below`], [`Sources::above`]; elsewhere [`World::sources`] |
 //! | order systems | [`before`](IntoSystems::before), [`after`](IntoSystems::after), [`chain`](IntoSystems::chain), [`SystemSet`] |
-//! | have screens and modes | a resource, and [`Schedule::run_set_if`] with [`condition::resource_equals`]; [`condition::entered`] and [`condition::left`] |
+//! | have screens and modes | a resource, and [`Schedule::run_set_if`] with [`condition::resource_equals`]; see there for what happens on entering one |
 //! | package a feature | a function of `&mut World` and `&mut Schedule`; [`World::init_resource`] for its settings |
 //! | run systems only sometimes | [`run_if`](IntoSystems::run_if), [`condition`] |
 //! | use several threads within a system | [`Query::par_for_each`], [`Query::par_filter_map`] |
@@ -121,6 +121,7 @@ mod event;
 mod hash;
 mod hierarchy;
 mod observer;
+mod panics;
 mod query;
 mod reaction;
 mod relation;

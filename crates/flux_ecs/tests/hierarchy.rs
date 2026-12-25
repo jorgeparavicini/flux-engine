@@ -366,3 +366,39 @@ fn a_hierarchy_can_be_walked_both_ways() {
         })
         .unwrap();
 }
+
+/// How often values are cloned must not depend on how the work is split.
+#[test]
+fn values_are_cloned_as_often_on_the_pool() {
+    #[derive(Component)]
+    #[component(tracked)]
+    struct Counted(u64, Arc<AtomicUsize>);
+    impl Clone for Counted {
+        fn clone(&self) -> Self {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            Self(self.0, self.1.clone())
+        }
+    }
+    impl PartialEq for Counted {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+    let clones = |single_threaded| {
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut world = World::new();
+        let value = || Counted(0, count.clone());
+        let root = world.spawn((Own(1), value()));
+        world.spawn_batch((0..500).map(|_| (Own(1), value(), ChildOf(root))));
+        let counter = count.clone();
+        let mut schedule = flux_ecs::Schedule::new();
+        schedule.single_threaded(single_threaded);
+        schedule.add(flux_ecs::propagate(
+            move |own: &Own| Counted(own.0, counter.clone()),
+            |parent: &Counted, own: &Own| Counted(parent.0 + own.0, parent.1.clone()),
+        ));
+        schedule.run(&mut world).unwrap();
+        count.load(Ordering::Relaxed)
+    };
+    assert_eq!((clones(true), clones(false)), (1, 1));
+}

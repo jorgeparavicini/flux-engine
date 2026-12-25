@@ -625,8 +625,8 @@ impl<'w, R: Relation> Sources<'w, R> {
     pub fn above(self, source: Entity) -> impl Iterator<Item = Entity> + use<'w, R> {
         let (mut last, mut seen) = (source, FastSet::default());
         std::iter::from_fn(move || {
-            seen.insert(last);
-            last = self.links.target(last)?;
+            let target = self.links.target(last)?;
+            seen.insert(std::mem::replace(&mut last, target));
             (!seen.contains(&last)).then_some(last)
         })
         .fuse()

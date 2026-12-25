@@ -8,14 +8,12 @@ use crate::component::ComponentId;
 use crate::entity::{Lane, Ties};
 use crate::hash::FastMap;
 use crate::observer::{Cause, Signal};
+use crate::panics::{Panic, attempt, both, go_on, ignore, quietly, raise};
 use crate::reaction::{Lifecycle, Trigger};
 use crate::relation::OnTargetDespawn;
 use crate::structure::Positions;
 use crate::structure::WorldId;
 use crate::system::{Host, IntoSystem, SystemError, SystemOutput, SystemRunner, fallible};
-use std::any::Any;
-use std::mem::forget;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
@@ -53,18 +51,8 @@ pub struct UnderWay {
     /// Relations to dead entities that a queued command is to end.
     astray: Vec<(Entity, ComponentId)>,
     /// The first panic of a hook, an observer or a destructor. It goes on once the
-    /// operation is complete.
+    /// operation is complete. The lock is never waited for: it lets worlds be shared.
     panic: Mutex<Option<Panic>>,
-}
-
-type Panic = Box<dyn Any + Send>;
-
-/// Runs something that must not get in the way of a panic that is to go on.
-fn quietly(step: impl FnOnce()) {
-    if let Err(later) = catch_unwind(AssertUnwindSafe(step)) {
-        // It may panic yet again when it is dropped.
-        forget(later);
-    }
 }
 
 pub(super) struct Observer {
@@ -284,52 +272,57 @@ impl World {
     /// panic goes on.
     pub(crate) fn reacting<R>(&mut self, operation: impl FnOnce(&mut Self) -> R) -> R {
         if self.under_way.is_reacting {
-            return operation(self);
+            // Whoever called this learns of its panic, but not of an earlier one,
+            // which goes on when all is done.
+            let is_first = self.under_way.first_panic().is_none();
+            let output = operation(self);
+            if is_first && let Some(panic) = self.under_way.first_panic().take() {
+                quietly(|| drop(output));
+                raise(panic);
+            }
+            return output;
         }
         self.under_way.is_reacting = true;
         // Kept out here, so that a panic does not drop user values while it
         // unwinds.
         let (mut output, mut pending) = (None, Vec::new());
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        let result = attempt(|| {
             output = Some(operation(self));
             self.go_on_with_panic();
             self.apply_commands(&mut pending);
-        }));
+        });
         let mut under_way = std::mem::take(&mut self.under_way);
-        if let Err(later) = result {
-            let panic = match under_way.first_panic().take() {
-                Some(first) => {
-                    forget(later);
-                    first
-                }
-                None => later,
-            };
+        let noted = under_way.first_panic().take().map_or(Ok(()), Err);
+        if let Err(panic) = both(noted, result) {
             quietly(|| drop(output));
             self.despawn_unplaced(&under_way.spawned);
             for (source, relation) in under_way.astray {
                 quietly(|| self.end_if_astray(source, relation));
             }
-            quietly(|| drop((pending, under_way.queue)));
-            resume_unwind(panic);
+            for queue in pending.into_iter().chain([under_way.queue]) {
+                quietly(|| drop(queue));
+            }
+            raise(panic);
         }
         output.expect("it did not panic")
     }
 
     /// Runs part of an operation that goes on even if this panics.
     pub(super) fn attempt(&mut self, step: impl FnOnce(&mut Self)) {
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| step(self))) {
+        debug_assert!(self.under_way.is_reacting, "nobody would go on with it");
+        if let Err(panic) = attempt(|| step(self)) {
             let first = self.under_way.first_panic();
             if first.is_none() {
                 *first = Some(panic);
             } else {
-                forget(panic);
+                ignore(panic);
             }
         }
     }
 
     fn go_on_with_panic(&mut self) {
         if let Some(panic) = self.under_way.first_panic().take() {
-            resume_unwind(panic);
+            raise(panic);
         }
     }
 
@@ -389,7 +382,7 @@ impl World {
         for ((deferred, succeeded), share) in systems.iter_mut().zip(shares) {
             // Whatever was meant for another world is as good as failed.
             let applies = *succeeded && self.id() == id;
-            let settled = catch_unwind(AssertUnwindSafe(|| {
+            let settled = attempt(|| {
                 if applies {
                     self.reacting(|world| {
                         world.under_way.spawned.extend_from_slice(&reserved[share]);
@@ -398,15 +391,14 @@ impl World {
                         }
                     });
                 } else {
-                    // Emptied first, because dropping commands runs user code.
-                    let queues = deferred.iter_mut().map(|deferred| &mut deferred.queue);
-                    drop(queues.map(std::mem::take).collect::<Vec<_>>());
+                    let mut cleared = Ok(());
+                    for Deferred { queue, .. } in &mut **deferred {
+                        cleared = both(cleared, attempt(|| queue.clear())).map(drop);
+                    }
+                    go_on(cleared);
                 }
-            }));
-            match settled {
-                Err(later) if result.is_err() => forget(later),
-                settled => result = result.and(settled),
-            }
+            });
+            result = both(result, settled).map(drop);
         }
         result
     }
@@ -415,9 +407,9 @@ impl World {
     /// they cause is complete when it returns, even within a command.
     pub(crate) fn undisturbed<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
         let under_way = std::mem::take(&mut self.under_way);
-        let result = catch_unwind(AssertUnwindSafe(|| run(self)));
+        let result = attempt(|| run(self));
         self.under_way = under_way;
-        result.unwrap_or_else(|panic| resume_unwind(panic))
+        go_on(result)
     }
 
     /// Runs `run`, and returns the observers that failed meanwhile.
@@ -426,12 +418,9 @@ impl World {
         run: impl FnOnce(&mut Self) -> R,
     ) -> (R, Vec<SystemError>) {
         let outer = self.observers.failures.replace(Vec::new());
-        let result = catch_unwind(AssertUnwindSafe(|| run(self)));
+        let result = attempt(|| run(self));
         let failures = std::mem::replace(&mut self.observers.failures, outer);
-        match result {
-            Ok(result) => (result, failures.unwrap_or_default()),
-            Err(panic) => resume_unwind(panic),
-        }
+        (go_on(result), failures.unwrap_or_default())
     }
 
     /// Despawns those of `entities` that never got their components.
@@ -614,7 +603,7 @@ impl World {
         // SAFETY: the world is borrowed mutably, and `make_observer` checked
         // that the system gets by with a shared host.
         let run = || unsafe { observer.run(host, tick, lane) };
-        let result = catch_unwind(AssertUnwindSafe(run));
+        let result = attempt(run);
         let succeeded = matches!(result, Ok(Ok(())));
         let settled = if observer.access().commands() > 0 {
             // Part of the operation under way, which applies them.
@@ -622,9 +611,7 @@ impl World {
         } else {
             Ok(())
         };
-        let result = result.unwrap_or_else(|panic| resume_unwind(panic));
-        settled.unwrap_or_else(|panic| resume_unwind(panic));
-        match result {
+        match go_on(both(result, settled)).0 {
             Err(error) if !error.is_benign() => match &mut self.observers.failures {
                 Some(failures) => failures.push(error),
                 None => panic!("{error}"),

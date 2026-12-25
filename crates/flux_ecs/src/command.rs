@@ -5,10 +5,12 @@ use crate::World;
 use crate::bundle::Bundle;
 use crate::entity::{Entities, Lane};
 use crate::observer::Signal;
+use crate::panics::{attempt, both, go_on, ignore};
 use crate::resource::Resource;
 use crate::system::{IntoSystem, SystemOutput};
 use crate::world::ObserverId;
 use std::mem::MaybeUninit;
+use std::thread;
 
 /// Recorded changes to a world, in order.
 ///
@@ -101,10 +103,23 @@ impl CommandQueue {
     }
 
     /// Drops everything recorded.
+    ///
+    /// # Panics
+    ///
+    /// If something does when it is dropped, but only after all is, and not during
+    /// another panic.
     pub fn clear(&mut self) {
-        while self.consume_next(None) {}
+        let mut result = Ok(());
+        while !self.is_empty() {
+            let dropped = attempt(|| self.consume_next(None));
+            result = both(result, dropped).map(drop);
+        }
         self.bytes.clear();
         self.next = 0;
+        match result {
+            Err(panic) if thread::panicking() => ignore(panic),
+            result => go_on(result),
+        }
     }
 }
 
@@ -275,7 +290,8 @@ impl<'w, 's> Commands<'w, 's> {
 
     /// Records any other change.
     ///
-    /// What hooks and observers do about `change` applies once it returns.
+    /// What hooks and observers do about `change` applies once it returns. It must
+    /// not put another world in place of the one it is given.
     pub fn queue(&mut self, change: impl FnOnce(&mut World) + Send + 'static) {
         self.queue.push(change);
     }

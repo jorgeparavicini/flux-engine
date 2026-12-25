@@ -632,6 +632,8 @@ impl Structure {
     /// Brings the links of `entity` up to date with the relations in bundle
     /// `id`, which it just received and which point at `targets`.
     pub(crate) fn link(&mut self, entity: Entity, id: BundleId, targets: &[Entity]) {
+        // Nobody may find a relation without its link.
+        let guard = AbortOnUnwind::arm();
         for (&relation, &target) in self.bundles.info(id).relations.iter().zip(targets) {
             let index = self.relations.iter_mut().find(|index| index.id == relation);
             let links = &mut index.expect("registered as a relation").links;
@@ -641,6 +643,7 @@ impl Structure {
                 self.entities.tie(target, Ties::TARGET);
             }
         }
+        guard.disarm();
     }
 
     /// Removes the components of bundle `id` that `entity` has, and drops

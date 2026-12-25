@@ -3,14 +3,13 @@
 use crate::Entity;
 use crate::component::{Component, Tracked};
 use crate::hash::FastMap;
+use crate::panics::{Panic, attempt, ignore, raise};
 use crate::query::{Changed, ChangedAtBest, EvenDisabled, Or, Query, QueryLookup, With, Without};
 use crate::relation::ChildOf;
 use crate::system::{IntoSystem, Local, ParamSet, Sources};
 use crate::threads::{self, Scope};
 use crate::tick::Mut;
-use std::any::Any;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 type Roots<'w, 's, L, G> =
     Query<'w, 's, (Entity, &'static L, &'static mut G), (Without<ChildOf>, EvenDisabled)>;
@@ -139,7 +138,7 @@ where
             let siblings = children.of(entity);
             (mark != Mark::Nothing && !siblings.is_empty()).then(|| Below {
                 siblings,
-                parent: global.clone(),
+                parent: Arc::new(global.clone()),
                 is_new,
             })
         };
@@ -239,14 +238,20 @@ struct Tree<'a, 'w, L: Component, G: Component<Writes = Tracked>, F> {
 /// such an entity is brought up to date all the same, so what is left behind does
 /// not depend on threads.
 #[derive(Default)]
-struct FirstPanic(Mutex<Option<(Entity, Box<dyn Any + Send>)>>);
+struct FirstPanic(Mutex<Option<(Entity, Panic)>>);
 
 impl FirstPanic {
     fn catch<T>(&self, entity: Entity, visit: impl FnOnce() -> Option<T>) -> Option<T> {
-        catch_unwind(AssertUnwindSafe(visit)).unwrap_or_else(|panic| {
+        attempt(visit).unwrap_or_else(|panic| {
             let mut first = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            if first.as_ref().is_none_or(|(other, _)| entity < *other) {
-                *first = Some((entity, panic));
+            let is_lower = |(other, _): &(Entity, Panic)| entity < *other;
+            let later = if first.as_ref().is_none_or(is_lower) {
+                first.replace((entity, panic))
+            } else {
+                Some((entity, panic))
+            };
+            if let Some((_, panic)) = later {
+                ignore(panic);
             }
             None
         })
@@ -255,7 +260,7 @@ impl FirstPanic {
     fn resume(self) {
         let first = self.0.into_inner().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, panic)) = first {
-            resume_unwind(panic);
+            raise(panic);
         }
     }
 }
@@ -263,7 +268,9 @@ impl FirstPanic {
 /// Entities to visit: the children of one parent.
 struct Below<'w, G> {
     siblings: &'w [Entity],
-    parent: G,
+    /// Shared by those who visit parts of the siblings, as cloning a `Global` is
+    /// up to the user, who must not notice how the work is split.
+    parent: Arc<G>,
     /// Whether the parent or anything above it had news.
     is_new: bool,
 }
@@ -300,7 +307,7 @@ where
                 let (left, right) = below.siblings.split_at(below.siblings.len() / 2);
                 let right = Below {
                     siblings: right,
-                    parent: below.parent.clone(),
+                    parent: Arc::clone(&below.parent),
                     ..below
                 };
                 leave_to_others(scope, vec![right]);
@@ -343,7 +350,7 @@ where
         let siblings = self.children.of(entity);
         (!siblings.is_empty()).then(|| Below {
             siblings,
-            parent: global.clone(),
+            parent: Arc::new(global.clone()),
             is_new,
         })
     }

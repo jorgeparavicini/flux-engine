@@ -22,7 +22,7 @@ Each uses only itself and those before it:
 
 | Layer | Modules |
 |---|---|
-| ids, time and threads | `entity`, `entity_map`, `hash`, `tick`, `threads` |
+| ids, time and threads | `entity`, `entity_map`, `hash`, `panics`, `threads`, `tick` |
 | types | `component`, `requirement`, `bundle`, `relation`, `reaction` |
 | storage | `storage`: columns, tables, flags, sparse sets, and when what is in them changed |
 | structure | `structure`: every change to what entities have |

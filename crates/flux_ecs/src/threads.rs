@@ -1,9 +1,9 @@
 //! When and how to share work with the threads of the pool, which nobody else
 //! deals with.
 
+use crate::panics::{attempt, both, go_on};
 pub use rayon_core::Scope;
 use std::cell::Cell;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 thread_local! {
     /// Whether this thread is to do everything itself.
@@ -43,10 +43,8 @@ pub fn join<A: Send, B: Send>(
     if have_help() {
         rayon_core::join(first, second)
     } else {
-        let first = catch_unwind(AssertUnwindSafe(first));
-        let second = catch_unwind(AssertUnwindSafe(second));
-        let first = first.unwrap_or_else(|panic| resume_unwind(panic));
-        (first, second.unwrap_or_else(|panic| resume_unwind(panic)))
+        let first = attempt(first);
+        go_on(both(first, attempt(second)))
     }
 }
 

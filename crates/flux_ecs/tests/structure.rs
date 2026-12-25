@@ -1397,3 +1397,118 @@ fn a_relation_that_does_not_answer_changes_nothing() {
     world.despawn(target);
     assert!(world.is_empty());
 }
+
+/// Within a command, whoever calls an operation learns of its panic as anywhere
+/// else, and may deal with it.
+#[test]
+fn an_operation_within_a_command_panics_where_it_is_called() {
+    #[derive(Component)]
+    #[component(on_add = protest, on_remove = protest)]
+    struct Grumpy;
+    fn protest(_: &mut DeferredWorld<'_>, _: &[Entity]) {
+        panic!("protest");
+    }
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Steps(Vec<&'static str>);
+    fn work(mut commands: Commands) {
+        commands.queue(|world| {
+            let entity = world.spawn(Health(1));
+            let caught = catch_unwind(AssertUnwindSafe(|| world.insert(entity, Grumpy)));
+            assert!(caught.is_err() && world.has::<Grumpy>(entity));
+            let caught = catch_unwind(AssertUnwindSafe(|| world.despawn(entity)));
+            assert!(caught.is_err() && !world.is_alive(entity));
+            world.resource_mut::<Steps>().unwrap().0.push("dealt with");
+        });
+        commands.queue(|world| {
+            world.spawn(Grumpy);
+            world.resource_mut::<Steps>().unwrap().0.push("not reached");
+        });
+        commands.queue(|world| world.resource_mut::<Steps>().unwrap().0.push("given up"));
+    }
+    let mut world = World::new();
+    world.init_resource::<Steps>();
+    let run = AssertUnwindSafe(|| world.run_system(work).unwrap());
+    let panic = catch_unwind(run).unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"protest"));
+    assert_eq!(world.resource(), Some(&Steps(vec!["dealt with"])));
+}
+
+/// However many destructors panic, all run, and the process goes on.
+#[test]
+fn giving_up_commands_gives_up_all_of_them() {
+    struct Bomb(&'static str, Arc<AtomicIsize>);
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            panic!("{}", self.0);
+        }
+    }
+    let dropped = Arc::new(AtomicIsize::new(0));
+    let bomb = |name| Bomb(name, dropped.clone());
+    let bombs = Mutex::new(vec![bomb("d"), bomb("c"), bomb("b"), bomb("a")]);
+    let fail = move |mut first: Commands, mut second: Commands| {
+        let mut bombs = bombs
+            .lock()
+            .unwrap()
+            .drain(..)
+            .rev()
+            .collect::<Vec<_>>()
+            .into_iter();
+        for bomb in bombs.by_ref().take(2) {
+            first.queue(move |_| drop(bomb));
+        }
+        for bomb in bombs {
+            second.queue(move |_| drop(bomb));
+        }
+        Err::<(), _>("on purpose")
+    };
+    let peer = |mut commands: Commands| {
+        commands.spawn(Health(1));
+    };
+    let mut world = World::new();
+    let mut schedule = Schedule::new();
+    schedule.add((fail, peer));
+    let panic = catch_unwind(AssertUnwindSafe(|| schedule.run(&mut world))).unwrap_err();
+    assert_eq!(panic.downcast_ref::<String>().unwrap(), "a");
+    assert_eq!((dropped.load(Ordering::Relaxed), world.len()), (4, 1));
+}
+
+#[test]
+fn the_first_of_several_panics_goes_on() {
+    #[derive(Component)]
+    #[component(on_add = protest)]
+    struct Grumpy;
+    fn protest(_: &mut DeferredWorld<'_>, _: &[Entity]) {
+        panic!("hook");
+    }
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("destructor");
+        }
+    }
+    #[derive(Resource)]
+    struct Config(#[expect(dead_code, reason = "dropped")] Option<Bomb>);
+    let first = |run: &mut dyn FnMut()| -> &'static str {
+        let panic = catch_unwind(AssertUnwindSafe(run)).unwrap_err();
+        panic.downcast_ref::<&'static str>().unwrap()
+    };
+    let mut world = World::new();
+    let message = first(&mut || {
+        let mut left = 2;
+        world.spawn_batch(std::iter::from_fn(|| {
+            left -= 1;
+            assert!(left != 0, "iterator");
+            Some(Grumpy)
+        }));
+    });
+    assert_eq!((message, world.len()), ("iterator", 1));
+    world.insert_resource(Config(None));
+    let message = first(&mut || {
+        world.resource_scope::<Config, ()>(|world, _| {
+            world.insert_resource(Config(Some(Bomb)));
+            panic!("scope");
+        });
+    });
+    assert_eq!(message, "scope");
+}

@@ -23,7 +23,7 @@ use crate::entity::Lane;
 use crate::event::EventReader;
 use crate::query::{Query, QueryFilter};
 use crate::resource::{Res, Resource};
-use crate::system::{BoxError, Host, IntoSystem, Local, ParamError, System, Then};
+use crate::system::{BoxError, Host, IntoSystem, ParamError, System, Then};
 use crate::tick::{Kept, Run, Tick};
 use std::any::type_name;
 use std::marker::PhantomData;
@@ -89,77 +89,62 @@ pub fn resource_changed<T: Resource>(resource: Option<Res<'_, T>>) -> bool {
     resource.is_some_and(|resource| resource.is_changed())
 }
 
-/// Whether the resource exists and equals `value`, for states and modes.
+/// Whether the resource exists and equals `value`, for screens and modes.
+///
+/// For what is to happen once when a mode is entered or left, have whoever changes
+/// it send an event. Then nothing depends on who looks when:
 ///
 /// ```
-/// use flux_ecs::{IntoSystems, Resource, Schedule, World, condition::resource_equals};
+/// use flux_ecs::condition::resource_equals;
+/// use flux_ecs::{EventReader, IntoSystems, ResMut, Resource, Schedule, SystemSet, World};
 ///
-/// #[derive(Resource, PartialEq)]
+/// #[derive(Resource, Copy, Clone, PartialEq)]
 /// enum Screen {
 ///     Menu,
 ///     Game,
 /// }
+/// struct Changed {
+///     from: Screen,
+///     to: Screen,
+/// }
+/// #[derive(PartialEq, Debug)]
+/// struct Gameplay;
+/// impl SystemSet for Gameplay {}
+/// #[derive(Resource, Default)]
+/// struct Games { started: u32, saved: u32 }
 ///
+/// /// The one way to change it: from a system, `commands.queue(|world| go_to(world, ..))`.
+/// fn go_to(world: &mut World, to: Screen) {
+///     if let Some(from) = world.insert_resource(to).filter(|from| *from != to) {
+///         world.send_event(Changed { from, to });
+///     }
+/// }
+/// fn start_or_save(mut changes: EventReader<Changed>, mut games: ResMut<Games>) {
+///     for change in changes.read() {
+///         games.started += u32::from(change.to == Screen::Game);
+///         games.saved += u32::from(change.from == Screen::Game);
+///     }
+/// }
 /// fn play() {}
 ///
 /// let mut world = World::new();
 /// world.insert_resource(Screen::Menu);
+/// world.init_resource::<Games>();
 /// let mut schedule = Schedule::new();
-/// schedule.add(play.run_if(resource_equals(Screen::Game)));
-/// schedule.run(&mut world).unwrap();
+/// schedule.add((start_or_save, play.in_set(Gameplay)).chain());
+/// schedule.run_set_if(Gameplay, resource_equals(Screen::Game));
+/// for screen in [Screen::Menu, Screen::Game, Screen::Game, Screen::Menu, Screen::Game] {
+///     go_to(&mut world, screen);
+///     schedule.run(&mut world).unwrap();
+///     world.end_frame();
+/// }
+/// let games = world.resource::<Games>().unwrap();
+/// assert_eq!((games.started, games.saved), (2, 1));
 /// ```
 pub fn resource_equals<T: Resource + PartialEq>(
     value: T,
 ) -> impl Fn(Option<Res<'_, T>>) -> bool + Send + Sync + 'static {
     move |resource| resource.is_some_and(|resource| *resource == value)
-}
-
-/// Whether the resource has come to equal `value` since the condition was last
-/// asked: for what is to happen when a screen or mode is entered.
-///
-/// It only remembers what it saw when asked, so do not put it behind another
-/// condition that may say no.
-pub fn entered<T: Resource + PartialEq>(
-    value: T,
-) -> impl Fn(Local<'_, bool>, Option<Res<'_, T>>) -> bool + Send + Sync + 'static {
-    move |mut was, now| {
-        let is = now.is_some_and(|now| *now == value);
-        !std::mem::replace(&mut *was, is) && is
-    }
-}
-
-/// Whether the resource equalled `value` when the condition was last asked, and
-/// no longer does; see [`entered`].
-///
-/// ```
-/// use flux_ecs::{IntoSystems, ResMut, Resource, Schedule, World, condition::left};
-///
-/// #[derive(Resource, PartialEq)]
-/// enum Screen {
-///     Menu,
-///     Game,
-///     Pause,
-/// }
-/// #[derive(Resource, Default)]
-/// struct Saved(u32);
-///
-/// let mut world = World::new();
-/// world.init_resource::<Saved>();
-/// let mut schedule = Schedule::new();
-/// schedule.add((|mut saved: ResMut<Saved>| saved.0 += 1).run_if(left(Screen::Game)));
-/// for screen in [Screen::Menu, Screen::Pause, Screen::Game, Screen::Game, Screen::Pause] {
-///     world.insert_resource(screen);
-///     schedule.run(&mut world).unwrap();
-/// }
-/// assert_eq!(world.resource::<Saved>().unwrap().0, 1);
-/// ```
-pub fn left<T: Resource + PartialEq>(
-    value: T,
-) -> impl Fn(Local<'_, bool>, Option<Res<'_, T>>) -> bool + Send + Sync + 'static {
-    move |mut was, now| {
-        let is = now.is_some_and(|now| *now == value);
-        std::mem::replace(&mut *was, is) && !is
-    }
 }
 
 /// Whether any entity passes the filter.

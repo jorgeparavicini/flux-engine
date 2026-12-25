@@ -16,6 +16,7 @@ use crate::component::{Component, ComponentId, ComponentRef, WritesInPlace};
 use crate::entity::{Entity, Ties};
 use crate::event::Events;
 use crate::hash::FastSet;
+use crate::panics::{attempt, both, go_on};
 use crate::query::{QueryData, QueryFilter};
 use crate::relation::{OnTargetDespawn, Relation};
 use crate::resource::{Resource, Resources};
@@ -23,7 +24,6 @@ use crate::storage::Place;
 use crate::structure::{Structure, WorldId};
 use crate::tick::{Mut, Run, Stamp, Tick};
 use std::fmt;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 /// Entities with their components, and resources.
 ///
@@ -124,12 +124,12 @@ impl World {
         // Completed first: user code in between would find entities that
         // nothing has reacted to.
         let mut complete = Vec::with_capacity(bundles.size_hint().0);
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        let yielded = attempt(|| {
             bundles.for_each(|bundle| {
                 let mut incoming = spawner.complete(bundle);
                 complete.push((incoming.targets(), incoming));
             });
-        }));
+        });
         spawner.reserve(complete.len());
         let (targets, complete): (Vec<_>, Vec<_>) = complete.into_iter().unzip();
         let complete = complete.into_iter();
@@ -137,10 +137,12 @@ impl World {
         for (&entity, targets) in entities.iter().zip(&targets) {
             self.structure.link(entity, id, targets);
         }
-        if !entities.is_empty() {
-            self.reacting(|world| world.arrived_new(id, &entities));
-        }
-        result.unwrap_or_else(|panic| resume_unwind(panic));
+        let told = attempt(|| {
+            if !entities.is_empty() {
+                self.reacting(|world| world.arrived_new(id, &entities));
+            }
+        });
+        go_on(both(yielded, told));
         entities
     }
 
@@ -225,7 +227,9 @@ impl World {
         let is_observed = is_observed.intersects(Ties::OBSERVED);
         let observers = is_observed.then(|| self.forget_observers_of(entity));
         self.attempt(|world| world.structure.despawn(entity));
-        self.attempt(|_| drop(observers));
+        for observer in observers.into_iter().flatten() {
+            self.attempt(|_| drop(observer));
+        }
     }
 
     /// Destroys all entities there are now, as [`despawn`](Self::despawn) does.
@@ -523,10 +527,10 @@ impl World {
             last: Tick::ZERO,
             this: self.tick,
         };
-        let result = catch_unwind(AssertUnwindSafe(|| scope(self, cell.get_mut(run))));
+        let result = attempt(|| scope(self, cell.get_mut(run)));
         let replaced = self.resources.put_back::<T>(cell, run.this, self.tick);
-        drop(replaced);
-        Some(result.unwrap_or_else(|panic| resume_unwind(panic)))
+        let (result, ()) = go_on(both(result, attempt(|| drop(replaced))));
+        Some(result)
     }
 
     /// Sends an event to every [`EventReader`](crate::EventReader).
