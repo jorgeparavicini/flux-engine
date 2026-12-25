@@ -1,7 +1,6 @@
 //! The world: entities, components and resources, and what may be done to
 //! them with exclusive access.
 
-mod attempts;
 mod deferred;
 mod query_state;
 mod reactions;
@@ -10,7 +9,6 @@ pub use deferred::DeferredWorld;
 pub use query_state::QueryState;
 pub use reactions::{ObserverId, WORLD_REPLACED};
 
-use attempts::Attempts;
 use reactions::{Observers, UnderWay};
 
 use crate::bundle::{Bundle, BundleId};
@@ -97,12 +95,16 @@ impl World {
     pub fn spawn<B: Bundle>(&mut self, bundle: B) -> Entity {
         let of_type = self.structure.register_bundle::<B>();
         let id = of_type.id;
+        let is_reactive = self.structure.bundles.info(id).is_reactive;
         let mut spawner = self.structure.spawner(of_type, self.tick);
-        let entity = spawner.spawn(spawner.complete(bundle));
-        if self.structure.bundles.info(id).is_reactive {
-            self.structure.link(entity, id);
-            self.reacting(|world| world.arrived_new(id, &[entity]));
+        let mut incoming = spawner.complete(bundle);
+        if !is_reactive {
+            return spawner.spawn(incoming);
         }
+        let targets = incoming.targets();
+        let entity = spawner.spawn(incoming);
+        self.structure.link(entity, id, &targets);
+        self.reacting(|world| world.arrived_new(id, &[entity]));
         entity
     }
 
@@ -123,13 +125,17 @@ impl World {
         // nothing has reacted to.
         let mut complete = Vec::with_capacity(bundles.size_hint().0);
         let result = catch_unwind(AssertUnwindSafe(|| {
-            bundles.for_each(|bundle| complete.push(spawner.complete(bundle)));
+            bundles.for_each(|bundle| {
+                let mut incoming = spawner.complete(bundle);
+                complete.push((incoming.targets(), incoming));
+            });
         }));
         spawner.reserve(complete.len());
+        let (targets, complete): (Vec<_>, Vec<_>) = complete.into_iter().unzip();
         let complete = complete.into_iter();
         let entities: Vec<Entity> = complete.map(|bundle| spawner.spawn(bundle)).collect();
-        for &entity in &entities {
-            self.structure.link(entity, id);
+        for (&entity, targets) in entities.iter().zip(&targets) {
+            self.structure.link(entity, id, targets);
         }
         if !entities.is_empty() {
             self.reacting(|world| world.arrived_new(id, &entities));
@@ -156,21 +162,19 @@ impl World {
     ///
     /// Returns false if it was dead already.
     ///
-    /// If a hook or an observer panics, or a value when it is dropped, all that is
-    /// to be destroyed is, before the panic goes on.
+    /// If a value panics when it is dropped, the others of its entity leak, but all
+    /// entities that are to be destroyed are.
     pub fn despawn(&mut self, entity: Entity) -> bool {
         let Some((location, ties)) = self.structure.entities.whereabouts(entity) else {
             return false;
         };
         if self.structure.may_react_to_despawn(location, ties) {
             self.reacting(|world| {
-                let mut attempts = Attempts::new();
                 if ties.intersects(Ties::TARGET) {
-                    world.despawn_with_sources(entity, &mut attempts);
+                    world.despawn_with_sources(entity);
                 } else {
-                    world.despawn_one(entity, &mut attempts);
+                    world.despawn_one(entity);
                 }
-                attempts.finish();
             });
         } else {
             self.structure.despawn(entity);
@@ -178,7 +182,7 @@ impl World {
         true
     }
 
-    fn despawn_with_sources(&mut self, entity: Entity, attempts: &mut Attempts) {
+    fn despawn_with_sources(&mut self, entity: Entity) {
         // Depth first, noting each entity once all its sources are.
         let mut doomed = Vec::new();
         let mut seen = FastSet::default();
@@ -206,29 +210,22 @@ impl World {
         // Even those of entities that are about to die, which would outlive
         // their target otherwise.
         for (source, relation) in unlinked {
-            let structure = &mut self.structure;
-            let bundle = structure
-                .bundles
-                .register_single(relation, &structure.components);
-            attempts.attempt(|| self.leaving(source, bundle, true));
-            attempts.attempt(|| {
-                self.structure.remove(source, bundle, self.tick);
-            });
+            self.attempt(|world| world.remove_component(source, relation));
         }
         for entity in doomed {
-            self.despawn_one(entity, attempts);
+            self.despawn_one(entity);
         }
     }
 
-    fn despawn_one(&mut self, entity: Entity, attempts: &mut Attempts) {
+    fn despawn_one(&mut self, entity: Entity) {
         for id in self.structure.reacting_to_despawn(entity) {
-            attempts.attempt(|| self.notify_leaving(id, entity, true));
+            self.notify_leaving(id, entity, true);
         }
         let is_observed = self.structure.entities.ties(entity);
         let is_observed = is_observed.intersects(Ties::OBSERVED);
         let observers = is_observed.then(|| self.forget_observers_of(entity));
-        attempts.attempt(|| self.structure.despawn(entity));
-        attempts.attempt(|| drop(observers));
+        self.attempt(|world| world.structure.despawn(entity));
+        self.attempt(|_| drop(observers));
     }
 
     /// Destroys all entities there are now, as [`despawn`](Self::despawn) does.
@@ -236,13 +233,11 @@ impl World {
     pub fn despawn_all(&mut self) {
         let entities: Vec<Entity> = self.entities().collect();
         self.reacting(|world| {
-            let mut attempts = Attempts::new();
             for entity in entities {
-                attempts.attempt(|| {
+                world.attempt(|world| {
                     world.despawn(entity);
                 });
             }
-            attempts.finish();
         });
     }
 

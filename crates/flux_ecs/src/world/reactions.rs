@@ -1,6 +1,5 @@
 //! Calling hooks and observers, and applying what they recorded.
 
-use super::attempts::Attempts;
 use super::{DeferredWorld, World};
 use crate::Entity;
 use crate::bundle::BundleId;
@@ -14,7 +13,10 @@ use crate::relation::OnTargetDespawn;
 use crate::structure::Positions;
 use crate::structure::WorldId;
 use crate::system::{Host, IntoSystem, SystemError, SystemOutput, SystemRunner, fallible};
+use std::any::Any;
+use std::mem::forget;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 
 /// How long a chain of commands, each caused by the previous one, may get
@@ -48,12 +50,34 @@ pub struct UnderWay {
     /// The entities that those spawned. Some may still be waiting for their
     /// components.
     pub spawned: Vec<Entity>,
+    /// Relations to dead entities that a queued command is to end.
+    astray: Vec<(Entity, ComponentId)>,
+    /// The first panic of a hook, an observer or a destructor. It goes on once the
+    /// operation is complete.
+    panic: Mutex<Option<Panic>>,
+}
+
+type Panic = Box<dyn Any + Send>;
+
+/// Runs something that must not get in the way of a panic that is to go on.
+fn quietly(step: impl FnOnce()) {
+    if let Err(later) = catch_unwind(AssertUnwindSafe(step)) {
+        // It may panic yet again when it is dropped.
+        forget(later);
+    }
 }
 
 pub(super) struct Observer {
     number: u64,
     trigger: Trigger,
     system: SystemRunner<()>,
+}
+
+impl UnderWay {
+    fn first_panic(&mut self) -> &mut Option<Panic> {
+        let panic = self.panic.get_mut();
+        panic.unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Names an observer, to [remove](World::unobserve) it.
@@ -254,8 +278,10 @@ impl World {
     /// that are part of another leave their reactions to it, so a chain of
     /// them does not nest and may be of any length.
     ///
-    /// If anything panics, whatever is not applied yet is given up, along with
-    /// the entities it was to fill.
+    /// Hooks and observers that panic do not keep the operation from being
+    /// completed, nor others from being told. After that, whatever is not applied
+    /// yet is given up, along with the entities it was to fill, and the first
+    /// panic goes on.
     pub(crate) fn reacting<R>(&mut self, operation: impl FnOnce(&mut Self) -> R) -> R {
         if self.under_way.is_reacting {
             return operation(self);
@@ -263,20 +289,48 @@ impl World {
         self.under_way.is_reacting = true;
         // Kept out here, so that a panic does not drop user values while it
         // unwinds.
-        let mut pending = Vec::new();
+        let (mut output, mut pending) = (None, Vec::new());
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let result = operation(self);
+            output = Some(operation(self));
+            self.go_on_with_panic();
             self.apply_commands(&mut pending);
-            result
         }));
-        let UnderWay { queue, spawned, .. } = std::mem::take(&mut self.under_way);
-        result.unwrap_or_else(|panic| {
-            pending.push(queue);
-            self.despawn_unplaced(&spawned);
-            // The first panic is the one to tell about.
-            let _ = catch_unwind(AssertUnwindSafe(|| drop(pending)));
-            resume_unwind(panic)
-        })
+        let mut under_way = std::mem::take(&mut self.under_way);
+        if let Err(later) = result {
+            let panic = match under_way.first_panic().take() {
+                Some(first) => {
+                    forget(later);
+                    first
+                }
+                None => later,
+            };
+            quietly(|| drop(output));
+            self.despawn_unplaced(&under_way.spawned);
+            for (source, relation) in under_way.astray {
+                quietly(|| self.end_if_astray(source, relation));
+            }
+            quietly(|| drop((pending, under_way.queue)));
+            resume_unwind(panic);
+        }
+        output.expect("it did not panic")
+    }
+
+    /// Runs part of an operation that goes on even if this panics.
+    pub(super) fn attempt(&mut self, step: impl FnOnce(&mut Self)) {
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| step(self))) {
+            let first = self.under_way.first_panic();
+            if first.is_none() {
+                *first = Some(panic);
+            } else {
+                forget(panic);
+            }
+        }
+    }
+
+    fn go_on_with_panic(&mut self) {
+        if let Some(panic) = self.under_way.first_panic().take() {
+            resume_unwind(panic);
+        }
     }
 
     fn apply_commands(&mut self, pending: &mut Vec<CommandQueue>) {
@@ -295,6 +349,7 @@ impl World {
             if !queue.apply_next(self) {
                 pending.pop();
             }
+            self.go_on_with_panic();
             assert!(self.id() == id, "{WORLD_REPLACED}");
         }
     }
@@ -329,12 +384,12 @@ impl World {
         }
         let reserved = self.structure.adopt_reserved(&taken, failed);
 
-        let mut attempts = Attempts::new();
+        let mut result = Ok(());
         let id = self.id();
         for ((deferred, succeeded), share) in systems.iter_mut().zip(shares) {
             // Whatever was meant for another world is as good as failed.
             let applies = *succeeded && self.id() == id;
-            attempts.attempt(|| {
+            let settled = catch_unwind(AssertUnwindSafe(|| {
                 if applies {
                     self.reacting(|world| {
                         world.under_way.spawned.extend_from_slice(&reserved[share]);
@@ -347,9 +402,13 @@ impl World {
                     let queues = deferred.iter_mut().map(|deferred| &mut deferred.queue);
                     drop(queues.map(std::mem::take).collect::<Vec<_>>());
                 }
-            });
+            }));
+            match settled {
+                Err(later) if result.is_err() => forget(later),
+                settled => result = result.and(settled),
+            }
         }
-        attempts.result()
+        result
     }
 
     /// Runs `run`, which runs systems, as if nothing else was under way: what
@@ -379,8 +438,9 @@ impl World {
     fn despawn_unplaced(&mut self, entities: &[Entity]) {
         for &entity in entities {
             if self.is_alive(entity) && self.structure.entities.location(entity).is_none() {
-                // Something has panicked already, and none may be left behind.
-                let _ = catch_unwind(AssertUnwindSafe(|| self.despawn(entity)));
+                quietly(|| {
+                    self.despawn(entity);
+                });
             }
         }
     }
@@ -422,23 +482,37 @@ impl World {
     }
 
     /// If `source` points at a dead entity, queues what would have happened
-    /// had the target died just now. An entity that points at itself merely
-    /// loses the relation.
+    /// had the target died just now.
     fn check_target(&mut self, source: Entity, relation: ComponentId) {
-        let target = self.structure.target_of(source, relation);
-        let target = target.expect("just received");
-        if target != source && self.is_alive(target) {
+        if self.is_astray(source, relation) {
+            self.under_way.astray.push((source, relation));
+            self.under_way
+                .queue
+                .push(move |world| world.end_if_astray(source, relation));
+        }
+    }
+
+    fn is_astray(&self, source: Entity, relation: ComponentId) -> bool {
+        let links = self.structure.links(relation).expect("a relation");
+        let target = links.target(source);
+        target.is_some_and(|target| target == source || !self.is_alive(target))
+    }
+
+    /// Ends a relation to a dead entity as if that had died just now. An entity
+    /// that points at itself merely loses the relation.
+    fn end_if_astray(&mut self, source: Entity, relation: ComponentId) {
+        if !self.is_alive(source) || !self.is_astray(source, relation) {
             return;
         }
         let kind = self.structure.components.info(relation).relation;
         let policy = kind.expect("a relation").on_target_despawn;
-        self.under_way.queue.push(move |world| {
-            if policy == OnTargetDespawn::Despawn && source != target {
-                world.despawn(source);
-            } else if world.is_alive(source) {
-                world.remove_component(source, relation);
-            }
-        });
+        let links = self.structure.links(relation).expect("a relation");
+        let is_own_target = links.target(source) == Some(source);
+        if policy == OnTargetDespawn::Despawn && !is_own_target {
+            self.despawn(source);
+        } else {
+            self.remove_component(source, relation);
+        }
     }
 
     /// Reacts to those components of bundle `id` that `entity` has being
@@ -466,7 +540,7 @@ impl World {
             return;
         }
         if let Some(hook) = info.hooks.get(lifecycle) {
-            hook(&mut DeferredWorld::new(self), entities);
+            self.attempt(|world| hook(&mut DeferredWorld::new(world), entities));
         }
         let cause = Cause {
             entities,
@@ -483,10 +557,8 @@ impl World {
     fn run_observers(&mut self, trigger: Trigger, cause: Cause<'_>) {
         if let Some(mut observers) = self.observers.by_trigger.remove(&trigger) {
             let scope = Scope::Everywhere(trigger);
-            let run = || self.run_each(&mut observers, scope, trigger, cause);
-            let result = catch_unwind(AssertUnwindSafe(run));
+            self.run_each(&mut observers, scope, trigger, cause);
             self.observers.by_trigger.insert(trigger, observers);
-            result.unwrap_or_else(|panic| resume_unwind(panic));
         }
         for entity in cause.entities {
             if !self
@@ -505,10 +577,8 @@ impl World {
                 ..cause
             };
             let scope = Scope::At(*entity);
-            let run = || self.run_each(&mut observers, scope, trigger, cause);
-            let result = catch_unwind(AssertUnwindSafe(run));
+            self.run_each(&mut observers, scope, trigger, cause);
             self.observers.by_entity.insert(*entity, observers);
-            result.unwrap_or_else(|panic| resume_unwind(panic));
         }
     }
 
@@ -526,7 +596,7 @@ impl World {
                     observer: Some(id),
                     ..cause
                 };
-                self.run_observer(&mut observer.system, cause);
+                self.attempt(|world| world.run_observer(&mut observer.system, cause));
             }
         }
     }

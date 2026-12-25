@@ -6,6 +6,7 @@ use crate::access::{QueryAccess, SystemAccess};
 use crate::command::{Commands, Deferred};
 use crate::component::ComponentId;
 use crate::entity::{Entity, Lane};
+use crate::hash::FastSet;
 use crate::query::{PreparedQuery, Query, QueryData, QueryFilter, SingleError, prepare};
 use crate::relation::{Links, Relation};
 use crate::resource::{Resource, ResourceId};
@@ -622,15 +623,13 @@ impl<'w, R: Relation> Sources<'w, R> {
     /// Everything above `source`: the entity it points at, the one that points at,
     /// and so on. Ends before anything comes again.
     pub fn above(self, source: Entity) -> impl Iterator<Item = Entity> + use<'w, R> {
-        let mut seen = vec![source];
+        let (mut last, mut seen) = (source, FastSet::default());
         std::iter::from_fn(move || {
-            let target = self.links.target(*seen.last()?)?;
-            if seen.contains(&target) {
-                return None;
-            }
-            seen.push(target);
-            Some(target)
+            seen.insert(last);
+            last = self.links.target(last)?;
+            (!seen.contains(&last)).then_some(last)
         })
+        .fuse()
     }
 
     /// Whether `source`, which is alive, lost its `R` since this system last

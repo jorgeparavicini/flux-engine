@@ -234,7 +234,8 @@ impl<'w> Stamp<'w> {
 /// # world.run_system(draw_bars).unwrap();
 /// ```
 ///
-/// Only for components that are [`Tracked`](crate::Tracked), and resources.
+/// Only for components that are [`Tracked`](crate::Tracked) or
+/// [`Immutable`](crate::Immutable), and for resources.
 pub struct Ref<'w, T> {
     value: &'w T,
     ticks: TicksRef<'w>,

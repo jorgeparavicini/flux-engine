@@ -70,8 +70,8 @@ frame.add(listen);
 for _ in 0..3 {
     world.signal_at(player, Hit(3));
     frame.run(&mut world)?;
-    // Without this, events are kept forever. With fixed steps, only do it once
-    // each has run since.
+    // Without this, events are kept forever. With fixed steps, call it only
+    // once every schedule that has them has run since the last call.
     world.end_frame();
 }
 assert_eq!(world.get::<Health>(player).unwrap().0, 1);

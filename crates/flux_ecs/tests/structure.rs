@@ -1186,6 +1186,10 @@ fn a_second_panic_leaves_nobody_behind() {
 #[test]
 fn despawning_goes_through_with_it() {
     #[derive(Component)]
+    struct Armor(#[expect(dead_code, reason = "a value to lose")] u32);
+    #[derive(Resource, Default)]
+    struct Told(u32);
+    #[derive(Component)]
     #[component(on_remove = protest)]
     struct Guarded;
     fn protest(_: &mut DeferredWorld<'_>, entities: &[Entity]) {
@@ -1203,24 +1207,31 @@ fn despawning_goes_through_with_it() {
     struct Likes(Entity);
     let build = |world: &mut World| {
         let root = world.spawn(Health(1));
-        let first = world.spawn((Guarded, ChildOf(root)));
+        let first = world.spawn((Guarded, Armor(1), ChildOf(root)));
         let second = world.spawn((Explosive, ChildOf(root)));
         let below = world.spawn((Guarded, ChildOf(second)));
         let friend = world.spawn((Health(2), Likes(root)));
-        world.observe_at(first, |on: On<Remove, Guarded>| {
+        world.observe_at(first, |on: On<Remove, Armor>, mut told: ResMut<Told>| {
+            told.0 += 1;
             assert!(on.entities().is_empty(), "observer");
+        });
+        world.observe_at(first, |_: On<Remove, Armor>, mut told: ResMut<Told>| {
+            told.0 += 1;
         });
         ([root, first, second, below], friend)
     };
     let mut world = World::new();
+    world.init_resource::<Told>();
     let (doomed, friend) = build(&mut world);
     catch_unwind(AssertUnwindSafe(|| world.despawn(doomed[0]))).unwrap_err();
     assert!(doomed.iter().all(|&entity| !world.is_alive(entity)));
     assert_eq!(world.entities().collect::<Vec<_>>(), [friend]);
     assert!(!world.has::<Likes>(friend) && world.sources::<Likes>(doomed[0]).is_empty());
+    assert_eq!(world.resource::<Told>().unwrap().0, 2, "both are told");
     // And everything still works.
     build(&mut world);
     catch_unwind(AssertUnwindSafe(|| world.despawn_all())).unwrap_err();
+    assert_eq!(world.resource::<Told>().unwrap().0, 4);
     assert!(world.is_empty());
     let root = world.spawn(Health(1));
     let child = world.spawn(ChildOf(root));
@@ -1263,4 +1274,126 @@ fn what_an_observer_holds_is_dropped_when_its_entity_is_gone() {
     });
     catch_unwind(AssertUnwindSafe(|| world.despawn(entity))).unwrap_err();
     assert!(!world.is_alive(entity) && world.is_empty());
+}
+
+/// Hooks come in pairs around every value, whoever else panics.
+#[test]
+fn a_panicking_hook_keeps_nothing_from_happening() {
+    #[derive(Resource, Default, PartialEq, Debug)]
+    struct Listed(usize);
+    fn list(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
+        world.resource_mut::<Listed>().unwrap().0 += entities.len();
+    }
+    fn unlist(world: &mut DeferredWorld<'_>, entities: &[Entity]) {
+        world.resource_mut::<Listed>().unwrap().0 -= entities.len();
+    }
+    fn protest(_: &mut DeferredWorld<'_>, _: &[Entity]) {
+        panic!("protest");
+    }
+    #[derive(Component)]
+    #[component(on_insert = list, on_discard = unlist)]
+    struct Before;
+    #[derive(Component)]
+    #[component(on_add = protest, on_remove = protest)]
+    struct Grumpy(#[expect(dead_code, reason = "freed exactly once")] Box<u32>);
+    #[derive(Component)]
+    #[component(on_insert = list, on_discard = unlist)]
+    struct After;
+    type All = (Before, Grumpy, After);
+
+    let mut world = World::new();
+    world.init_resource::<Listed>();
+    let listed = |world: &World| world.resource::<Listed>().unwrap().0;
+    let protests = |run: &mut dyn FnMut()| {
+        let panic = catch_unwind(AssertUnwindSafe(run)).unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"protest"));
+    };
+    let entity = world.spawn(());
+    let grumpy = || Grumpy(Box::new(1));
+    protests(&mut || {
+        world.insert(entity, (Before, grumpy(), After));
+    });
+    assert!(world.has::<Before>(entity) && world.has::<Grumpy>(entity));
+    assert_eq!((world.has::<After>(entity), listed(&world)), (true, 2));
+    // Nobody protests against a replacement.
+    assert!(world.insert(entity, (Before, grumpy(), After)));
+    assert_eq!(listed(&world), 2);
+    protests(&mut || {
+        world.remove::<All>(entity);
+    });
+    assert_eq!((world.components(entity).count(), listed(&world)), (0, 0));
+    protests(&mut || {
+        world.insert(entity, grumpy());
+    });
+    protests(&mut || {
+        world.take::<Grumpy>(entity);
+    });
+    assert!(!world.has::<Grumpy>(entity));
+    protests(&mut || {
+        world.spawn_batch((0..3).map(|_| (Before, grumpy(), After)));
+    });
+    assert_eq!((world.len(), listed(&world)), (4, 6));
+    protests(&mut || world.despawn_all());
+    assert_eq!((world.len(), listed(&world)), (0, 0));
+}
+
+/// Pointing at a dead entity is as if it had died just after, even if something
+/// panics in between.
+#[test]
+fn a_panic_leaves_no_relation_to_the_dead() {
+    #[derive(Component)]
+    struct Bullet;
+    #[derive(Component)]
+    #[component(relation)]
+    struct AimedAt(Entity);
+    #[derive(Resource)]
+    struct Runs(u32);
+    let mut world = World::new();
+    let ship = world.spawn(());
+    world.despawn(ship);
+    let gun = world.spawn(());
+    world.observe(|_: On<Add, Bullet>, runs: ResMut<Runs>| assert!(runs.0 == 0, "jammed"));
+    world.insert_resource(Runs(1));
+    for _ in 0..2 {
+        let fire = AssertUnwindSafe(|| {
+            world.spawn((Bullet, ChildOf(ship)));
+        });
+        catch_unwind(fire).unwrap_err();
+        assert_eq!(world.entities().collect::<Vec<_>>(), [gun]);
+        let aim = AssertUnwindSafe(|| world.insert(gun, (Bullet, AimedAt(ship))));
+        catch_unwind(aim).unwrap_err();
+        assert!(world.has::<Bullet>(gun) && !world.has::<AimedAt>(gun));
+        assert_eq!(world.sources::<AimedAt>(ship), []);
+        world.remove::<Bullet>(gun);
+    }
+}
+
+/// A relation is asked for its target once, and before anything changes.
+#[test]
+fn a_relation_that_does_not_answer_changes_nothing() {
+    use flux_ecs::__private::RelationKind;
+    use flux_ecs::{Immutable, OnTargetDespawn, Relation};
+    struct Fussy(Option<Entity>);
+    impl Component for Fussy {
+        const RELATION: Option<RelationKind> = Some(RelationKind::of::<Self>());
+        type Writes = Immutable;
+    }
+    impl Relation for Fussy {
+        const ON_TARGET_DESPAWN: OnTargetDespawn = OnTargetDespawn::Despawn;
+        fn target(&self) -> Entity {
+            self.0.expect("no target")
+        }
+    }
+    let mut world = World::new();
+    let target = world.spawn(());
+    let source = world.spawn(Fussy(Some(target)));
+    catch_unwind(AssertUnwindSafe(|| world.insert(source, Fussy(None)))).unwrap_err();
+    catch_unwind(AssertUnwindSafe(|| world.spawn(Fussy(None)))).unwrap_err();
+    let mixed = [Some(target), None].map(Fussy);
+    catch_unwind(AssertUnwindSafe(|| world.spawn_batch(mixed))).unwrap_err();
+    // What the batch yielded before is there.
+    assert_eq!(world.len(), 3);
+    assert_eq!(world.sources::<Fussy>(target).len(), 2);
+    world.despawn(target);
+    assert!(world.is_empty());
 }

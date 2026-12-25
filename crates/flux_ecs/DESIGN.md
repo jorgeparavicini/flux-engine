@@ -152,8 +152,10 @@ does all the work, so chains of reactions do not nest. A schedule or system that
 runs within a command is the exception: it is complete when it returns, like
 anywhere else.
 
-That operation is also where a panic is dealt with: whatever was still to be
-applied is given up, along with entities that were waiting for it. Observers are
+That operation is also where a panic is dealt with. Hooks, observers and
+destructors that panic keep neither the change from being completed nor others
+from being told. Then whatever was still to be applied is given up, along with
+entities that were waiting for it, and the first panic goes on. Observers are
 back in place by then, and ids that a panicking one reserved are used up. The
 commands of each system are an operation of their own. So a panic, in a system or
 in one of its commands, costs the other systems nothing: what they recorded is

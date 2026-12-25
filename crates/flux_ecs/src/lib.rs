@@ -65,9 +65,9 @@
 //! | act at once when something happens | [`World::observe`] with [`On`], [`Signal`]; [`Hooks`] for a component's author |
 //! | process only what changed | [`Changed`], [`Added`], [`MaybeChanged`], [`Ref`] |
 //! | put entities in a hierarchy | [`ChildOf`], [`propagate`]; [`Relation`] for other links |
-//! | walk a hierarchy | [`Sources::of`], [`Sources::below`], [`Sources::above`] |
+//! | walk a hierarchy | in a system [`Sources::of`], [`Sources::below`], [`Sources::above`]; elsewhere [`World::sources`] |
 //! | order systems | [`before`](IntoSystems::before), [`after`](IntoSystems::after), [`chain`](IntoSystems::chain), [`SystemSet`] |
-//! | have screens and modes | [`Schedule::run_set_if`] with [`condition::resource_equals`]; [`condition::resource_changed`] for the moment of entering one, written with [`Mut::set_if_neq`]; the same with [`condition::not`] of the other for having left one |
+//! | have screens and modes | a resource, and [`Schedule::run_set_if`] with [`condition::resource_equals`]; [`condition::entered`] and [`condition::left`] |
 //! | package a feature | a function of `&mut World` and `&mut Schedule`; [`World::init_resource`] for its settings |
 //! | run systems only sometimes | [`run_if`](IntoSystems::run_if), [`condition`] |
 //! | use several threads within a system | [`Query::par_for_each`], [`Query::par_filter_map`] |

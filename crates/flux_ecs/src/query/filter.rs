@@ -270,8 +270,9 @@ macro_rules! tick_filter {
 tick_filter! {
     /// Passes entities that received their `T` since the query's last run.
     ///
-    /// Only for components that are [`Tracked`](crate::Tracked): declare them
-    /// with `#[component(tracked)]`.
+    /// Only for components that are [`Tracked`](crate::Tracked) or
+    /// [`Immutable`](crate::Immutable), as relations are: declare them with
+    /// `#[component(tracked)]` or `#[component(immutable)]`.
     Added where TracksRows;
     tick: added;
     precise: true;
@@ -281,8 +282,10 @@ tick_filter! {
     /// Passes entities whose `T` was added or written since the query's last
     /// run.
     ///
-    /// Only for components that are [`Tracked`](crate::Tracked): declare them
-    /// with `#[component(tracked)]`. For others there is [`MaybeChanged`].
+    /// Only for components that are [`Tracked`](crate::Tracked) or
+    /// [`Immutable`](crate::Immutable), as relations are: declare them with
+    /// `#[component(tracked)]` or `#[component(immutable)]`. For others there is
+    /// [`MaybeChanged`].
     ///
     /// ```
     /// use flux_ecs::{Changed, Component, Query, World};

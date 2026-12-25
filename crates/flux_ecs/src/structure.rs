@@ -166,6 +166,29 @@ impl<B: Bundle> Incoming<B> {
         }
     }
 
+    /// Asks the bundle's relations for their targets, in visiting order. This runs
+    /// user code, so it comes before anything changes, and nobody asks again.
+    pub fn targets(&mut self) -> Vec<Entity> {
+        struct Reader(Vec<Entity>);
+        impl Visitor for Reader {
+            unsafe fn field<T: Component>(&mut self, value: *mut T) {
+                if let Some(kind) = T::RELATION {
+                    // SAFETY: it is a `T`, which the kind describes.
+                    self.0.push(unsafe { kind.target(value.cast()) });
+                }
+            }
+        }
+
+        assert!(
+            self.held.0 == Positions::ALL.0,
+            "values have been moved out"
+        );
+        let mut reader = Reader(Vec::new());
+        // SAFETY: the bundle is ours, and holds all its values.
+        unsafe { B::visit(&raw mut *self.bundle, &mut reader) };
+        reader.0
+    }
+
     /// The components that hold a value: all of them until inserted, then
     /// those that replaced one.
     pub const fn held(&self) -> Positions {
@@ -208,6 +231,8 @@ impl<B: Bundle> Drop for Incoming<B> {
 /// and observers, which cannot move anything.
 pub struct Insertion<B: Bundle> {
     incoming: Incoming<B>,
+    /// Where the bundle's relations point, if it has any.
+    targets: Option<Vec<Entity>>,
     bundle: BundleId,
     entity: Entity,
     location: Option<Location>,
@@ -494,12 +519,12 @@ impl Structure {
             let from = location.map_or(TableId::EMPTY, |location| location.table);
             let plan = self.insert_plan(from, id);
             let plan = &self.inserts.list[plan];
-            incoming.defaults =
-                make_defaults(plan, self.bundles.info(id), &self.components, |id| {
-                    self.find(entity, id).is_some()
-                });
+            let has = |id| self.find(entity, id).is_some();
+            incoming.defaults = make_defaults(plan, self.bundles.info(id), &self.components, has);
         }
+        let has_relations = !self.bundles.info(id).relations.is_empty();
         Some(Insertion {
+            targets: has_relations.then(|| incoming.targets()),
             incoming,
             bundle: id,
             entity,
@@ -512,6 +537,7 @@ impl Structure {
     pub(crate) fn insert<B: Bundle>(&mut self, insertion: Insertion<B>, tick: Tick) -> Inserted<B> {
         let Insertion {
             mut incoming,
+            targets,
             bundle: id,
             entity,
             location,
@@ -574,7 +600,9 @@ impl Structure {
         if ties.union(plan.sets) != ties {
             self.entities.tie(entity, plan.sets);
         }
-        self.link(entity, id);
+        if let Some(targets) = targets {
+            self.link(entity, id, &targets);
+        }
         Inserted {
             replaced: incoming,
             required: received,
@@ -601,21 +629,10 @@ impl Structure {
         reserved
     }
 
-    /// The entity that `entity`'s relation `id` points at.
-    #[must_use]
-    pub(crate) fn target_of(&self, entity: Entity, id: ComponentId) -> Option<Entity> {
-        let kind = self.components.info(id).relation?;
-        let place = self.find(entity, id)?;
-        // SAFETY: it holds the relation that `kind` describes.
-        Some(unsafe { kind.target(place.value) })
-    }
-
     /// Brings the links of `entity` up to date with the relations in bundle
-    /// `id`, which it just received.
-    pub(crate) fn link(&mut self, entity: Entity, id: BundleId) {
-        for position in 0..self.bundles.info(id).relations.len() {
-            let relation = self.bundles.info(id).relations[position];
-            let target = self.target_of(entity, relation).expect("just received");
+    /// `id`, which it just received and which point at `targets`.
+    pub(crate) fn link(&mut self, entity: Entity, id: BundleId, targets: &[Entity]) {
+        for (&relation, &target) in self.bundles.info(id).relations.iter().zip(targets) {
             let index = self.relations.iter_mut().find(|index| index.id == relation);
             let links = &mut index.expect("registered as a relation").links;
             links.link(entity, target);

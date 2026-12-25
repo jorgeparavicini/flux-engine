@@ -23,7 +23,7 @@ use crate::entity::Lane;
 use crate::event::EventReader;
 use crate::query::{Query, QueryFilter};
 use crate::resource::{Res, Resource};
-use crate::system::{BoxError, Host, IntoSystem, ParamError, System, Then};
+use crate::system::{BoxError, Host, IntoSystem, Local, ParamError, System, Then};
 use crate::tick::{Kept, Run, Tick};
 use std::any::type_name;
 use std::marker::PhantomData;
@@ -112,6 +112,54 @@ pub fn resource_equals<T: Resource + PartialEq>(
     value: T,
 ) -> impl Fn(Option<Res<'_, T>>) -> bool + Send + Sync + 'static {
     move |resource| resource.is_some_and(|resource| *resource == value)
+}
+
+/// Whether the resource has come to equal `value` since the condition was last
+/// asked: for what is to happen when a screen or mode is entered.
+///
+/// It only remembers what it saw when asked, so do not put it behind another
+/// condition that may say no.
+pub fn entered<T: Resource + PartialEq>(
+    value: T,
+) -> impl Fn(Local<'_, bool>, Option<Res<'_, T>>) -> bool + Send + Sync + 'static {
+    move |mut was, now| {
+        let is = now.is_some_and(|now| *now == value);
+        !std::mem::replace(&mut *was, is) && is
+    }
+}
+
+/// Whether the resource equalled `value` when the condition was last asked, and
+/// no longer does; see [`entered`].
+///
+/// ```
+/// use flux_ecs::{IntoSystems, ResMut, Resource, Schedule, World, condition::left};
+///
+/// #[derive(Resource, PartialEq)]
+/// enum Screen {
+///     Menu,
+///     Game,
+///     Pause,
+/// }
+/// #[derive(Resource, Default)]
+/// struct Saved(u32);
+///
+/// let mut world = World::new();
+/// world.init_resource::<Saved>();
+/// let mut schedule = Schedule::new();
+/// schedule.add((|mut saved: ResMut<Saved>| saved.0 += 1).run_if(left(Screen::Game)));
+/// for screen in [Screen::Menu, Screen::Pause, Screen::Game, Screen::Game, Screen::Pause] {
+///     world.insert_resource(screen);
+///     schedule.run(&mut world).unwrap();
+/// }
+/// assert_eq!(world.resource::<Saved>().unwrap().0, 1);
+/// ```
+pub fn left<T: Resource + PartialEq>(
+    value: T,
+) -> impl Fn(Local<'_, bool>, Option<Res<'_, T>>) -> bool + Send + Sync + 'static {
+    move |mut was, now| {
+        let is = now.is_some_and(|now| *now == value);
+        std::mem::replace(&mut *was, is) && !is
+    }
 }
 
 /// Whether any entity passes the filter.
