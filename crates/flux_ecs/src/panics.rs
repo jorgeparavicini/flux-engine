@@ -22,7 +22,14 @@ pub fn both<A, B>(first: thread::Result<A>, second: thread::Result<B>) -> thread
             ignore(later);
             Err(first)
         }
-        (Err(panic), Ok(_)) | (Ok(_), Err(panic)) => Err(panic),
+        (Err(panic), Ok(value)) => {
+            quietly(|| drop(value));
+            Err(panic)
+        }
+        (Ok(value), Err(panic)) => {
+            quietly(|| drop(value));
+            Err(panic)
+        }
     }
 }
 

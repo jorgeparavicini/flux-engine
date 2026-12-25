@@ -1403,6 +1403,14 @@ fn a_relation_that_does_not_answer_changes_nothing() {
 #[test]
 fn an_operation_within_a_command_panics_where_it_is_called() {
     #[derive(Component)]
+    #[component(on_remove = protest)]
+    struct Volatile;
+    impl Drop for Volatile {
+        fn drop(&mut self) {
+            panic!("destructor");
+        }
+    }
+    #[derive(Component)]
     #[component(on_add = protest, on_remove = protest)]
     struct Grumpy;
     fn protest(_: &mut DeferredWorld<'_>, _: &[Entity]) {
@@ -1415,6 +1423,11 @@ fn an_operation_within_a_command_panics_where_it_is_called() {
             let entity = world.spawn(Health(1));
             let caught = catch_unwind(AssertUnwindSafe(|| world.insert(entity, Grumpy)));
             assert!(caught.is_err() && world.has::<Grumpy>(entity));
+            // The hook comes first, whatever the destructor does.
+            world.insert(entity, Volatile);
+            let caught = catch_unwind(AssertUnwindSafe(|| world.remove::<Volatile>(entity)));
+            assert_eq!(caught.unwrap_err().downcast_ref::<&str>(), Some(&"protest"));
+            assert!(!world.has::<Volatile>(entity));
             let caught = catch_unwind(AssertUnwindSafe(|| world.despawn(entity)));
             assert!(caught.is_err() && !world.is_alive(entity));
             world.resource_mut::<Steps>().unwrap().0.push("dealt with");
@@ -1467,7 +1480,7 @@ fn giving_up_commands_gives_up_all_of_them() {
     };
     let mut world = World::new();
     let mut schedule = Schedule::new();
-    schedule.add((fail, peer));
+    schedule.add((fail, peer)).single_threaded(true);
     let panic = catch_unwind(AssertUnwindSafe(|| schedule.run(&mut world))).unwrap_err();
     assert_eq!(panic.downcast_ref::<String>().unwrap(), "a");
     assert_eq!((dropped.load(Ordering::Relaxed), world.len()), (4, 1));
@@ -1511,4 +1524,12 @@ fn the_first_of_several_panics_goes_on() {
         });
     });
     assert_eq!(message, "scope");
+    let message = first(&mut || {
+        let work = |mut commands: Commands| {
+            commands.queue(|_| panic!("command"));
+            Bomb
+        };
+        drop(world.run_system(work));
+    });
+    assert_eq!(message, "command");
 }

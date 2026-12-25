@@ -9,6 +9,7 @@ use crate::relation::ChildOf;
 use crate::system::{IntoSystem, Local, ParamSet, Sources};
 use crate::threads::{self, Scope};
 use crate::tick::Mut;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex, PoisonError};
 
 type Roots<'w, 's, L, G> =
@@ -138,7 +139,7 @@ where
             let siblings = children.of(entity);
             (mark != Mark::Nothing && !siblings.is_empty()).then(|| Below {
                 siblings,
-                parent: Arc::new(global.clone()),
+                parent: Snapshot::Own(global.clone()),
                 is_new,
             })
         };
@@ -265,12 +266,40 @@ impl FirstPanic {
     }
 }
 
+/// The value of a parent.
+enum Snapshot<G> {
+    Own(G),
+    /// For those who visit parts of the siblings. Cloning a `Global` is up to the
+    /// user, who must not notice how the work is split.
+    Shared(Arc<G>),
+}
+
+impl<G> Snapshot<G> {
+    /// The same twice.
+    fn split(self) -> (Self, Self) {
+        let shared = match self {
+            Self::Own(value) => Arc::new(value),
+            Self::Shared(value) => value,
+        };
+        (Self::Shared(Arc::clone(&shared)), Self::Shared(shared))
+    }
+}
+
+impl<G> Deref for Snapshot<G> {
+    type Target = G;
+
+    fn deref(&self) -> &G {
+        match self {
+            Self::Own(value) => value,
+            Self::Shared(value) => value,
+        }
+    }
+}
+
 /// Entities to visit: the children of one parent.
 struct Below<'w, G> {
     siblings: &'w [Entity],
-    /// Shared by those who visit parts of the siblings, as cloning a `Global` is
-    /// up to the user, who must not notice how the work is split.
-    parent: Arc<G>,
+    parent: Snapshot<G>,
     /// Whether the parent or anything above it had news.
     is_new: bool,
 }
@@ -305,13 +334,14 @@ where
                 && below.siblings.len() > SPLIT
             {
                 let (left, right) = below.siblings.split_at(below.siblings.len() / 2);
-                let right = Below {
-                    siblings: right,
-                    parent: Arc::clone(&below.parent),
-                    ..below
+                let (parent, same) = below.parent.split();
+                let half = |siblings, parent| Below {
+                    siblings,
+                    parent,
+                    is_new: below.is_new,
                 };
-                leave_to_others(scope, vec![right]);
-                below.siblings = left;
+                leave_to_others(scope, vec![half(right, same)]);
+                below = half(left, parent);
             }
             for &entity in below.siblings {
                 // SAFETY: guaranteed by the caller.
@@ -350,7 +380,7 @@ where
         let siblings = self.children.of(entity);
         (!siblings.is_empty()).then(|| Below {
             siblings,
-            parent: Arc::new(global.clone()),
+            parent: Snapshot::Own(global.clone()),
             is_new,
         })
     }

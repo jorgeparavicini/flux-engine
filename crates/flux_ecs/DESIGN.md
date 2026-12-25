@@ -155,7 +155,8 @@ anywhere else.
 That operation is also where a panic is dealt with. Hooks, observers and
 destructors that panic keep neither the change from being completed nor others
 from being told. Then whatever was still to be applied is given up, along with
-entities that were waiting for it, and the first panic goes on. Observers are
+entities that were waiting for it, and the first panic goes on. An operation
+within a command goes on with its own panic where it was called. Observers are
 back in place by then, and ids that a panicking one reserved are used up. The
 commands of each system are an operation of their own. So a panic, in a system or
 in one of its commands, costs the other systems nothing: what they recorded is

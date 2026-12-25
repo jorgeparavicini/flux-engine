@@ -3,13 +3,12 @@ use super::{Around, Node, ScheduleError, pool};
 use crate::World;
 use crate::command::Deferred;
 use crate::entity::Lane;
-use crate::panics::{attempt, both, go_on};
+use crate::panics::{Panic, attempt, both, go_on};
 use crate::resource::NonSendResources;
 use crate::system::{Host, SystemError};
 use crate::threads;
 use crate::tick::Tick;
 use crate::world::WORLD_REPLACED;
-use std::any::Any;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -41,7 +40,7 @@ impl Progress {
 /// What went wrong in a step.
 enum Mishap {
     Error(SystemError),
-    Panic(Box<dyn Any + Send>),
+    Panic(Panic),
 }
 
 /// Runs the plan's stages. Reports every failure at the end.

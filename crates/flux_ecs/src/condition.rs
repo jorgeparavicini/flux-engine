@@ -92,7 +92,7 @@ pub fn resource_changed<T: Resource>(resource: Option<Res<'_, T>>) -> bool {
 /// Whether the resource exists and equals `value`, for screens and modes.
 ///
 /// For what is to happen once when a mode is entered or left, have whoever changes
-/// it send an event. Then nothing depends on who looks when:
+/// it send an event. Read that in a system which the mode does not switch off:
 ///
 /// ```
 /// use flux_ecs::condition::resource_equals;
@@ -103,8 +103,8 @@ pub fn resource_changed<T: Resource>(resource: Option<Res<'_, T>>) -> bool {
 ///     Menu,
 ///     Game,
 /// }
-/// struct Changed {
-///     from: Screen,
+/// struct ScreenChanged {
+///     from: Option<Screen>,
 ///     to: Screen,
 /// }
 /// #[derive(PartialEq, Debug)]
@@ -115,20 +115,20 @@ pub fn resource_changed<T: Resource>(resource: Option<Res<'_, T>>) -> bool {
 ///
 /// /// The one way to change it: from a system, `commands.queue(|world| go_to(world, ..))`.
 /// fn go_to(world: &mut World, to: Screen) {
-///     if let Some(from) = world.insert_resource(to).filter(|from| *from != to) {
-///         world.send_event(Changed { from, to });
+///     let from = world.insert_resource(to);
+///     if from != Some(to) {
+///         world.send_event(ScreenChanged { from, to });
 ///     }
 /// }
-/// fn start_or_save(mut changes: EventReader<Changed>, mut games: ResMut<Games>) {
+/// fn start_or_save(mut changes: EventReader<ScreenChanged>, mut games: ResMut<Games>) {
 ///     for change in changes.read() {
 ///         games.started += u32::from(change.to == Screen::Game);
-///         games.saved += u32::from(change.from == Screen::Game);
+///         games.saved += u32::from(change.from == Some(Screen::Game));
 ///     }
 /// }
 /// fn play() {}
 ///
 /// let mut world = World::new();
-/// world.insert_resource(Screen::Menu);
 /// world.init_resource::<Games>();
 /// let mut schedule = Schedule::new();
 /// schedule.add((start_or_save, play.in_set(Gameplay)).chain());

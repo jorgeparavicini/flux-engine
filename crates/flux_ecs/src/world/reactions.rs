@@ -275,12 +275,10 @@ impl World {
             // Whoever called this learns of its panic, but not of an earlier one,
             // which goes on when all is done.
             let is_first = self.under_way.first_panic().is_none();
-            let output = operation(self);
-            if is_first && let Some(panic) = self.under_way.first_panic().take() {
-                quietly(|| drop(output));
-                raise(panic);
-            }
-            return output;
+            let result = attempt(|| operation(self));
+            let noted = is_first.then(|| self.under_way.first_panic().take());
+            let noted = noted.flatten().map_or(Ok(()), Err);
+            return go_on(both(noted, result)).1;
         }
         self.under_way.is_reacting = true;
         // Kept out here, so that a panic does not drop user values while it

@@ -29,6 +29,11 @@ use std::any::TypeId;
 /// `#[component(relation = despawn)]` despawns the sources with their target
 /// instead of unlinking them. Relations are replaced, never changed in place,
 /// which is what keeps the index in step.
+///
+/// A target that is dead already is treated as if it had died just after: the
+/// source loses the relation or, with `despawn`, is despawned. So what
+/// [`World::spawn`](crate::World::spawn) returns may be dead. An entity that
+/// targets itself only loses the relation.
 pub trait Relation: Component<Writes = Immutable> {
     /// What becomes of the sources when their target is despawned.
     const ON_TARGET_DESPAWN: OnTargetDespawn;
@@ -46,7 +51,8 @@ pub enum OnTargetDespawn {
     Despawn,
 }
 
-/// The parent of an entity. Children are despawned with their parent.
+/// The parent of an entity. Children are despawned with their parent, and at once
+/// if that is dead already.
 #[derive(Component, Copy, Clone, PartialEq, Eq, Debug)]
 #[component(relation = despawn)]
 pub struct ChildOf(pub Entity);

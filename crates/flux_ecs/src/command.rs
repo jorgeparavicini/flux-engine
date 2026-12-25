@@ -304,8 +304,8 @@ pub struct EntityCommands<'c, 'w, 's> {
 }
 
 impl EntityCommands<'_, '_, '_> {
-    #[must_use]
     /// The entity these commands are for.
+    #[must_use]
     pub const fn id(&self) -> Entity {
         self.entity
     }

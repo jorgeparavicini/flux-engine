@@ -578,9 +578,12 @@ impl World {
     /// assert_eq!(world.resource::<Jumps>().unwrap().0, 9);
     /// ```
     pub fn end_frame(&mut self) {
+        let mut result = Ok(());
         for index in 0..self.end_frame.len() {
-            self.end_frame[index](self);
+            // Events are dropped, which runs user code.
+            result = both(result, attempt(|| self.end_frame[index](self))).map(drop);
         }
+        go_on(result);
     }
 }
 
