@@ -40,12 +40,14 @@ pub fn join<A: Send, B: Send>(
     first: impl FnOnce() -> A + Send,
     second: impl FnOnce() -> B + Send,
 ) -> (A, B) {
-    if have_help() {
+    // Caught here, so that the pool never has a panic to choose or to drop.
+    let (first, second) = (|| attempt(first), || attempt(second));
+    let (first, second) = if have_help() {
         rayon_core::join(first, second)
     } else {
-        let first = attempt(first);
-        go_on(both(first, attempt(second)))
-    }
+        (first(), second())
+    };
+    go_on(both(first, second))
 }
 
 /// Runs `work` with a scope to leave some of it to others. Returns once all of

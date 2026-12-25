@@ -76,7 +76,7 @@ fn asteroids(world: &mut World, schedule: &mut Schedule) {
         Ship,
         Position([0.0; 2]),
         Radius(1.0),
-        Shield { seconds: 5.0 },
+        Shield { seconds: 11.5 },
     ));
     world.spawn_batch((0..60_u8).map(|n| {
         let angle = f32::from(n);

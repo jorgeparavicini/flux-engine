@@ -2039,3 +2039,28 @@ fn entities_that_wait_for_a_command_do_not_count_yet() {
     schedule((clear, spawn)).run(&mut world).unwrap();
     assert_eq!(world.len(), 1);
 }
+
+/// A payload that panics when it is dropped must not end the process, wherever it
+/// comes from.
+#[test]
+fn a_panic_with_a_nasty_payload_can_be_caught() {
+    struct Nasty;
+    impl Drop for Nasty {
+        fn drop(&mut self) {
+            panic!("dropped");
+        }
+    }
+    fn visit(mut all: Query<&A>) {
+        all.par_for_each_batched(1, |a| match a.0 {
+            0 => panic!("first"),
+            _ => std::panic::panic_any(Nasty),
+        });
+    }
+    for single_threaded in [true, false] {
+        let mut world = World::new();
+        world.spawn_batch((0..20).map(A));
+        let mut schedule = schedule(visit);
+        schedule.single_threaded(single_threaded);
+        assert_eq!(panic_message(|| schedule.run(&mut world).unwrap()), "first");
+    }
+}
