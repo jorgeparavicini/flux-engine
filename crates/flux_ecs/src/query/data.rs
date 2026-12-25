@@ -1,691 +1,554 @@
-use crate::access::AccessList;
-use crate::grant::AccessGrant;
-use crate::registry::Registry;
-use crate::relation::Relation;
-use crate::storage::chunks::{ChunkId, Chunks};
-use crate::storage::layout::ArchetypeLayout;
-use crate::storage::ops;
-use crate::{Component, ComponentId, ComponentKey, Entity};
+use super::filter::TracksRows;
+use super::shape::Shape;
+use super::term::{Row, TableView, Term, Values};
+use crate::Entity;
+use crate::access::QueryAccess;
+use crate::component::{Component, ComponentId, Home, Untracked, Writes, WritesInPlace};
+use crate::storage::Table;
+use crate::structure::Structure;
+use crate::tick::Ref;
 use std::marker::PhantomData;
+use std::ops::Range;
 
-/// One chunk of one archetype, as a query sees it.
-#[derive(Copy, Clone)]
-pub struct ChunkView<'w> {
-    pub(crate) chunks: &'w Chunks,
-    pub(crate) layout: &'w ArchetypeLayout,
-    pub(crate) reg: &'w Registry,
-    pub(crate) chunk: ChunkId,
-}
-
-impl ChunkView<'_> {
-    /// Occupied rows.
-    pub fn len(&self) -> usize {
-        self.chunks.len(self.chunk) as usize
-    }
-
-    /// The signature position of the component registered under `key`, if
-    /// this chunk's archetype has it.
-    pub fn column_index(&self, key: ComponentKey) -> Option<usize> {
-        let id = self.reg.lookup(key)?;
-        self.layout.components.binary_search(&id).ok()
-    }
-}
-
-/// What a query fetches from each matched chunk.
+/// What a query fetches from each entity.
+///
+/// - `&T` and `&mut T`: a component the entity must have;
+/// - [`Ref<T>`]: like `&T`, and knows whether it changed;
+/// - `Option<D>`: `D` if the entity has it;
+/// - [`Has<T>`]: whether it has `T`;
+/// - [`Entity`]: its handle;
+/// - tuples of these.
 ///
 /// # Safety
 ///
-/// `ACCESS` must declare every component `columns` touches, with `write`
-/// for every mutable access. `matches` must return true only for
-/// signatures `columns` can fully serve.
+/// `SHAPE` lists every component fetched. `ReadOnly` fetches the same without
+/// writing.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be queried",
-    note = "query components by reference (`&T` or `&mut T`) or use `Entity`, `Option<&T>`, or a tuple of these"
+    message = "`{Self}` cannot be fetched by a query",
+    note = "ask for components by reference, `&T` or `&mut T`, for `Entity`, `Option<..>`, `Has<T>`, or a tuple of these"
 )]
-pub unsafe trait QueryData {
-    /// Access this data declares, checked for self-conflicts at compile
-    /// time by the query machinery.
-    const ACCESS: AccessList;
+pub unsafe trait QueryData: Term {
+    /// The components fetched, for rejecting queries that alias themselves.
+    const SHAPE: &'static Shape;
+    /// The same data without write access.
+    type ReadOnly: ReadOnlyQueryData<State = Self::State, Plan = Self::Plan>;
+    /// What each entity yields.
+    type Item<'w>;
 
-    /// The borrowed columns of one chunk.
-    type Columns<'w>;
+    /// Records that a row may be written, before its item is made, in a query that
+    /// picks single rows.
+    #[inline]
+    fn touch_row(_columns: &Self::Columns<'_>, _row: usize) {}
 
-    /// Resolved column positions for one archetype, shared by all of its
-    /// chunks.
-    type Plan: Copy;
+    /// Records that a span of rows may be written, before any item is made, in a
+    /// query that takes all rows.
+    #[inline]
+    fn touch_span(_columns: &Self::Columns<'_>, _rows: Range<usize>) {}
 
-    type Item<'a>;
-
-    /// Whether an archetype with this signature is visited at all.
-    fn matches(signature: &[ComponentId], reg: &Registry) -> bool;
-
-    /// Resolves the fetch plan for an archetype. None when the archetype
-    /// cannot serve this data; never None for an archetype `matches` accepts.
-    fn plan(layout: &ArchetypeLayout, reg: &Registry) -> Option<Self::Plan>;
-
-    /// Fetches the columns through the grant, using a plan resolved for this
-    /// chunk's archetype. None when the grant denies an access (a spent
-    /// claim included). Claims last for the grant's lifetime, so a grant
-    /// serves at most one mutable fetch per (chunk, component).
+    /// Fetches from one entity.
     ///
     /// # Safety
     ///
-    /// `view.chunk` belongs to an archetype matching `Self` per `matches`,
-    /// and `plan` was resolved from that archetype's layout.
-    unsafe fn fetch<'w>(
-        view: &ChunkView<'w>,
-        plan: Self::Plan,
-        grant: &mut AccessGrant,
-    ) -> Option<Self::Columns<'w>>;
+    /// The row exists and was selected, its driver, if any, is the place of its
+    /// entity, and no other item of the same entity aliases this one.
+    unsafe fn item<'w>(columns: &Self::Columns<'w>, row: Row) -> Self::Item<'w>;
+}
 
-    /// Plans and fetches in one step.
+/// Query data that writes nothing.
+///
+/// # Safety
+///
+/// `init` declares no writes, and neither items nor slices allow any.
+pub unsafe trait ReadOnlyQueryData: QueryData {}
+
+/// Query data available as slices.
+///
+/// # Safety
+///
+/// As for [`QueryData`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not available as slices",
+    note = "only `&T`, `Entity`, and `&mut T` of components that are not `tracked` are"
+)]
+pub unsafe trait Contiguous: QueryData {
+    /// What each run of rows yields.
+    type Slice<'w>;
+
+    /// Fetches a run of rows.
     ///
     /// # Safety
     ///
-    /// As [`fetch`](Self::fetch).
-    unsafe fn columns<'w>(
-        view: &ChunkView<'w>,
-        grant: &mut AccessGrant,
-    ) -> Option<Self::Columns<'w>> {
-        let plan = Self::plan(view.layout, view.reg)?;
-        unsafe { Self::fetch(view, plan, grant) }
-    }
-
-    fn row<'a>(columns: &'a mut Self::Columns<'_>, row: usize) -> Self::Item<'a>;
-
-    /// Combined enabled mask over `view` for this data's toggleable
-    /// components. `None` means every row is enabled; otherwise a set bit
-    /// marks an enabled row. Masks for multiple components are AND-ed.
-    #[allow(unused_variables)]
-    fn enabled_mask(view: &ChunkView<'_>) -> Option<Vec<u64>> {
-        None
-    }
+    /// The rows exist and are all selected, and no other slice or item
+    /// aliases them.
+    unsafe fn slice<'w>(columns: &Self::Columns<'w>, rows: Range<usize>) -> Self::Slice<'w>;
 }
 
-/// The enabled mask for `T`'s column in `view`, present only when `T` is
-/// toggleable and the chunk has materialized a mask.
-fn toggleable_mask<T: Component>(view: &ChunkView<'_>) -> Option<Vec<u64>> {
-    if !T::TOGGLEABLE {
-        return None;
-    }
-    let column = view.column_index(T::KEY)?;
-    view.chunks
-        .enabled_mask(view.chunk, column)
-        .map(<[u64]>::to_vec)
+fn init_component<T: Component>(
+    structure: &mut Structure,
+    access: &mut QueryAccess,
+    declare: impl FnOnce(&mut QueryAccess, ComponentId),
+) -> ComponentId {
+    let id = structure.register::<T>();
+    declare(access, id);
+    access.mention(id);
+    access.require(id, Home::of::<T>());
+    id
 }
 
-/// AND two optional masks, treating `None` as the all-enabled identity.
-fn and_masks(a: Option<Vec<u64>>, b: Option<Vec<u64>>) -> Option<Vec<u64>> {
-    match (a, b) {
-        (None, m) | (m, None) => m,
-        (Some(mut a), Some(b)) => {
-            for (x, y) in a.iter_mut().zip(b.iter()) {
-                *x &= *y;
-            }
-            Some(a)
+// SAFETY: declares a read of `T`, and only reads it. For sparse components,
+// `selects` rejects the entities without one.
+unsafe impl<T: Component> Term for &T {
+    const SELECTS_ROWS: bool = matches!(Home::of::<T>(), Home::Set);
+    const SELECTS_BITS: bool = matches!(Home::of::<T>(), Home::Flag);
+    type State = ComponentId;
+    type Plan = usize;
+    type Columns<'w> = Values<'w, T>;
+
+    fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
+        init_component::<T>(structure, access, QueryAccess::read)
+    }
+
+    fn plan(&id: &ComponentId, table: &Table) -> Option<usize> {
+        Values::<T>::plan(id, table)
+    }
+
+    #[inline]
+    unsafe fn bind<'w>(&id: &ComponentId, plan: usize, view: TableView<'w>) -> Values<'w, T> {
+        // SAFETY: passed on from the caller.
+        unsafe { Values::bind(id, plan, view) }
+    }
+
+    #[inline]
+    fn bits(values: &Values<'_, T>, word: usize) -> u64 {
+        values.bits(word)
+    }
+
+    #[inline]
+    unsafe fn selects(values: &Values<'_, T>, row: Row) -> bool {
+        values.row(row).is_some()
+    }
+
+    fn sets(&id: &ComponentId, out: &mut Vec<ComponentId>) {
+        if Home::of::<T>() == Home::Set {
+            out.push(id);
         }
     }
 }
 
-/// The signature position of `key`'s column in `layout`, if present.
-fn column_of(layout: &ArchetypeLayout, reg: &Registry, key: ComponentKey) -> Option<usize> {
-    let id = reg.lookup(key)?;
-    layout.components.binary_search(&id).ok()
-}
-
-fn has<T: Component>(signature: &[ComponentId], reg: &Registry) -> bool {
-    reg.lookup(T::KEY)
-        .is_some_and(|id| signature.binary_search(&id).is_ok())
-}
-
+// SAFETY: fetches just `T`, for reading.
 unsafe impl<T: Component> QueryData for &T {
-    const ACCESS: AccessList = AccessList::read(T::KEY);
-    type Columns<'w> = &'w [T];
-    type Plan = usize;
-    type Item<'a> = &'a T;
+    const SHAPE: &'static Shape = &Shape::of::<T>(false);
+    type ReadOnly = Self;
+    type Item<'w> = &'w T;
 
-    fn matches(signature: &[ComponentId], reg: &Registry) -> bool {
-        has::<T>(signature, reg)
-    }
-
-    fn plan(layout: &ArchetypeLayout, reg: &Registry) -> Option<Self::Plan> {
-        column_of(layout, reg, T::KEY)
-    }
-
-    unsafe fn fetch<'w>(
-        view: &ChunkView<'w>,
-        plan: Self::Plan,
-        grant: &mut AccessGrant,
-    ) -> Option<Self::Columns<'w>> {
-        unsafe { ops::column::<T>(view.chunks, view.layout, view.reg, view.chunk, plan, grant) }
-    }
-
-    fn row<'a>(columns: &'a mut Self::Columns<'_>, row: usize) -> Self::Item<'a> {
-        &columns[row]
-    }
-
-    fn enabled_mask(view: &ChunkView<'_>) -> Option<Vec<u64>> {
-        toggleable_mask::<T>(view)
+    #[inline]
+    unsafe fn item<'w>(values: &Self::Columns<'w>, row: Row) -> Self::Item<'w> {
+        let row = values.row(row).expect("the row was selected");
+        // SAFETY: the row exists, and nothing writes it while this query's
+        // declared read is honoured.
+        unsafe { values.ptr(row).as_ref() }
     }
 }
 
-unsafe impl<T: Component> QueryData for &mut T {
-    const ACCESS: AccessList = AccessList::write(T::KEY);
-    type Columns<'w> = &'w mut [T];
-    type Plan = usize;
-    type Item<'a> = &'a mut T;
+// SAFETY: only reads.
+unsafe impl<T: Component> ReadOnlyQueryData for &T {}
 
-    fn matches(signature: &[ComponentId], reg: &Registry) -> bool {
-        has::<T>(signature, reg)
-    }
+// SAFETY: as for `QueryData`.
+unsafe impl<T: Component> Contiguous for &T {
+    type Slice<'w> = &'w [T];
 
-    fn plan(layout: &ArchetypeLayout, reg: &Registry) -> Option<Self::Plan> {
-        column_of(layout, reg, T::KEY)
-    }
-
-    unsafe fn fetch<'w>(
-        view: &ChunkView<'w>,
-        plan: Self::Plan,
-        grant: &mut AccessGrant,
-    ) -> Option<Self::Columns<'w>> {
-        unsafe { ops::column_mut(view.chunks, view.layout, view.reg, view.chunk, plan, grant) }
-    }
-
-    fn row<'a>(columns: &'a mut Self::Columns<'_>, row: usize) -> Self::Item<'a> {
-        &mut columns[row]
-    }
-
-    fn enabled_mask(view: &ChunkView<'_>) -> Option<Vec<u64>> {
-        toggleable_mask::<T>(view)
+    #[inline]
+    unsafe fn slice<'w>(values: &Self::Columns<'w>, rows: Range<usize>) -> Self::Slice<'w> {
+        // SAFETY: as in `item`, for every row.
+        unsafe { std::slice::from_raw_parts(values.ptr(rows.start).as_ptr(), rows.len()) }
     }
 }
 
-/// Yields the entity ids of each row; declares no component access.
-unsafe impl QueryData for Entity {
-    const ACCESS: AccessList = AccessList::EMPTY;
-    type Columns<'w> = &'w [Self];
+// SAFETY: as for `&T`.
+unsafe impl<T: Component<Writes: TracksRows>> Term for Ref<'_, T> {
+    const SELECTS_ROWS: bool = <&T as Term>::SELECTS_ROWS;
+    const SELECTS_BITS: bool = <&T as Term>::SELECTS_BITS;
+    type State = ComponentId;
+    type Plan = usize;
+    type Columns<'w> = Values<'w, T>;
+
+    fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
+        <&T>::init(structure, access)
+    }
+
+    fn plan(id: &ComponentId, table: &Table) -> Option<usize> {
+        <&T>::plan(id, table)
+    }
+
+    #[inline]
+    unsafe fn bind<'w>(id: &ComponentId, plan: usize, view: TableView<'w>) -> Values<'w, T> {
+        // SAFETY: passed on from the caller.
+        unsafe { <&T>::bind(id, plan, view) }
+    }
+
+    #[inline]
+    fn bits(values: &Values<'_, T>, word: usize) -> u64 {
+        values.bits(word)
+    }
+
+    #[inline]
+    unsafe fn selects(values: &Values<'_, T>, row: Row) -> bool {
+        // SAFETY: passed on from the caller.
+        unsafe { <&T>::selects(values, row) }
+    }
+
+    fn sets(id: &ComponentId, out: &mut Vec<ComponentId>) {
+        <&T>::sets(id, out);
+    }
+}
+
+// SAFETY: fetches just `T`, for reading.
+unsafe impl<T: Component<Writes: TracksRows>> QueryData for Ref<'_, T> {
+    const SHAPE: &'static Shape = <&T as QueryData>::SHAPE;
+    type ReadOnly = Self;
+    type Item<'w> = Ref<'w, T>;
+
+    #[inline]
+    unsafe fn item<'w>(values: &Self::Columns<'w>, row: Row) -> Ref<'w, T> {
+        let row = values.row(row).expect("the row was selected");
+        // SAFETY: as for `&T`.
+        let value = unsafe { values.ptr(row).as_ref() };
+        Ref::new(value, values.changes().ticks(row), values.run)
+    }
+}
+
+// SAFETY: only reads.
+unsafe impl<T: Component<Writes: TracksRows>> ReadOnlyQueryData for Ref<'_, T> {}
+
+// SAFETY: as for `&T`, with a write declared.
+unsafe impl<T: Component<Writes: WritesInPlace>> Term for &mut T {
+    const SELECTS_ROWS: bool = <&T as Term>::SELECTS_ROWS;
+    const SELECTS_BITS: bool = <&T as Term>::SELECTS_BITS;
+    type State = ComponentId;
+    type Plan = usize;
+    type Columns<'w> = Values<'w, T>;
+
+    fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
+        init_component::<T>(structure, access, QueryAccess::write)
+    }
+
+    fn plan(id: &ComponentId, table: &Table) -> Option<usize> {
+        <&T>::plan(id, table)
+    }
+
+    #[inline]
+    unsafe fn bind<'w>(id: &ComponentId, plan: usize, view: TableView<'w>) -> Values<'w, T> {
+        // SAFETY: passed on from the caller.
+        unsafe { <&T>::bind(id, plan, view) }
+    }
+
+    #[inline]
+    fn bits(values: &Values<'_, T>, word: usize) -> u64 {
+        values.bits(word)
+    }
+
+    #[inline]
+    unsafe fn selects(values: &Values<'_, T>, row: Row) -> bool {
+        // SAFETY: passed on from the caller.
+        unsafe { <&T>::selects(values, row) }
+    }
+
+    fn sets(id: &ComponentId, out: &mut Vec<ComponentId>) {
+        <&T>::sets(id, out);
+    }
+}
+
+// SAFETY: fetches just `T`, for writing.
+unsafe impl<T: Component<Writes: WritesInPlace>> QueryData for &mut T {
+    const SHAPE: &'static Shape = &Shape::of::<T>(true);
+    type ReadOnly = &'static T;
+    type Item<'w> = <T::Writes as WritesInPlace>::Mut<'w, T>;
+
+    #[inline]
+    fn touch_row(values: &Values<'_, T>, row: usize) {
+        if !T::Writes::TRACKS_ROWS {
+            values.touch_row(row);
+        }
+    }
+
+    #[inline]
+    fn touch_span(values: &Values<'_, T>, rows: Range<usize>) {
+        if !T::Writes::TRACKS_ROWS {
+            values.touch_span(rows);
+        }
+    }
+
+    #[inline]
+    unsafe fn item<'w>(values: &Self::Columns<'w>, row: Row) -> Self::Item<'w> {
+        let row = values.row(row).expect("the row was selected");
+        if !T::Writes::TRACKS_ROWS && Home::of::<T>() != Home::Table {
+            values.changes().write(row, values.run.this);
+        }
+        // SAFETY: the row exists; the declared write and the caller exclude
+        // every other use of it.
+        let value = unsafe { values.ptr(row).as_mut() };
+        T::Writes::wrap(value, || values.changes().stamp(row, values.run))
+    }
+}
+
+// SAFETY: as for `QueryData`.
+unsafe impl<T: Component<Writes = Untracked>> Contiguous for &mut T {
+    type Slice<'w> = &'w mut [T];
+
+    #[inline]
+    unsafe fn slice<'w>(values: &Self::Columns<'w>, rows: Range<usize>) -> Self::Slice<'w> {
+        // SAFETY: as in `item`, for every row.
+        unsafe { std::slice::from_raw_parts_mut(values.ptr(rows.start).as_ptr(), rows.len()) }
+    }
+}
+
+// SAFETY: touches no component.
+unsafe impl Term for Entity {
+    type State = ();
     type Plan = ();
-    type Item<'a> = Self;
+    type Columns<'w> = &'w [Self];
 
-    fn matches(_signature: &[ComponentId], _reg: &Registry) -> bool {
-        true
-    }
+    fn init(_structure: &mut Structure, _access: &mut QueryAccess) {}
 
-    fn plan(_layout: &ArchetypeLayout, _reg: &Registry) -> Option<Self::Plan> {
+    fn plan((): &(), _table: &Table) -> Option<()> {
         Some(())
     }
 
-    unsafe fn fetch<'w>(
-        view: &ChunkView<'w>,
-        _plan: Self::Plan,
-        _grant: &mut AccessGrant,
-    ) -> Option<Self::Columns<'w>> {
-        unsafe { Some(ops::entity_column(view.chunks, view.layout, view.chunk)) }
-    }
-
-    fn row<'a>(columns: &'a mut Self::Columns<'_>, row: usize) -> Self::Item<'a> {
-        columns[row]
+    #[inline]
+    unsafe fn bind<'w>((): &(), (): (), view: TableView<'w>) -> &'w [Self] {
+        view.table.entities()
     }
 }
 
-/// Yields the target of each row's `R` relation.
-///
-/// Matches archetypes that carry an `(R, *)` pair. The target is fixed for a
-/// whole archetype, so every row in a chunk yields the same entity; a query
-/// like `(Entity, Related<ChildOf>)` walks every child paired with its parent.
-pub struct Related<R: Relation>(PhantomData<R>);
+// SAFETY: fetches no component.
+unsafe impl QueryData for Entity {
+    const SHAPE: &'static Shape = Shape::EMPTY;
+    type ReadOnly = Self;
+    type Item<'w> = Self;
 
-unsafe impl<R: Relation> QueryData for Related<R> {
-    const ACCESS: AccessList = AccessList::EMPTY;
-    type Columns<'w> = Entity;
-    type Plan = Entity;
-    type Item<'a> = Entity;
-
-    fn matches(signature: &[ComponentId], reg: &Registry) -> bool {
-        signature
-            .iter()
-            .any(|&id| reg.info(id).relation.is_some_and(|r| r.relation == R::KEY))
-    }
-
-    fn plan(layout: &ArchetypeLayout, reg: &Registry) -> Option<Self::Plan> {
-        layout.components.iter().find_map(|&id| {
-            let rel = reg.info(id).relation?;
-            (rel.relation == R::KEY).then_some(rel.target)
-        })
-    }
-
-    unsafe fn fetch<'w>(
-        _view: &ChunkView<'w>,
-        plan: Self::Plan,
-        _grant: &mut AccessGrant,
-    ) -> Option<Self::Columns<'w>> {
-        Some(plan)
-    }
-
-    fn row<'a>(columns: &'a mut Self::Columns<'_>, _row: usize) -> Self::Item<'a> {
-        *columns
+    #[inline]
+    unsafe fn item<'w>(_entities: &Self::Columns<'w>, row: Row) -> Self::Item<'w> {
+        row.entity
     }
 }
 
-/// Matches every archetype; resolves to `Some`/`None` per chunk, never per
-/// entity.
-unsafe impl<T: Component> QueryData for Option<&T> {
-    const ACCESS: AccessList = AccessList::read(T::KEY);
-    type Columns<'w> = Option<&'w [T]>;
+// SAFETY: only reads.
+unsafe impl ReadOnlyQueryData for Entity {}
+
+// SAFETY: as for `QueryData`.
+unsafe impl Contiguous for Entity {
+    type Slice<'w> = &'w [Self];
+
+    #[inline]
+    unsafe fn slice<'w>(entities: &Self::Columns<'w>, rows: Range<usize>) -> Self::Slice<'w> {
+        &entities[rows]
+    }
+}
+
+// SAFETY: declares what `D` touches, and yields its items only where `D`
+// would select the entity.
+unsafe impl<D: QueryData> Term for Option<D> {
+    type State = D::State;
+    type Plan = Option<D::Plan>;
+    type Columns<'w> = Option<D::Columns<'w>>;
+
+    fn init(structure: &mut Structure, access: &mut QueryAccess) -> D::State {
+        let mut inner = QueryAccess::default();
+        let state = D::init(structure, &mut inner);
+        access.touch_like(&inner);
+        state
+    }
+
+    fn plan(state: &D::State, table: &Table) -> Option<Option<D::Plan>> {
+        Some(D::plan(state, table))
+    }
+
+    #[inline]
+    unsafe fn bind<'w>(
+        state: &D::State,
+        plan: Option<D::Plan>,
+        view: TableView<'w>,
+    ) -> Option<D::Columns<'w>> {
+        let plan = plan?;
+        // SAFETY: passed on from the caller.
+        Some(unsafe { D::bind(state, plan, view) })
+    }
+}
+
+// SAFETY: fetches what `D` does.
+unsafe impl<D: QueryData> QueryData for Option<D> {
+    const SHAPE: &'static Shape = D::SHAPE;
+    type ReadOnly = Option<D::ReadOnly>;
+    type Item<'w> = Option<D::Item<'w>>;
+
+    #[inline]
+    fn touch_row(columns: &Option<D::Columns<'_>>, row: usize) {
+        if let Some(columns) = columns {
+            D::touch_row(columns, row);
+        }
+    }
+
+    #[inline]
+    fn touch_span(columns: &Option<D::Columns<'_>>, rows: Range<usize>) {
+        if let Some(columns) = columns {
+            D::touch_span(columns, rows);
+        }
+    }
+
+    #[inline]
+    unsafe fn item<'w>(columns: &Self::Columns<'w>, row: Row) -> Self::Item<'w> {
+        let columns = columns
+            .as_ref()
+            // SAFETY: passed on from the caller.
+            .filter(|columns| unsafe { D::selects(columns, row) })?;
+        // SAFETY: `D` selected the row; the rest is the caller's promise.
+        Some(unsafe { D::item(columns, row) })
+    }
+}
+
+// SAFETY: only reads, because `D` does.
+unsafe impl<D: ReadOnlyQueryData> ReadOnlyQueryData for Option<D> {}
+
+/// Fetches whether an entity has a `T`, without touching the value.
+pub struct Has<T>(PhantomData<fn() -> T>);
+
+// SAFETY: touches only which entities have a `T`, which does not change
+// while systems run.
+unsafe impl<T: Component> Term for Has<T> {
+    type State = ComponentId;
     type Plan = Option<usize>;
-    type Item<'a> = Option<&'a T>;
+    type Columns<'w> = Option<Values<'w, T>>;
 
-    fn matches(_signature: &[ComponentId], _reg: &Registry) -> bool {
-        true
+    fn init(structure: &mut Structure, access: &mut QueryAccess) -> ComponentId {
+        let id = structure.register::<T>();
+        access.mention(id);
+        id
     }
 
-    fn plan(layout: &ArchetypeLayout, reg: &Registry) -> Option<Self::Plan> {
-        Some(column_of(layout, reg, T::KEY))
+    fn plan(&id: &ComponentId, table: &Table) -> Option<Option<usize>> {
+        Some(Values::<T>::plan(id, table))
     }
 
-    unsafe fn fetch<'w>(
-        view: &ChunkView<'w>,
-        plan: Self::Plan,
-        grant: &mut AccessGrant,
-    ) -> Option<Self::Columns<'w>> {
-        match plan {
-            Some(column) => {
-                let col = unsafe {
-                    ops::column::<T>(
-                        view.chunks,
-                        view.layout,
-                        view.reg,
-                        view.chunk,
-                        column,
-                        grant,
-                    )
-                }?;
-                Some(Some(col))
-            }
-            None => Some(None),
-        }
-    }
-
-    fn row<'a>(columns: &'a mut Self::Columns<'_>, row: usize) -> Self::Item<'a> {
-        columns.map(|col| &col[row])
+    #[inline]
+    unsafe fn bind<'w>(
+        &id: &ComponentId,
+        plan: Option<usize>,
+        view: TableView<'w>,
+    ) -> Option<Values<'w, T>> {
+        let plan = plan?;
+        // SAFETY: passed on from the caller.
+        Some(unsafe { Values::bind(id, plan, view) })
     }
 }
 
-macro_rules! tuple_query_data {
-    ($($t:ident),+) => {
-        unsafe impl<$($t: QueryData),+> QueryData for ($($t,)+) {
-            const ACCESS: AccessList = {
-                let list = AccessList::EMPTY;
-                $( let list = list.concat($t::ACCESS); )+
-                list
-            };
+// SAFETY: fetches no value.
+unsafe impl<T: Component> QueryData for Has<T> {
+    const SHAPE: &'static Shape = Shape::EMPTY;
+    type ReadOnly = Self;
+    type Item<'w> = bool;
 
-            type Columns<'w> = ($($t::Columns<'w>,)+);
-
-            type Plan = ($($t::Plan,)+);
-
-            type Item<'a> = ($($t::Item<'a>,)+);
-
-            fn matches(signature: &[ComponentId], reg: &Registry) -> bool {
-                $( if !$t::matches(signature, reg) { return false; } )+
-                true
-            }
-
-            fn plan(layout: &ArchetypeLayout, reg: &Registry) -> Option<Self::Plan> {
-                Some(($( $t::plan(layout, reg)?, )+))
-            }
-
-            #[allow(non_snake_case)]
-            unsafe fn fetch<'w>(view: &ChunkView<'w>, plan: Self::Plan, grant: &mut AccessGrant) -> Option<Self::Columns<'w>> {
-                let ($($t,)+) = plan;
-                Some(($( unsafe { $t::fetch(view, $t, grant) }?, )+))
-            }
-
-            #[allow(non_snake_case)]
-            fn row<'a>(columns: &'a mut Self::Columns<'_>, row: usize) -> Self::Item<'a> {
-                let ($($t,)+) = columns;
-                ($($t::row($t, row),)+)
-            }
-
-            fn enabled_mask(view: &ChunkView<'_>) -> Option<Vec<u64>> {
-                let mask = None;
-                $( let mask = and_masks(mask, $t::enabled_mask(view)); )+
-                mask
-            }
-        }
+    #[inline]
+    unsafe fn item<'w>(values: &Self::Columns<'w>, row: Row) -> Self::Item<'w> {
+        values.is_some_and(|values| values.row(row).is_some())
     }
 }
 
-tuple_query_data!(T1);
-tuple_query_data!(T1, T2);
-tuple_query_data!(T1, T2, T3);
-tuple_query_data!(T1, T2, T3, T4);
-tuple_query_data!(T1, T2, T3, T4, T5);
-tuple_query_data!(T1, T2, T3, T4, T5, T6);
-tuple_query_data!(T1, T2, T3, T4, T5, T6, T7);
-tuple_query_data!(T1, T2, T3, T4, T5, T6, T7, T8);
+// SAFETY: only reads.
+unsafe impl<T: Component> ReadOnlyQueryData for Has<T> {}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::access::AccessList;
-    use crate::component::{Component, ComponentKey, StorageClass};
-    use crate::entity::{Entities, Entity};
-    use crate::grant::AccessGrant;
-    use crate::registry::Registry;
-    use crate::storage::alloc::ChunkAlloc;
-    use crate::storage::archetype::{Archetype, ArchetypeId};
-    use crate::storage::chunks::{ChunkId, Chunks};
-    use crate::storage::ops;
+macro_rules! tuple_data {
+    ($($t:ident $i:tt),*) => {
+        // SAFETY: every element declares and selects for itself.
+        unsafe impl<$($t: QueryData),*> QueryData for ($($t,)*) {
+            const SHAPE: &'static Shape = &Shape::All(&[$($t::SHAPE),*]);
+            type ReadOnly = ($($t::ReadOnly,)*);
+            type Item<'w> = ($($t::Item<'w>,)*);
 
-    macro_rules! component {
-        ($name:ident) => {
-            impl Component for $name {
-                const KEY: ComponentKey =
-                    ComponentKey::from_path(concat!("query::data::tests::", stringify!($name)));
+            #[inline]
+            fn touch_row(columns: &Self::Columns<'_>, row: usize) {
+                $($t::touch_row(&columns.$i, row);)*
             }
-        };
-    }
 
-    #[derive(Copy, Clone, PartialEq, Debug)]
-    struct A(u64);
-    component!(A);
-    #[derive(Copy, Clone, PartialEq, Debug)]
-    struct B(u16);
-    component!(B);
-    #[derive(Copy, Clone, PartialEq, Debug)]
-    struct Absent(u8);
-    component!(Absent);
-    struct Marker;
-    impl Component for Marker {
-        const KEY: ComponentKey = ComponentKey::from_path("query::data::tests::Marker");
-        const STORAGE: StorageClass = StorageClass::Tag;
-    }
-
-    /// One archetype {A, B, Marker} with `n` rows of (A(i), B(i)).
-    struct Bench {
-        reg: Registry,
-        chunks: Chunks,
-        alloc: ChunkAlloc,
-        arch: Archetype,
-        chunk: ChunkId,
-        entities: Vec<Entity>,
-    }
-
-    impl Bench {
-        fn new(count: u64) -> Self {
-            let mut reg = Registry::new();
-            let a = reg.register::<A>();
-            let b = reg.register::<B>();
-            let marker = reg.register::<Marker>();
-            let mut ids = vec![a, b, marker];
-            ids.sort();
-            let mut arch = Archetype::new(&ids, &reg).unwrap();
-            let mut chunks = Chunks::default();
-            let mut alloc = ChunkAlloc::default();
-            let mut slots = Entities::new();
-            let mut chunk = ChunkId(0);
-            let sig = arch.signature().to_vec();
-            let (a_col, b_col) = (
-                sig.iter().position(|c| *c == a).unwrap(),
-                sig.iter().position(|c| *c == b).unwrap(),
-            );
-            let mut entities = Vec::new();
-            for i in 0..count {
-                let entity = slots.alloc();
-                let (row_chunk, row) = unsafe {
-                    ops::alloc_row(&mut arch, ArchetypeId(0), &mut chunks, &mut alloc, entity)
-                };
-                chunk = row_chunk;
-                unsafe {
-                    let av = A(i);
-                    ops::write_component(
-                        &chunks,
-                        &arch.layout,
-                        &reg,
-                        row_chunk,
-                        a_col,
-                        row,
-                        (&raw const av).cast(),
-                    );
-                    let bv = B(u16::try_from(i).expect("fixture rows fit u16"));
-                    ops::write_component(
-                        &chunks,
-                        &arch.layout,
-                        &reg,
-                        row_chunk,
-                        b_col,
-                        row,
-                        (&raw const bv).cast(),
-                    );
-                }
-                entities.push(entity);
+            #[inline]
+            fn touch_span(columns: &Self::Columns<'_>, rows: Range<usize>) {
+                $($t::touch_span(&columns.$i, rows.clone());)*
             }
-            Self {
-                reg,
-                chunks,
-                alloc,
-                arch,
-                chunk,
-                entities,
+
+            #[inline]
+            unsafe fn item<'w>(columns: &Self::Columns<'w>, row: Row) -> Self::Item<'w> {
+                // SAFETY: passed on from the caller; `SHAPE` was checked, so
+                // the elements do not alias each other.
+                ($(unsafe { $t::item(&columns.$i, row) },)*)
             }
         }
 
-        fn view(&self) -> ChunkView<'_> {
-            ChunkView {
-                chunks: &self.chunks,
-                layout: &self.arch.layout,
-                reg: &self.reg,
-                chunk: self.chunk,
+        // SAFETY: only reads, because every element does.
+        unsafe impl<$($t: ReadOnlyQueryData),*> ReadOnlyQueryData for ($($t,)*) {}
+
+        // SAFETY: as for `QueryData`.
+        unsafe impl<$($t: Contiguous),*> Contiguous for ($($t,)*) {
+            type Slice<'w> = ($($t::Slice<'w>,)*);
+
+            #[inline]
+            unsafe fn slice<'w>(columns: &Self::Columns<'w>, rows: Range<usize>) -> Self::Slice<'w> {
+                // SAFETY: as in `item`.
+                ($(unsafe { $t::slice(&columns.$i, rows.clone()) },)*)
             }
         }
-
-        fn grant_for<D: QueryData>() -> AccessGrant {
-            AccessGrant::new(D::ACCESS)
-        }
-    }
-
-    impl Drop for Bench {
-        fn drop(&mut self) {
-            while self.chunks.len(self.chunk) > 0 {
-                let row = self.chunks.len(self.chunk) - 1;
-                unsafe {
-                    ops::swap_remove_row(
-                        &mut self.arch,
-                        &mut self.chunks,
-                        &mut self.alloc,
-                        &self.reg,
-                        self.chunk,
-                        row,
-                        true,
-                    )
-                };
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------ access
-
-    #[test]
-    fn access_declarations_match_the_shape() {
-        let read = <&A as QueryData>::ACCESS;
-        assert_eq!(read.len(), 1);
-        assert!(!read.terms()[0].write);
-        assert_eq!(read.terms()[0].key, A::KEY);
-
-        let write = <&mut A as QueryData>::ACCESS;
-        assert!(write.terms()[0].write);
-
-        assert!(<Entity as QueryData>::ACCESS.is_empty());
-        assert_eq!(<Option<&A> as QueryData>::ACCESS.terms()[0].key, A::KEY);
-
-        let tuple = <(&A, &mut B) as QueryData>::ACCESS;
-        assert_eq!(tuple.len(), 2);
-        assert_eq!(tuple.terms()[0].key, A::KEY);
-        assert!(!tuple.terms()[0].write);
-        assert_eq!(tuple.terms()[1].key, B::KEY);
-        assert!(tuple.terms()[1].write);
-    }
-
-    #[test]
-    fn aliasing_tuples_are_detectable_at_compile_time() {
-        const CONFLICT: bool = <(&A, &mut A) as QueryData>::ACCESS.self_conflicting();
-        const OK: bool = <(&A, &mut B) as QueryData>::ACCESS.self_conflicting();
-        const _: () = assert!(CONFLICT);
-        const _: () = assert!(!OK);
-    }
-
-    // ----------------------------------------------------------------- matches
-
-    #[test]
-    fn matches_requires_every_named_component() {
-        let bench = Bench::new(1);
-        let sig = bench.arch.signature();
-        assert!(<&A as QueryData>::matches(sig, &bench.reg));
-        assert!(<(&A, &mut B) as QueryData>::matches(sig, &bench.reg));
-        assert!(
-            <&Marker as QueryData>::matches(sig, &bench.reg),
-            "tag components match"
-        );
-        assert!(!<&Absent as QueryData>::matches(sig, &bench.reg));
-        assert!(
-            !<(&A, &Absent) as QueryData>::matches(sig, &bench.reg),
-            "one missing member fails the tuple"
-        );
-    }
-
-    #[test]
-    fn entity_and_option_match_everything() {
-        let bench = Bench::new(1);
-        let sig = bench.arch.signature();
-        assert!(<Entity as QueryData>::matches(sig, &bench.reg));
-        assert!(<Option<&Absent> as QueryData>::matches(sig, &bench.reg));
-        assert!(<(Entity, Option<&Absent>) as QueryData>::matches(
-            sig, &bench.reg
-        ));
-    }
-
-    #[test]
-    fn matches_of_unregistered_component_is_false_without_registering() {
-        struct NeverSeen(#[allow(dead_code)] u8);
-        impl Component for NeverSeen {
-            const KEY: ComponentKey = ComponentKey::from_path("query::data::tests::NeverSeen");
-        }
-        let bench = Bench::new(1);
-        let before = bench.reg.len();
-        assert!(!<&NeverSeen as QueryData>::matches(
-            bench.arch.signature(),
-            &bench.reg
-        ));
-        assert_eq!(bench.reg.len(), before, "matching must not register types");
-    }
-
-    // ------------------------------------------------------------------- fetch
-
-    #[test]
-    fn fetching_reads_the_stored_values() {
-        let bench = Bench::new(5);
-        let mut grant = Bench::grant_for::<(&A, &B)>();
-        let (a, b) = unsafe { <(&A, &B) as QueryData>::columns(&bench.view(), &mut grant) }
-            .expect("grant covers the tuple");
-        assert_eq!(a.len(), 5);
-        assert_eq!(b.len(), 5);
-        assert_eq!(a[3], A(3));
-        assert_eq!(b[4], B(4));
-    }
-
-    #[test]
-    fn mutable_fetch_writes_land_in_storage() {
-        let bench = Bench::new(3);
-        let mut grant = Bench::grant_for::<(&mut A, &B)>();
-        {
-            let (a, b) = unsafe { <(&mut A, &B) as QueryData>::columns(&bench.view(), &mut grant) }
-                .expect("granted");
-            for (av, bv) in a.iter_mut().zip(b.iter()) {
-                av.0 += u64::from(bv.0) * 100;
-            }
-        }
-        grant.release_chunk(bench.chunk);
-        let mut read = Bench::grant_for::<&A>();
-        let a = unsafe { <&A as QueryData>::columns(&bench.view(), &mut read) }.unwrap();
-        assert_eq!(a[2], A(2 + 200));
-    }
-
-    #[test]
-    fn entity_columns_yield_the_ids() {
-        let bench = Bench::new(4);
-        let mut grant = Bench::grant_for::<(Entity, &A)>();
-        let (entities, a) =
-            unsafe { <(Entity, &A) as QueryData>::columns(&bench.view(), &mut grant) }
-                .expect("granted");
-        assert_eq!(entities.len(), 4);
-        assert_eq!(a.len(), 4);
-        assert_eq!(
-            entities,
-            &bench.entities[..],
-            "entity column matches spawn order"
-        );
-    }
-
-    #[test]
-    fn option_resolves_per_chunk() {
-        let bench = Bench::new(2);
-        let mut grant =
-            AccessGrant::new(AccessList::read(A::KEY).concat(AccessList::read(Absent::KEY)));
-        let (a, missing) =
-            unsafe { <(&A, Option<&Absent>) as QueryData>::columns(&bench.view(), &mut grant) }
-                .expect("tuple fetch succeeds even with a missing optional member");
-        assert_eq!(a.len(), 2);
-        assert!(
-            missing.is_none(),
-            "absent component resolves to None for the whole chunk"
-        );
-    }
-
-    #[test]
-    fn option_member_denied_by_the_grant_fails_the_whole_fetch() {
-        // A grant denial is a failure, not "component absent": it must not
-        // masquerade as Some(None).
-        let bench = Bench::new(1);
-        let mut no_b = AccessGrant::new(AccessList::read(A::KEY));
-        let denied = unsafe { <(&A, Option<&B>) as QueryData>::columns(&bench.view(), &mut no_b) };
-        assert!(denied.is_none());
-    }
-
-    #[test]
-    fn zst_columns_fetch_as_full_length_slices() {
-        let bench = Bench::new(3);
-        let mut grant = Bench::grant_for::<&Marker>();
-        let markers =
-            unsafe { <&Marker as QueryData>::columns(&bench.view(), &mut grant) }.expect("granted");
-        assert_eq!(markers.len(), 3);
-    }
-
-    #[test]
-    fn fetch_without_permission_is_denied() {
-        let bench = Bench::new(1);
-        let mut wrong = AccessGrant::new(AccessList::read(B::KEY));
-        let denied = unsafe { <&A as QueryData>::columns(&bench.view(), &mut wrong) };
-        assert!(denied.is_none());
-
-        let mut read_only = AccessGrant::new(AccessList::read(A::KEY));
-        let denied = unsafe { <&mut A as QueryData>::columns(&bench.view(), &mut read_only) };
-        assert!(
-            denied.is_none(),
-            "mutable fetch through a read grant is denied"
-        );
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    fn second_mutable_fetch_of_a_chunk_is_denied_until_release() {
-        let bench = Bench::new(1);
-        let mut grant = Bench::grant_for::<&mut A>();
-        let first = unsafe { <&mut A as QueryData>::columns(&bench.view(), &mut grant) };
-        assert!(first.is_some());
-        let second = unsafe { <&mut A as QueryData>::columns(&bench.view(), &mut grant) };
-        assert!(second.is_none(), "claim already spent for this chunk");
-        grant.release_chunk(bench.chunk);
-        assert!(unsafe { <&mut A as QueryData>::columns(&bench.view(), &mut grant) }.is_some());
-    }
+    };
 }
+for_each_tuple!(tuple_data);
+
+macro_rules! tuple_term {
+    ($($t:ident $i:tt),*) => {
+        // SAFETY: every element declares and selects for itself.
+        #[allow(unused_variables, clippy::unused_unit, reason = "the empty tuple")]
+        unsafe impl<$($t: Term),*> Term for ($($t,)*) {
+            const SELECTS_ROWS: bool = false $(|| $t::SELECTS_ROWS)*;
+            const SELECTS_BITS: bool = false $(|| $t::SELECTS_BITS)*;
+            const SELECTS_BLOCKS: bool = false $(|| $t::SELECTS_BLOCKS)*;
+            type State = ($($t::State,)*);
+            type Plan = ($($t::Plan,)*);
+            type Columns<'w> = ($($t::Columns<'w>,)*);
+
+            fn init(structure: &mut Structure, access: &mut QueryAccess) -> Self::State {
+                ($($t::init(structure, access),)*)
+            }
+
+            fn plan(state: &Self::State, table: &Table) -> Option<Self::Plan> {
+                Some(($($t::plan(&state.$i, table)?,)*))
+            }
+
+            #[inline]
+            unsafe fn bind<'w>(
+                state: &Self::State,
+                plan: Self::Plan,
+                view: TableView<'w>,
+            ) -> Self::Columns<'w> {
+                // SAFETY: passed on from the caller.
+                ($(unsafe { $t::bind(&state.$i, plan.$i, view) },)*)
+            }
+
+            #[inline]
+            fn selects_block(columns: &Self::Columns<'_>, block: usize) -> bool {
+                true $(&& $t::selects_block(&columns.$i, block))*
+            }
+
+            #[inline]
+            fn bits(columns: &Self::Columns<'_>, word: usize) -> u64 {
+                !0 $(& $t::bits(&columns.$i, word))*
+            }
+
+            #[inline]
+            unsafe fn selects(columns: &Self::Columns<'_>, row: Row) -> bool {
+                // SAFETY: passed on from the caller.
+                true $(&& unsafe { $t::selects(&columns.$i, row) })*
+            }
+
+            fn sets(state: &Self::State, out: &mut Vec<ComponentId>) {
+                $($t::sets(&state.$i, out);)*
+            }
+        }
+    };
+}
+for_each_tuple!(tuple_term, unit);

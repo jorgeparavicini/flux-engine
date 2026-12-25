@@ -5,7 +5,7 @@ use crate::present::policy;
 use crate::present::surface::VulkanSurface;
 use ash::vk::SwapchainCreateInfoKHR;
 use ash::{khr, vk};
-use flux_ecs::{Commands, Single};
+use flux_ecs::{Commands, NonSend, Res, ResMut};
 use flux_renderer_api::surface::PresentTarget;
 use log::info;
 
@@ -45,7 +45,7 @@ pub enum Acquire {
 
 /// Owns the surface, swapchain, and frame pacing. Created once, rebuilt in
 /// place whenever the surface changes, torn down as one unit on drop.
-#[derive(flux_ecs::Component)]
+#[derive(flux_ecs::Resource)]
 pub struct Presenter {
     // Drop needs these; the presenter owns everything its destruction uses.
     device: ash::Device,
@@ -397,18 +397,18 @@ impl SwapchainBundle {
     }
 }
 
-/// Creates the [`Presenter`] singleton, taking the surface over from the
-/// [`VulkanSurface`] singleton, whose job ends here.
+/// Creates the [`Presenter`] resource, taking the surface over from the
+/// [`VulkanSurface`] resource, whose job ends here.
 pub fn create_presenter(
-    instance: Single<&Instance>,
-    device: Single<&RenderDevice>,
-    target: Single<&PresentTarget>,
-    surface: Single<&VulkanSurface>,
+    instance: Res<Instance>,
+    device: Res<RenderDevice>,
+    target: NonSend<PresentTarget>,
+    surface: Res<VulkanSurface>,
     mut commands: Commands,
 ) -> Result<(), RendererError> {
     let presenter = Presenter::new(&instance, &device, &target, **surface)?;
-    commands.insert_singleton(presenter);
-    commands.remove_singleton::<VulkanSurface>();
+    commands.insert_resource(presenter);
+    commands.remove_resource::<VulkanSurface>();
     Ok(())
 }
 
@@ -416,9 +416,9 @@ pub fn create_presenter(
 /// surface (minimized window) is skipped; the outdated flag stays set and
 /// rendering stays paused until the window has an extent again.
 pub fn rebuild_presenter(
-    device: Single<&RenderDevice>,
-    target: Single<&PresentTarget>,
-    mut presenter: Single<&mut Presenter>,
+    device: Res<RenderDevice>,
+    target: NonSend<PresentTarget>,
+    mut presenter: ResMut<Presenter>,
 ) -> Result<(), RendererError> {
     let (width, height) = target.extent();
     if width == 0 || height == 0 {
@@ -427,9 +427,9 @@ pub fn rebuild_presenter(
     presenter.rebuild(&device, &target)
 }
 
-/// Removes the [`Presenter`] singleton; destruction happens in its `Drop`.
+/// Removes the [`Presenter`] resource; destruction happens in its `Drop`.
 pub fn destroy_presenter(mut commands: Commands) {
-    commands.remove_singleton::<Presenter>();
+    commands.remove_resource::<Presenter>();
 }
 
 /// A color view over a whole swapchain image.

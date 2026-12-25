@@ -1,0 +1,5 @@
+error: expected `sparse`, `tracked`, `immutable`, `relation`, `requires`, `debug`, `on_add`, `on_insert`, `on_discard` or `on_remove`
+ --> tests/compile_fail/unknown_attribute.rs:4:13
+  |
+4 | #[component(spares)]
+  |             ^^^^^^

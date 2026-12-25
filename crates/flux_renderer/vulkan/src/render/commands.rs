@@ -2,18 +2,17 @@ use crate::device::logical::RenderDevice;
 use crate::error::RendererError;
 use crate::present::presenter::FRAMES_IN_FLIGHT;
 use ash::vk;
-use flux_ecs::Commands;
-use flux_ecs::Single;
+use flux_ecs::{Commands, Res};
 use log::debug;
 use std::ops::Deref;
 
-#[derive(flux_ecs::Component)]
+#[derive(flux_ecs::Resource)]
 pub struct CommandPools {
     pub graphics: vk::CommandPool,
 }
 
 pub fn create_command_pools(
-    device: Single<&RenderDevice>,
+    device: Res<RenderDevice>,
     mut commands: Commands,
 ) -> Result<(), RendererError> {
     debug!("Creating command pools");
@@ -27,7 +26,7 @@ pub fn create_command_pools(
         .debug_utils
         .set_name(graphics_pool, "graphics command pool");
 
-    commands.insert_singleton(CommandPools {
+    commands.insert_resource(CommandPools {
         graphics: graphics_pool,
     });
 
@@ -35,8 +34,8 @@ pub fn create_command_pools(
 }
 
 pub fn destroy_command_pools(
-    device: Single<&RenderDevice>,
-    command_pools: Single<&CommandPools>,
+    device: Res<RenderDevice>,
+    command_pools: Res<CommandPools>,
     mut commands: Commands,
 ) {
     debug!("Destroying command pools");
@@ -45,11 +44,11 @@ pub fn destroy_command_pools(
         device.destroy_command_pool(command_pools.graphics, None);
     }
 
-    commands.remove_singleton::<CommandPools>();
+    commands.remove_resource::<CommandPools>();
 }
 
 /// The frame command buffers, indexed by frame slot. Freed with their pool.
-#[derive(flux_ecs::Component)]
+#[derive(flux_ecs::Resource)]
 pub struct CommandBuffers {
     pub command_buffers: Vec<vk::CommandBuffer>,
 }
@@ -66,8 +65,8 @@ impl Deref for CommandBuffers {
 /// re-recorded only after that slot's fence wait, so it is never reset
 /// while the GPU still executes it; swapchain rebuilds leave them alone.
 pub fn create_command_buffers(
-    device: Single<&RenderDevice>,
-    command_pools: Single<&CommandPools>,
+    device: Res<RenderDevice>,
+    command_pools: Res<CommandPools>,
     mut commands: Commands,
 ) -> Result<(), RendererError> {
     debug!("Creating command buffers");
@@ -83,7 +82,7 @@ pub fn create_command_buffers(
             .debug_utils
             .set_name(*buffer, &format!("frame command buffer {slot}"));
     }
-    commands.insert_singleton(CommandBuffers { command_buffers });
+    commands.insert_resource(CommandBuffers { command_buffers });
 
     Ok(())
 }

@@ -1,200 +1,121 @@
+//! Derive macros of `flux_ecs`. Each is documented where that crate exports
+//! the trait it implements.
+
+mod bundle;
+mod component;
+mod query_data;
+mod system_param;
+
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{DeriveInput, parse_macro_input};
+use syn::{DeriveInput, Fields, Index, Member, parse_macro_input, parse_quote};
 
-/// Derives `Component`, giving the type a stable identity derived from its
-/// module path and name.
-///
-/// The type must be `Send + Sync` unless it opts out:
-///
-/// - `#[component(non_send)]`: the component is confined to the thread that
-///   created it (for types like window or GPU handles).
-///
-/// Generic types are not supported: every instantiation would share one
-/// identity.
+/// Derives `Component`.
 #[proc_macro_derive(Component, attributes(component))]
 pub fn derive_component(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-
-    if !input.generics.params.is_empty() {
-        return syn::Error::new_spanned(&input.generics, "#[derive(Component)] does not support generic types: the component key is derived from the type name, so every instantiation would share one key")
-            .to_compile_error()
-            .into();
-    }
-
-    let mut non_send = false;
-    let mut toggleable = false;
-    for attr in input.attrs {
-        if !attr.path().is_ident("component") {
-            continue;
-        }
-        let result = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("non_send") {
-                non_send = true;
-                Ok(())
-            } else if meta.path.is_ident("toggleable") {
-                toggleable = true;
-                Ok(())
-            } else {
-                Err(meta.error("unknown `component` attribute; expected `non_send`"))
-            }
-        });
-
-        if let Err(e) = result {
-            return e.to_compile_error().into();
-        }
-    }
-
-    let name = &input.ident;
-    let name_str = name.to_string();
-    let assertion = if non_send {
-        quote!()
-    } else {
-        quote! {
-            const _: () = {
-                const fn assert_send_sync<T: ::flux_ecs::ThreadSafeComponent>() {}
-                assert_send_sync::<#name>();
-            };
-        }
-    };
-
-    quote! {
-        #[automatically_derived]
-        impl ::flux_ecs::Component for #name {
-            const KEY: ::flux_ecs::ComponentKey = ::flux_ecs::ComponentKey::from_path(concat!(module_path!(), "::", #name_str));
-            const NON_SEND: bool = #non_send;
-            const TOGGLEABLE: bool = #toggleable;
-        }
-        #assertion
-    }
-        .into()
+    expand(input, component::derive)
 }
 
-/// Derives `SystemParam` for a struct of system parameters, so related
-/// requests can be grouped under named fields.
+/// Derives `Bundle` for a struct of bundles.
+#[proc_macro_derive(Bundle)]
+pub fn derive_bundle(input: TokenStream) -> TokenStream {
+    expand(input, bundle::derive)
+}
+
+/// Derives `Resource`.
+#[proc_macro_derive(Resource)]
+pub fn derive_resource(input: TokenStream) -> TokenStream {
+    expand(input, |mut input| {
+        require_thread_safe(&mut input);
+        let name = &input.ident;
+        let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
+        Ok(quote! {
+            impl #impl_generics ::flux_ecs::Resource for #name #type_generics #where_clause {}
+        })
+    })
+}
+
+/// Derives `QueryData` for a struct of query data, so that what is fetched
+/// has names.
 ///
-/// The struct's lifetimes must be named `'w` (world data) and/or `'s`
-/// (system state), in that order, and every field must itself be a system
-/// parameter written with those lifetimes:
+/// References are written with the lifetime `'static`. The derive adds a
+/// struct called like this one plus `Item`, with the same fields, for what
+/// the query yields, and `ReadOnlyItem` for what it yields when it only
+/// reads:
+///
+/// ```ignore
+/// #[derive(QueryData)]
+/// struct Body {
+///     position: &'static mut Position,
+///     velocity: &'static Velocity,
+/// }
+///
+/// fn integrate(mut bodies: Query<Body>) {
+///     for body in &mut bodies {
+///         body.position.0 += body.velocity.0;
+///     }
+/// }
+/// ```
+#[proc_macro_derive(QueryData)]
+pub fn derive_query_data(input: TokenStream) -> TokenStream {
+    expand(input, query_data::derive)
+}
+
+/// Derives `SystemParam` for a struct of
+/// system parameters.
+///
+/// Its lifetimes must be called `'w`, for what is borrowed from the world,
+/// and `'s`, for what is borrowed from the system:
 ///
 /// ```ignore
 /// #[derive(SystemParam)]
-/// struct Gpu<'w> {
-///     device: Single<'w, &'w Device>,
-///     swapchain: Single<'w, &'w Swapchain>,
+/// struct Physics<'w, 's> {
+///     bodies: Query<'w, 's, (&'static mut Position, &'static Velocity)>,
+///     time: Res<'w, Time>,
 /// }
 /// ```
-///
-/// Generic type parameters are not supported.
 #[proc_macro_derive(SystemParam)]
 pub fn derive_system_param(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    let name = &input.ident;
+    expand(input, system_param::derive)
+}
 
-    let mut lifetimes: Vec<String> = Vec::new();
-    for param in &input.generics.params {
-        match param {
-            syn::GenericParam::Lifetime(l) => lifetimes.push(l.lifetime.ident.to_string()),
-            other => {
-                return syn::Error::new_spanned(
-                    other,
-                    "`#[derive(SystemParam)]` supports lifetime parameters only",
-                )
-                .to_compile_error()
-                .into();
-            }
-        }
-    }
-    let allowed = [
-        vec![],
-        vec!["w".to_string()],
-        vec!["s".to_string()],
-        vec!["w".to_string(), "s".to_string()],
-    ];
-    if !allowed.contains(&lifetimes) {
-        return syn::Error::new_spanned(
-            &input.generics,
-            "`#[derive(SystemParam)]` requires lifetimes named 'w and/or 's, in that order",
-        )
-        .to_compile_error()
-        .into();
-    }
-
-    let syn::Data::Struct(data) = &input.data else {
-        return syn::Error::new_spanned(&input, "`#[derive(SystemParam)]` requires a struct")
-            .to_compile_error()
-            .into();
-    };
-    let syn::Fields::Named(fields) = &data.fields else {
-        return syn::Error::new_spanned(&input, "`#[derive(SystemParam)]` requires named fields")
-            .to_compile_error()
-            .into();
-    };
-
-    let field_names: Vec<_> = fields
-        .named
-        .iter()
-        .filter_map(|f| f.ident.clone())
-        .collect();
-    let erased: Vec<syn::Type> = fields
-        .named
-        .iter()
-        .map(|f| {
-            let mut ty = f.ty.clone();
-            syn::visit_mut::VisitMut::visit_type_mut(&mut Erase, &mut ty);
-            ty
-        })
-        .collect();
-
-    // Self, lifetime-erased, for the impl header; Item substitutes fresh ones.
-    let erased_self_args = lifetimes.iter().map(|_| quote!('_));
-    let item_args = lifetimes
-        .iter()
-        .map(|l| if l == "w" { quote!('w2) } else { quote!('s2) });
-    let state_indices = (0..field_names.len())
-        .map(syn::Index::from)
-        .collect::<Vec<_>>();
-
-    quote! {
-        unsafe impl ::flux_ecs::SystemParam for #name<#(#erased_self_args),*> {
-            const ACCESS: ::flux_ecs::AccessList = {
-                let list = ::flux_ecs::AccessList::EMPTY;
-                #( let list = list.concat(<#erased as ::flux_ecs::SystemParam>::ACCESS); )*
-                list
-            };
-            type State = (#(<#erased as ::flux_ecs::SystemParam>::State,)*);
-            type Item<'w2, 's2> = #name<#(#item_args),*>;
-
-            fn init(world: &mut ::flux_ecs::World) -> Self::State {
-                (#(<#erased as ::flux_ecs::SystemParam>::init(world),)*)
-            }
-
-            unsafe fn fetch<'w2, 's2>(
-                state: &'s2 mut Self::State,
-                cells: &::flux_ecs::WorldCells<'w2>,
-                version: u64,
-            ) -> Self::Item<'w2, 's2> {
-                #name {
-                    #(#field_names: unsafe {
-                        <#erased as ::flux_ecs::SystemParam>::fetch(&mut state.#state_indices, cells, version)
-                    },)*
-                }
-            }
-
-            fn apply(state: &mut Self::State, world: &mut ::flux_ecs::World) {
-                #(<#erased as ::flux_ecs::SystemParam>::apply(&mut state.#state_indices, world);)*
-            }
-        }
-    }
+fn expand(
+    input: TokenStream,
+    derive: impl FnOnce(DeriveInput) -> syn::Result<proc_macro2::TokenStream>,
+) -> TokenStream {
+    derive(parse_macro_input!(input as DeriveInput))
+        .unwrap_or_else(|error| error.to_compile_error())
         .into()
 }
 
-/// Rewrites every lifetime in a type to `'static`: parameter access, state,
-/// and initialization are lifetime-independent.
-struct Erase;
-
-impl syn::visit_mut::VisitMut for Erase {
-    fn visit_lifetime_mut(&mut self, lifetime: &mut syn::Lifetime) {
-        lifetime.ident = syn::Ident::new("static", lifetime.ident.span());
+/// Bounds every type parameter by what components and resources need.
+fn require_thread_safe(input: &mut DeriveInput) {
+    for parameter in input.generics.type_params_mut() {
+        parameter.bounds.push(parse_quote!(::core::marker::Send));
+        parameter.bounds.push(parse_quote!(::core::marker::Sync));
+        parameter.bounds.push(parse_quote!('static));
     }
+}
+
+/// The fields of a struct; `derive` names the macro in the error for others.
+fn struct_fields<'a>(input: &'a DeriveInput, derive: &str) -> syn::Result<&'a Fields> {
+    match &input.data {
+        syn::Data::Struct(data) => Ok(&data.fields),
+        _ => Err(syn::Error::new_spanned(
+            &input.ident,
+            format!("`#[derive({derive})]` only works on structs"),
+        )),
+    }
+}
+
+/// How to refer to each field, by name or position.
+fn members(fields: &Fields) -> Vec<Member> {
+    fields
+        .iter()
+        .enumerate()
+        .map(|(position, field)| {
+            let position = || Member::Unnamed(Index::from(position));
+            field.ident.clone().map_or_else(position, Member::Named)
+        })
+        .collect()
 }

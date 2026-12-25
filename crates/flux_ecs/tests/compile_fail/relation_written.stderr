@@ -1,0 +1,23 @@
+error[E0277]: this component cannot be changed in place
+ --> tests/compile_fail/relation_written.rs:4:26
+  |
+4 |     World::new().query::<&mut ChildOf>();
+  |                  -----   ^^^^^^^^^^^^ the trait `flux_ecs::component::WritesInPlace` is not implemented for `Immutable`
+  |                  |
+  |                  required by a bound introduced by this call
+  |
+  = note: relations and `immutable` components are replaced instead, by inserting a new value
+help: the following other types implement trait `flux_ecs::component::WritesInPlace`
+ --> src/component.rs
+  |
+  | impl WritesInPlace for Untracked {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Untracked`
+...
+  | impl WritesInPlace for Tracked {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Tracked`
+  = note: required for `&mut ChildOf` to implement `QueryData`
+note: required by a bound in `World::query`
+ --> src/world.rs
+  |
+  |     pub fn query<D: QueryData>(&mut self) -> QueryState<D> {
+  |                     ^^^^^^^^^ required by this bound in `World::query`

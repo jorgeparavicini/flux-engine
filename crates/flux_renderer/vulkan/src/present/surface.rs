@@ -1,13 +1,12 @@
 use crate::device::instance::Instance;
 use crate::error::RendererError;
 use ash::vk;
-use flux_ecs::Commands;
-use flux_ecs::Single;
+use flux_ecs::{Commands, NonSend, Res};
 use flux_renderer_api::surface::PresentTarget;
 use log::info;
 use std::ops::Deref;
 
-#[derive(flux_ecs::Component)]
+#[derive(flux_ecs::Resource)]
 pub struct VulkanSurface {
     pub surface: vk::SurfaceKHR,
 }
@@ -21,8 +20,8 @@ impl Deref for VulkanSurface {
 }
 
 pub fn create_surface(
-    surface_provider_resource: Single<&PresentTarget>,
-    instance: Single<&Instance>,
+    surface_provider_resource: NonSend<PresentTarget>,
+    instance: Res<Instance>,
     mut commands: Commands,
 ) -> Result<(), RendererError> {
     info!("Creating vulkan surface");
@@ -36,7 +35,7 @@ pub fn create_surface(
         )
     }?;
 
-    commands.insert_singleton(VulkanSurface { surface });
+    commands.insert_resource(VulkanSurface { surface });
 
     Ok(())
 }

@@ -73,6 +73,12 @@ jobs:
         env:
           RUST_LOG: info
 
+      # Optimised, without debug assertions: what the ECS promises must not
+      # depend on them.
+      - run: cargo test -p flux_ecs --release
+
+      - run: cargo run -p flux_ecs --example asteroids
+
       # The Rust shaders as ordinary Rust, on the CPU.
       - run: cargo test --workspace
         working-directory: shaders
@@ -85,3 +91,42 @@ jobs:
         env:
           RUST_LOG: info
           FLUX_DISABLED_CAPABILITIES: shader_object
+
+  # The ECS under Miri, which finds undefined behaviour.
+  miri:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tests: --test structure
+            flags: -Zmiri-ignore-leaks
+          # Does not start the pool, so nothing may be left over.
+          - tests: --test model
+          # The thread pool's dependencies break the rules of the default
+          # aliasing model, but not those of its successor.
+          - tests: --test query --test markers
+            flags: -Zmiri-ignore-leaks -Zmiri-tree-borrows
+          - tests: --test schedule --test order --test hierarchy
+            flags: -Zmiri-ignore-leaks -Zmiri-tree-borrows
+          # With one CPU, the default, the pool is not used. With more, rayon
+          # breaks the rules of either model now and then, even in programs
+          # that do nothing else. So this looks for data races only.
+          - tests: --test query --test markers --test schedule --test order --test hierarchy
+            flags: >-
+              -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows
+              -Zmiri-num-cpus=4 -Zmiri-many-seeds=0..4
+            expects_pool: 1
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: rustup component add miri
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo miri test -p flux_ecs ${{ matrix.tests }}
+        env:
+          # The pool's threads outlive the tests, and its dependencies turn
+          # integers into pointers.
+          FLUX_ECS_EXPECTS_POOL: ${{ matrix.expects_pool }}
+          MIRIFLAGS: >-
+            -Zmiri-permissive-provenance -Zmiri-disable-isolation
+            ${{ matrix.flags }}

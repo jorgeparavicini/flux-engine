@@ -1,276 +1,394 @@
-use crate::ComponentKey;
+//! What a system may touch, and when two of them may not run together.
 
-/// One declared access: a component and whether it is written.
-#[derive(Copy, Clone, Debug)]
-pub struct AccessTerm {
-    pub key: ComponentKey,
-    pub write: bool,
-}
+use crate::component::{ComponentId, Components, Home};
+use crate::reaction::Trigger;
+use crate::resource::{ResourceId, Resources};
 
-impl AccessTerm {
-    /// Placeholder for unused list slots; never read.
-    const FILLER: Self = Self {
-        key: ComponentKey::from_path(""),
-        write: false,
-    };
-}
+/// A set of small integers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct IdSet(Vec<u64>);
 
-/// Maximum number of terms in one [`AccessList`].
-pub const MAX_ACCESS: usize = 32;
-
-/// A fixed-capacity list of access terms, buildable and checkable in const
-/// context.
-///
-/// Two terms conflict when they name the same component and at least one of
-/// them writes; duplicate reads are allowed.
-#[derive(Copy, Clone, Debug)]
-pub struct AccessList {
-    terms: [AccessTerm; MAX_ACCESS],
-    len: usize,
-}
-
-impl AccessList {
-    /// The list with no terms.
-    pub const EMPTY: Self = Self {
-        terms: [AccessTerm::FILLER; MAX_ACCESS],
-        len: 0,
-    };
-
-    /// A list with one read of `key`.
-    #[must_use]
-    pub const fn read(key: ComponentKey) -> Self {
-        Self::single(key, false)
+impl IdSet {
+    fn insert(&mut self, id: usize) {
+        if id / 64 >= self.0.len() {
+            self.0.resize(id / 64 + 1, 0);
+        }
+        self.0[id / 64] |= 1 << (id % 64);
     }
 
-    /// A list with one write of `key`.
-    #[must_use]
-    pub const fn write(key: ComponentKey) -> Self {
-        Self::single(key, true)
+    fn contains(&self, id: usize) -> bool {
+        self.0
+            .get(id / 64)
+            .is_some_and(|word| word & (1 << (id % 64)) != 0)
     }
 
-    const fn single(key: ComponentKey, write: bool) -> Self {
-        let mut list = Self::EMPTY;
-        list.terms[0] = AccessTerm { key, write };
-        list.len = 1;
-        list
+    fn extend(&mut self, other: &Self) {
+        other.iter().for_each(|id| self.insert(id));
     }
 
-    /// Both lists' terms, `self`'s first, in order.
+    fn iter(&self) -> impl Iterator<Item = usize> {
+        (0..self.0.len() * 64).filter(|&id| self.contains(id))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|&word| word == 0)
+    }
+
+    fn common(&self, other: &Self) -> Option<usize> {
+        self.0
+            .iter()
+            .zip(&other.0)
+            .map(|(a, b)| a & b)
+            .enumerate()
+            .find(|(_, both)| *both != 0)
+            .map(|(word, both)| word * 64 + both.trailing_zeros() as usize)
+    }
+
+    fn intersects(&self, other: &Self) -> bool {
+        self.common(other).is_some()
+    }
+}
+
+/// What is read and what is written, by id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Uses {
+    /// Everything used, written or not.
+    all: IdSet,
+    writes: IdSet,
+}
+
+impl Uses {
+    fn add(&mut self, id: usize, write: bool) {
+        self.all.insert(id);
+        if write {
+            self.writes.insert(id);
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for id in other.all.iter() {
+            self.add(id, other.writes.contains(id));
+        }
+    }
+
+    fn conflict(&self, other: &Self) -> Option<usize> {
+        self.writes
+            .common(&other.all)
+            .or_else(|| other.writes.common(&self.all))
+    }
+}
+
+/// Components that every entity in question has, and some that none has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Limits {
+    with: IdSet,
+    without: IdSet,
+}
+
+impl Limits {
+    fn exclude_each_other(&self, other: &Self) -> bool {
+        self.with.intersects(&other.without) || other.with.intersects(&self.without)
+    }
+}
+
+/// What one query touches, and which entities it is limited to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryAccess {
+    components: Uses,
+    /// Limits by what tables have.
+    tables: Limits,
+    /// Limits by what single entities have, in sparse sets or as flags. Entities
+    /// told apart like this may still share a block of change ticks.
+    rows: Limits,
+    /// The components whose changes it looks at by block.
+    judged_by_block: IdSet,
+    /// Every component it says anything about.
+    mentioned: IdSet,
+}
+
+impl QueryAccess {
+    pub(crate) fn read(&mut self, id: ComponentId) {
+        self.components.add(id.index(), false);
+    }
+
+    pub(crate) fn write(&mut self, id: ComponentId) {
+        self.components.add(id.index(), true);
+    }
+
+    /// Limits the query to entities that have component `id`.
+    pub(crate) fn require(&mut self, id: ComponentId, home: Home) {
+        self.limits(home).with.insert(id.index());
+    }
+
+    /// Limits the query to entities that do not have component `id`.
+    pub(crate) fn exclude(&mut self, id: ComponentId, home: Home) {
+        self.limits(home).without.insert(id.index());
+    }
+
+    const fn limits(&mut self, home: Home) -> &mut Limits {
+        match home {
+            Home::Table => &mut self.tables,
+            Home::Set | Home::Flag => &mut self.rows,
+        }
+    }
+
+    pub(crate) fn judge_by_block(&mut self, id: ComponentId) {
+        self.judged_by_block.insert(id.index());
+    }
+
+    pub(crate) fn mention(&mut self, id: ComponentId) {
+        self.mentioned.insert(id.index());
+    }
+
+    pub(crate) fn mentions(&self, id: ComponentId) -> bool {
+        self.mentioned.contains(id.index())
+    }
+
+    /// Takes over what `other` touches, but not its limits.
+    pub(crate) fn touch_like(&mut self, other: &Self) {
+        self.components.merge(&other.components);
+        self.judged_by_block.extend(&other.judged_by_block);
+        self.mentioned.extend(&other.mentioned);
+    }
+
+    /// A component that one writes and the other uses, too.
     ///
-    /// # Panics
-    ///
-    /// If the combined length exceeds the fixed capacity. In const context this
-    /// is a compile error.
-    #[must_use]
-    pub const fn concat(self, other: Self) -> Self {
-        assert!(
-            self.len + other.len <= MAX_ACCESS,
-            "access list capacity exceeded"
-        );
-        let mut out = self;
-        let mut i = 0;
-        while i < other.len {
-            out.terms[out.len] = other.terms[i];
-            out.len += 1;
-            i += 1;
+    /// Whoever judges by block sees what happens to entities it is not limited
+    /// to. That is no problem with those of other tables, which share no block.
+    fn conflict(&self, other: &Self) -> Option<Contested> {
+        let (ours, theirs) = (&self.components, &other.components);
+        if self.tables.exclude_each_other(&other.tables) {
+            None
+        } else if self.rows.exclude_each_other(&other.rows) {
+            let judged = ours.writes.common(&other.judged_by_block);
+            judged
+                .or_else(|| theirs.writes.common(&self.judged_by_block))
+                .map(Contested::Block)
+        } else {
+            ours.conflict(theirs).map(Contested::Component)
         }
-        out
-    }
-
-    /// Whether any two of this list's own terms conflict.
-    #[must_use]
-    pub const fn self_conflicting(&self) -> bool {
-        let mut i = 0;
-        while i < self.len {
-            let mut j = i + 1;
-            while j < self.len {
-                if Self::conflicting(&self.terms[i], &self.terms[j]) {
-                    return true;
-                }
-                j += 1;
-            }
-            i += 1;
-        }
-        false
-    }
-
-    /// Whether any term of `self` conflicts with any term of `other`.
-    #[must_use]
-    pub const fn conflicts_with(&self, other: &Self) -> bool {
-        let mut i = 0;
-        while i < self.len {
-            let mut j = 0;
-            while j < other.len {
-                if Self::conflicting(&self.terms[i], &other.terms[j]) {
-                    return true;
-                }
-                j += 1;
-            }
-            i += 1;
-        }
-        false
-    }
-
-    const fn conflicting(a: &AccessTerm, b: &AccessTerm) -> bool {
-        a.key == b.key && (a.write || b.write)
-    }
-
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-    /// The live terms.
-    #[must_use]
-    pub const fn terms(&self) -> &[AccessTerm] {
-        self.terms.split_at(self.len).0
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::component::ComponentKey;
+/// What two accesses fight over.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Contested {
+    Component(usize),
+    /// A component whose changes one judges by block, while the other writes it for
+    /// different entities of the same blocks.
+    Block(usize),
+    Resource(ResourceId),
+    /// One of them uses the whole world.
+    World,
+}
 
-    const A: ComponentKey = ComponentKey::from_path("access::tests::A");
-    const B: ComponentKey = ComponentKey::from_path("access::tests::B");
-    const C: ComponentKey = ComponentKey::from_path("access::tests::C");
-
-    // ------------------------------------------------------------ construction
-
-    #[test]
-    fn empty_list() {
-        assert_eq!(AccessList::EMPTY.len(), 0);
-        assert!(AccessList::EMPTY.is_empty());
-        assert!(!AccessList::EMPTY.self_conflicting());
-        assert!(AccessList::EMPTY.terms().is_empty());
+impl Contested {
+    pub fn name(self, components: &Components, resources: &Resources) -> &'static str {
+        match self {
+            Self::Component(index) | Self::Block(index) => {
+                let id = components.ids().nth(index).expect("a registered component");
+                components.info(id).name
+            }
+            Self::Resource(id) => resources.name(id),
+            Self::World => "the whole world",
+        }
     }
+}
 
-    #[test]
-    fn single_term_lists() {
-        let r = AccessList::read(A);
-        let w = AccessList::write(A);
-        assert_eq!(r.len(), 1);
-        assert!(!r.terms()[0].write);
-        assert!(w.terms()[0].write);
-        assert_eq!(r.terms()[0].key, A);
-        assert!(!r.self_conflicting());
-        assert!(
-            !w.self_conflicting(),
-            "a single write conflicts with nothing"
-        );
-    }
+/// How much of the world is used beyond what is listed.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Whole {
+    #[default]
+    None,
+    Read,
+    /// `&mut World`: nothing else may run.
+    Write,
+}
 
-    #[test]
-    fn concat_preserves_order_and_length() {
-        let list = AccessList::read(A)
-            .concat(AccessList::write(B))
-            .concat(AccessList::read(C));
-        assert_eq!(list.len(), 3);
-        let keys: Vec<_> = list.terms().iter().map(|t| t.key).collect();
-        assert!(keys[0] == A && keys[1] == B && keys[2] == C);
-        assert!(!list.terms()[0].write && list.terms()[1].write && !list.terms()[2].write);
-    }
+/// Everything one system touches.
+#[derive(Clone, Debug)]
+pub struct SystemAccess {
+    system: &'static str,
+    queries: Vec<QueryAccess>,
+    resources: Uses,
+    resource_ids: Vec<ResourceId>,
+    whole: Whole,
+    /// Values outside the world that are bound to a thread.
+    non_send: Uses,
+    /// Whether entities or relations are looked at, which no other system can
+    /// change meanwhile, but `&mut World` could.
+    reads_structure: bool,
+    /// How many `Commands` the system has, up to and including this.
+    commands: usize,
+    /// How many of those were there before.
+    earlier_commands: usize,
+    trigger: Option<Trigger>,
+}
 
-    #[test]
-    fn concat_with_empty_is_identity() {
-        let list = AccessList::write(A).concat(AccessList::EMPTY);
-        assert_eq!(list.len(), 1);
-        let list = AccessList::EMPTY.concat(AccessList::write(A));
-        assert_eq!(list.len(), 1);
-        assert!(list.terms()[0].write);
-    }
-
-    #[test]
-    #[should_panic(expected = "capacity")]
-    fn concat_past_capacity_panics() {
-        let mut list = AccessList::EMPTY;
-        for _ in 0..=MAX_ACCESS {
-            list = list.concat(AccessList::read(A));
+impl SystemAccess {
+    /// Nothing yet, for the named system.
+    pub(crate) fn new(system: &'static str) -> Self {
+        Self {
+            system,
+            queries: Vec::new(),
+            resources: Uses::default(),
+            resource_ids: Vec::new(),
+            whole: Whole::None,
+            non_send: Uses::default(),
+            reads_structure: false,
+            commands: 0,
+            earlier_commands: 0,
+            trigger: None,
         }
     }
 
-    // ---------------------------------------------------------- self conflicts
-
-    #[test]
-    fn duplicate_reads_do_not_conflict() {
-        let list = AccessList::read(A).concat(AccessList::read(A));
-        assert!(!list.self_conflicting(), "shared reads alias freely");
+    /// For one parameter of this system, to be [merged](Self::merge) once it
+    /// is known not to conflict.
+    pub(crate) fn nested(&self) -> Self {
+        self.nested_in(self.system)
     }
 
-    #[test]
-    fn write_write_on_same_key_conflicts() {
-        let list = AccessList::write(A).concat(AccessList::write(A));
-        assert!(list.self_conflicting());
+    /// [`nested`](Self::nested), for a part of the system with a name of its
+    /// own.
+    pub(crate) fn nested_in(&self, part: &'static str) -> Self {
+        Self {
+            commands: self.commands,
+            earlier_commands: self.commands,
+            ..Self::new(part)
+        }
     }
 
-    #[test]
-    fn read_write_on_same_key_conflicts_in_both_orders() {
-        assert!(
-            AccessList::read(A)
-                .concat(AccessList::write(A))
-                .self_conflicting()
-        );
-        assert!(
-            AccessList::write(A)
-                .concat(AccessList::read(A))
-                .self_conflicting()
-        );
+    pub(crate) const fn system(&self) -> &'static str {
+        self.system
     }
 
-    #[test]
-    fn distinct_keys_never_self_conflict() {
-        let list = AccessList::write(A)
-            .concat(AccessList::write(B))
-            .concat(AccessList::write(C));
-        assert!(!list.self_conflicting());
+    pub(crate) fn add_query(&mut self, query: QueryAccess) {
+        self.queries.push(query);
     }
 
-    #[test]
-    fn conflict_hiding_at_the_tail_is_found() {
-        // Off-by-one guard: the conflicting pair is the last two terms.
-        let list = AccessList::read(A)
-            .concat(AccessList::read(B))
-            .concat(AccessList::read(C))
-            .concat(AccessList::write(C));
-        assert!(list.self_conflicting());
+    pub(crate) fn add_resource(&mut self, id: ResourceId, write: bool) {
+        self.resources.add(id.index(), write);
+        self.resource_ids.push(id);
     }
 
-    // --------------------------------------------------------- cross conflicts
-
-    #[test]
-    fn cross_conflicts_require_a_shared_key_and_a_write() {
-        let reads = AccessList::read(A).concat(AccessList::read(B));
-        let writes_c = AccessList::write(C);
-        let writes_a = AccessList::write(A);
-        assert!(!reads.conflicts_with(&writes_c), "disjoint keys");
-        assert!(reads.conflicts_with(&writes_a), "read vs write on A");
-        assert!(writes_a.conflicts_with(&reads), "symmetric");
-        assert!(!reads.conflicts_with(&reads), "read sets never conflict");
-        assert!(writes_a.conflicts_with(&writes_a), "two writers of A");
+    pub(crate) const fn read_world(&mut self) {
+        if matches!(self.whole, Whole::None) {
+            self.whole = Whole::Read;
+        }
     }
 
-    #[test]
-    fn empty_conflicts_with_nothing() {
-        let w = AccessList::write(A);
-        assert!(!AccessList::EMPTY.conflicts_with(&w));
-        assert!(!w.conflicts_with(&AccessList::EMPTY));
+    pub(crate) const fn write_world(&mut self) {
+        self.whole = Whole::Write;
     }
 
-    // ------------------------------------------------------------ const context
+    /// Pins the system to the thread that runs the schedule.
+    pub(crate) fn add_non_send(&mut self, id: ResourceId, write: bool) {
+        self.non_send.add(id.index(), write);
+        self.resource_ids.push(id);
+    }
 
-    #[test]
-    fn everything_works_in_const_context() {
-        const LIST: AccessList = AccessList::read(A).concat(AccessList::write(B));
-        const SELF_OK: bool = LIST.self_conflicting();
-        const CROSS: bool = LIST.conflicts_with(&AccessList::read(B));
-        const _: () = assert!(!SELF_OK);
-        const _: () = assert!(CROSS);
-        const _: () = assert!(AccessList::EMPTY.is_empty());
-        // the shape the query machinery relies on:
-        const { assert!(!LIST.self_conflicting()) }
+    pub(crate) const fn read_structure(&mut self) {
+        self.reads_structure = true;
+    }
+
+    /// Registers one more [`Commands`](crate::Commands) and returns its
+    /// position among them.
+    pub(crate) const fn add_commands(&mut self) -> usize {
+        self.commands += 1;
+        self.commands - 1
+    }
+
+    /// Makes the system an observer.
+    pub(crate) const fn react_to(&mut self, trigger: Trigger) {
+        self.trigger = Some(trigger);
+    }
+
+    /// What sets it off, if it is an observer.
+    pub(crate) const fn trigger(&self) -> Option<Trigger> {
+        self.trigger
+    }
+
+    pub(crate) fn uses_non_send(&self) -> bool {
+        !self.non_send.all.is_empty()
+    }
+
+    pub(crate) const fn commands(&self) -> usize {
+        self.commands
+    }
+
+    pub(crate) fn is_exclusive(&self) -> bool {
+        self.whole == Whole::Write
+    }
+
+    /// Whether nothing is written, now or later.
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.commands == 0 && !self.writes() && self.non_send.writes.is_empty()
+    }
+
+    /// Whether anything of the world is written.
+    fn writes(&self) -> bool {
+        let mut queries = self.queries.iter();
+        self.is_exclusive()
+            || !self.resources.writes.is_empty()
+            || queries.any(|query| !query.components.writes.is_empty())
+    }
+
+    /// Whether anything of the world is touched.
+    fn uses_world(&self) -> bool {
+        self.whole > Whole::None
+            || self.reads_structure
+            || self.commands > self.earlier_commands
+            || !self.queries.is_empty()
+            || !self.resources.all.is_empty()
+    }
+
+    /// What keeps the two from running at the same time, if anything.
+    pub(crate) fn conflict(&self, other: &Self) -> Option<Contested> {
+        if (self.whole > Whole::None && other.writes())
+            || (other.whole > Whole::None && self.writes())
+            || self.is_disturbed_by(other)
+        {
+            return Some(Contested::World);
+        }
+        let contested = self.resources.conflict(&other.resources);
+        if let Some(index) = contested.or_else(|| self.non_send.conflict(&other.non_send)) {
+            let mut ids = self.resource_ids.iter().chain(&other.resource_ids);
+            let id = ids.find(|id| id.index() == index).expect("one of them");
+            return Some(Contested::Resource(*id));
+        }
+        self.queries.iter().find_map(|query| {
+            let mut others = other.queries.iter();
+            others.find_map(|other| query.conflict(other))
+        })
+    }
+
+    /// Whether one could change the world under what the other prepared, even
+    /// if they take turns.
+    pub(crate) fn is_disturbed_by(&self, other: &Self) -> bool {
+        (self.is_exclusive() && other.uses_world()) || (other.is_exclusive() && self.uses_world())
+    }
+
+    /// What keeps the two from being in the same stage of a schedule, if
+    /// anything. A system with the whole world runs by itself, even next to
+    /// those that touch nothing of it.
+    pub(crate) fn rules_out(&self, other: &Self) -> Option<Contested> {
+        if self.is_exclusive() || other.is_exclusive() {
+            return Some(Contested::World);
+        }
+        self.conflict(other)
+    }
+
+    /// Adds everything `other` touches, which was [`nested`](Self::nested) in
+    /// this one or uses no commands.
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.queries.extend(other.queries.iter().cloned());
+        self.resources.merge(&other.resources);
+        self.non_send.merge(&other.non_send);
+        self.resource_ids.extend(&other.resource_ids);
+        self.whole = self.whole.max(other.whole);
+        self.reads_structure |= other.reads_structure;
+        self.trigger = self.trigger.or(other.trigger);
+        // A nested access counts on from this one.
+        self.commands = self.commands.max(other.commands);
     }
 }

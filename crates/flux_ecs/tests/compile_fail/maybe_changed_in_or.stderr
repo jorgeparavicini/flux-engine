@@ -1,0 +1,25 @@
+error[E0277]: `MaybeChanged<Health>` cannot be part of an `Or`
+ --> tests/compile_fail/maybe_changed_in_or.rs:9:48
+  |
+9 |     World::new().query_filtered::<&mut Health, Or<(With<Player>, MaybeChanged<Health>)>>();
+  |                  --------------                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `flux_ecs::query::filter::EntityFilter` is not implemented for `MaybeChanged<Health>`
+  |                  |
+  |                  required by a bound introduced by this call
+  |
+  = note: `MaybeChanged` judges whole blocks of entities; use `Changed` on a tracked component
+  = help: the following other types implement trait `flux_ecs::query::filter::EntityFilter`:
+            ()
+            (A,)
+            (A, B)
+            (A, B, C)
+            (A, B, C, D)
+            (A, B, C, D, E)
+            (A, B, C, D, E, G)
+            (A, B, C, D, E, G, H)
+          and $N others
+  = note: required for `Or<(With<Player>, MaybeChanged<Health>)>` to implement `QueryFilter`
+note: required by a bound in `World::query_filtered`
+ --> src/world.rs
+  |
+  |     pub fn query_filtered<D: QueryData, F: QueryFilter>(&mut self) -> QueryState<D, F> {
+  |                                            ^^^^^^^^^^^ required by this bound in `World::query_filtered`

@@ -2,8 +2,7 @@ use crate::device::debug;
 use crate::error::RendererError;
 use ash::ext::debug_utils;
 use ash::vk;
-use flux_ecs::Single;
-use flux_ecs::{Commands, Component};
+use flux_ecs::{Commands, NonSend, Res, Resource};
 use flux_renderer_api::settings::{AppInfo, RendererSettings};
 use flux_renderer_api::surface::PresentTarget;
 use log::{info, warn};
@@ -28,8 +27,7 @@ const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
 
 /// The Vulkan instance plus everything negotiated while creating it. Derefs
 /// to [`ash::Instance`]; destroys the debug messenger and instance on drop.
-#[derive(Component)]
-#[component(non_send)]
+#[derive(Resource)]
 pub struct Instance {
     entry: ash::Entry,
     raw: ash::Instance,
@@ -351,12 +349,12 @@ impl Drop for Instance {
     }
 }
 
-/// Creates the [`Instance`] singleton from the application's identity and
+/// Creates the [`Instance`] resource from the application's identity and
 /// the window's display handle.
 pub fn create_instance(
-    target: Single<&PresentTarget>,
-    app_info: Single<&AppInfo>,
-    settings: Single<&RendererSettings>,
+    target: NonSend<PresentTarget>,
+    app_info: Res<AppInfo>,
+    settings: Res<RendererSettings>,
     mut commands: Commands,
 ) -> Result<(), RendererError> {
     let instance = Instance::new(target.display_handle(), &app_info, &settings)?;
@@ -365,14 +363,14 @@ pub fn create_instance(
         format_version(instance.api_version()),
         instance.extensions
     );
-    commands.insert_singleton(instance);
+    commands.insert_resource(instance);
 
     Ok(())
 }
 
-/// Removes the [`Instance`] singleton; destruction happens in its `Drop`.
+/// Removes the [`Instance`] resource; destruction happens in its `Drop`.
 pub fn destroy_instance(mut commands: Commands) {
-    commands.remove_singleton::<Instance>();
+    commands.remove_resource::<Instance>();
 }
 
 #[cfg(test)]
