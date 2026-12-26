@@ -13,11 +13,9 @@ pub trait SurfaceProvider {
     fn request_redraw(&self);
 }
 
-/// The window the renderer presents to, as an ECS singleton. The
-/// application constructs it around its own [`SurfaceProvider`] and inserts
-/// it before running the startup schedule.
-#[derive(flux_ecs::Component)]
-#[component(non_send)]
+/// The window the renderer presents to. The application constructs it around
+/// its own [`SurfaceProvider`] and passes it to the renderer's schedules
+/// among their non-send resources, because windows belong to a thread.
 pub struct PresentTarget {
     pub provider: Box<dyn SurfaceProvider>,
 }

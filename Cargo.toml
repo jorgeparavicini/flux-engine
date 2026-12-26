@@ -16,7 +16,7 @@ members = [
 ]
 # Rust shader crates build in workspaces of their own, on rust-gpu's
 # toolchain.
-exclude = ["shaders", "examples/external_shaders/rust"]
+exclude = ["shaders", "examples/external_shaders/rust", "crates/flux_ecs/comparison"]
 resolver = "2"
 
 [workspace.package]
@@ -48,6 +48,7 @@ log = "0.4.34"
 pretty_env_logger = "0.5.0"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
+rayon-core = "1.13.0"
 raw-window-handle = "0.6.2"
 shaderc = "0.9"
 syn = "3.0.4"

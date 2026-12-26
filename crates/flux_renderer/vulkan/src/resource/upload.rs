@@ -7,7 +7,7 @@ use crate::present::presenter::FRAMES_IN_FLIGHT;
 use crate::resource::gpu_buffer::GpuBuffer;
 use crate::{MemoryUsage, device::logical::RenderDevice};
 use ash::vk;
-use flux_ecs::{Commands, Single};
+use flux_ecs::{Commands, Res, ResMut};
 use log::debug;
 
 /// Bytes each frame slot's staging region holds.
@@ -64,7 +64,7 @@ impl BumpRegions {
 
 /// One host-visible buffer serving CPU-to-GPU traffic for all in-flight
 /// frames, one region per frame slot.
-#[derive(flux_ecs::Component)]
+#[derive(flux_ecs::Resource)]
 pub struct StagingRing {
     buffer: GpuBuffer,
     regions: BumpRegions,
@@ -124,7 +124,7 @@ impl StagingRing {
 /// add a timeline-semaphore handoff to the graphics queue (gated on
 /// `timeline_semaphore`) and queue-family ownership transfer when they
 /// arrive.
-#[derive(flux_ecs::Component)]
+#[derive(flux_ecs::Resource)]
 pub struct Uploader {
     device: ash::Device,
     pool: vk::CommandPool,
@@ -250,15 +250,15 @@ impl Drop for Uploader {
     }
 }
 
-/// Creates the [`StagingRing`] and [`Uploader`] singletons.
+/// Creates the [`StagingRing`] and [`Uploader`] resources.
 pub fn create_upload_path(
-    device: Single<&RenderDevice>,
-    mut memory: Single<&mut GpuMemory>,
+    device: Res<RenderDevice>,
+    mut memory: ResMut<GpuMemory>,
     mut commands: Commands,
 ) -> Result<(), RendererError> {
     debug!("Creating upload path");
-    commands.insert_singleton(StagingRing::new(&device, &mut memory, STAGING_REGION_SIZE)?);
-    commands.insert_singleton(Uploader::new(&device)?);
+    commands.insert_resource(StagingRing::new(&device, &mut memory, STAGING_REGION_SIZE)?);
+    commands.insert_resource(Uploader::new(&device)?);
     Ok(())
 }
 

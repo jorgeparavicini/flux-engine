@@ -1,5 +1,5 @@
 /// The application's identity, reported to the graphics driver at startup.
-#[derive(Debug, Clone, flux_ecs::Component)]
+#[derive(Debug, Clone, flux_ecs::Resource)]
 pub struct AppInfo {
     pub name: String,
     pub version: AppVersion,
@@ -22,5 +22,5 @@ pub struct AppVersion {
 }
 
 /// Behavior configuration supplied by the application.
-#[derive(Debug, Clone, Default, flux_ecs::Component)]
+#[derive(Debug, Clone, Default, flux_ecs::Resource)]
 pub struct RendererSettings {}

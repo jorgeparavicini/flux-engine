@@ -85,7 +85,7 @@ impl TableSizes {
 ///
 /// Lives as long as the device; it is destroyed at shutdown after the
 /// device idles, so `Drop` destroys immediately.
-#[derive(flux_ecs::Component)]
+#[derive(flux_ecs::Resource)]
 pub struct GlobalDescriptors {
     device: ash::Device,
     set_layout: vk::DescriptorSetLayout,

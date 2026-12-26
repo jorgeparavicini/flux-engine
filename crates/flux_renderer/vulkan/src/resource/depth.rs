@@ -6,23 +6,22 @@ use crate::memory::gpu_memory::GpuMemory;
 use crate::present::presenter::Presenter;
 use crate::resource::gpu_image::{GpuImage, GpuImageDesc};
 use ash::vk;
-use flux_ecs::Commands;
-use flux_ecs::Single;
+use flux_ecs::{Commands, Res, ResMut};
 use log::debug;
 
 /// The forward pass's depth attachment, sized to the presenter.
-#[derive(flux_ecs::Component)]
+#[derive(flux_ecs::Resource)]
 pub struct DepthBuffer {
     pub image: GpuImage,
 }
 
-/// Creates the [`DepthBuffer`] singleton for the presenter's current extent.
+/// Creates the [`DepthBuffer`] resource for the presenter's current extent.
 /// Re-running it replaces the previous image, which retires on drop.
 pub fn create_depth_buffer(
-    instance: Single<&Instance>,
-    device: Single<&RenderDevice>,
-    presenter: Single<&Presenter>,
-    mut memory: Single<&mut GpuMemory>,
+    instance: Res<Instance>,
+    device: Res<RenderDevice>,
+    presenter: Res<Presenter>,
+    mut memory: ResMut<GpuMemory>,
     mut commands: Commands,
 ) -> Result<(), RendererError> {
     debug!("Creating depth buffer");
@@ -44,7 +43,7 @@ pub fn create_depth_buffer(
         "depth image",
     )?;
 
-    commands.insert_singleton(DepthBuffer { image });
+    commands.insert_resource(DepthBuffer { image });
 
     Ok(())
 }

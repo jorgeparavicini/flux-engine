@@ -3,41 +3,15 @@ name = "flux_ecs"
 version.workspace = true
 edition.workspace = true
 
-[features]
-reference = []
-
 [dependencies]
 flux_ecs_macros = { workspace = true }
+rayon-core = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
 criterion = { workspace = true }
 trybuild = { workspace = true }
-flux_ecs = { path = ".", features = ["reference"] }
 
 [lints]
 workspace = true
 
-[[bench]]
-name = "baseline"
-harness = false
-
-[[bench]]
-name = "iteration"
-harness = false
-
-[[bench]]
-name = "fragmentation"
-harness = false
-
-[[bench]]
-name = "parallel"
-harness = false
-
-[[bench]]
-name = "structural"
-harness = false
-
-[[bench]]
-name = "hierarchy"
-harness = false

@@ -6,45 +6,41 @@ use crate::render::commands::CommandBuffers;
 use crate::render::forward::{ForwardPush, ForwardResources, FrameRecycling, ViewData};
 use crate::render::mesh::VulkanMesh;
 use ash::vk;
-use flux_ecs::Query;
-use flux_ecs::Single;
-use flux_ecs::World;
+use flux_ecs::{Query, Res, ResMut};
 use glam::Mat4;
 
 /// True while the presentation no longer matches the surface; the recreation
 /// systems in the render schedule run while set.
-#[derive(flux_ecs::Component, Default)]
+#[derive(flux_ecs::Resource, Default)]
 pub struct PresentationOutdated(pub bool);
 
-pub fn presentation_outdated(world: &World) -> bool {
-    world
-        .singleton::<PresentationOutdated>()
-        .is_some_and(|flag| flag.0)
+pub fn presentation_outdated(outdated: Res<PresentationOutdated>) -> bool {
+    outdated.0
 }
 
 /// True once the presenter has been rebuilt for an outdated presentation.
 /// Its dependents are recreated only then, so a minimized window, whose
 /// rebuild is skipped, does not churn them every frame.
-pub fn presentation_rebuilt(world: &World) -> bool {
-    presentation_outdated(world)
-        && world
-            .singleton::<Presenter>()
-            .is_some_and(|presenter| !presenter.needs_rebuild())
+pub fn presentation_rebuilt(
+    outdated: Res<PresentationOutdated>,
+    presenter: Option<Res<Presenter>>,
+) -> bool {
+    outdated.0 && presenter.is_some_and(|presenter| !presenter.needs_rebuild())
 }
 
-pub fn clear_presentation_outdated(mut flag: Single<&mut PresentationOutdated>) {
+pub fn clear_presentation_outdated(mut flag: ResMut<PresentationOutdated>) {
     flag.0 = false;
 }
 
 /// Renders and presents one frame. While the presenter is out of date the
 /// frame is skipped and the recreation systems take over.
 pub fn render(
-    device: Single<&RenderDevice>,
-    mut presenter: Single<&mut Presenter>,
-    command_buffers: Single<&CommandBuffers>,
+    device: Res<RenderDevice>,
+    mut presenter: ResMut<Presenter>,
+    command_buffers: Res<CommandBuffers>,
     mut forward: ForwardResources,
     meshes: Query<&VulkanMesh>,
-    mut outdated: Single<&mut PresentationOutdated>,
+    mut outdated: ResMut<PresentationOutdated>,
     mut recycling: FrameRecycling,
 ) -> Result<(), RendererError> {
     if presenter.needs_rebuild() {
@@ -105,7 +101,7 @@ pub fn render(
     Ok(())
 }
 
-pub fn wait_device_idle(device: Single<&RenderDevice>) {
+pub fn wait_device_idle(device: Res<RenderDevice>) {
     device.wait_idle();
 }
 
@@ -251,7 +247,7 @@ fn draw_meshes(
         .bind(cmd, vk::PipelineBindPoint::GRAPHICS);
 
     let view = forward.frame_data.view_address(slot);
-    meshes.for_each(|mesh| {
+    for mesh in &meshes {
         forward.descriptors.push(
             cmd,
             &ForwardPush {
@@ -267,5 +263,5 @@ fn draw_meshes(
                 device.cmd_draw(cmd, mesh.vertex_count, 1, 0, 0);
             }
         }
-    });
+    }
 }

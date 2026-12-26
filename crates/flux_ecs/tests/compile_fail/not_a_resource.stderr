@@ -1,0 +1,27 @@
+error[E0277]: `Time` is not a resource
+ --> tests/compile_fail/not_a_resource.rs:5:12
+  |
+5 | fn read(_: Res<Time>) {}
+  |            ^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `Resource` is not implemented for `Time`
+ --> tests/compile_fail/not_a_resource.rs:3:1
+  |
+3 | struct Time(f32);
+  | ^^^^^^^^^^^
+  = note: add `#[derive(Resource)]`; a value that is not `Send + Sync` belongs in `NonSendResources` instead
+  = note: required for `Time` to implement `flux_ecs::resource::InWorld`
+
+error[E0277]: `Time` is not a resource
+ --> tests/compile_fail/not_a_resource.rs:6:13
+  |
+6 | fn write(_: ResMut<Time>) {}
+  |             ^^^^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `Resource` is not implemented for `Time`
+ --> tests/compile_fail/not_a_resource.rs:3:1
+  |
+3 | struct Time(f32);
+  | ^^^^^^^^^^^
+  = note: add `#[derive(Resource)]`; a value that is not `Send + Sync` belongs in `NonSendResources` instead
+  = note: required for `Time` to implement `flux_ecs::resource::InWorld`

@@ -1,4 +1,4 @@
-use flux_ecs::World;
+use flux_ecs::{NonSendResources, World};
 use flux_renderer::{AppInfo, AppVersion, PresentTarget, RendererSettings, SurfaceProvider};
 use winit::event::{Event, WindowEvent};
 use winit::event_loop::EventLoop;
@@ -38,11 +38,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let window = event_loop
         .create_window(winit::window::Window::default_attributes())
         .unwrap();
-    let surface_provider = WinitSurfaceProvider { window };
-    let surface_provider_resource = PresentTarget {
-        provider: Box::new(surface_provider),
-    };
-    world.insert_singleton(surface_provider_resource);
+    let mut thread_bound = NonSendResources::new();
+    thread_bound.insert(PresentTarget {
+        provider: Box::new(WinitSurfaceProvider { window }),
+    });
 
     flux_renderer::setup(
         &mut world,
@@ -59,18 +58,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut init = flux_renderer::startup_schedule();
     let mut render = flux_renderer::render_schedule();
     let mut destroy = flux_renderer::shutdown_schedule();
-    init.run(&mut world);
+    init.run_with(&mut world, &mut thread_bound)?;
 
     let minimized = false;
     event_loop.run(move |event, elwt| match event {
-        Event::AboutToWait => world.singleton::<PresentTarget>().unwrap().request_redraw(),
+        Event::AboutToWait => {
+            let target = thread_bound.get::<PresentTarget>().expect("inserted above");
+            target.request_redraw();
+        }
         Event::WindowEvent { event, .. } => match event {
             WindowEvent::RedrawRequested if !elwt.exiting() && !minimized => {
-                render.run(&mut world);
+                render
+                    .run_with(&mut world, &mut thread_bound)
+                    .expect("rendering a frame");
             }
             WindowEvent::CloseRequested => {
                 elwt.exit();
-                destroy.run(&mut world);
+                destroy
+                    .run_with(&mut world, &mut thread_bound)
+                    .expect("shutting the renderer down");
             }
             _ => {}
         },

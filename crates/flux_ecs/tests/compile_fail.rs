@@ -1,9 +1,6 @@
-//! Things the derive must REJECT at compile time. First run:
-//!   TRYBUILD=overwrite cargo test -p `flux_ecs` --test `compile_fail`
-//! then review every generated `tests/compile_fail`/*.stderr and commit them.
+//! Mistakes the compiler must catch, and what it says about them.
+
 #[test]
-#[cfg_attr(miri, ignore = "trybuild spawns rustc, which miri cannot interpret")]
-fn compile_fail() {
-    let t = trybuild::TestCases::new();
-    t.compile_fail("tests/compile_fail/*.rs");
+fn mistakes_are_rejected_with_helpful_messages() {
+    trybuild::TestCases::new().compile_fail("tests/compile_fail/*.rs");
 }

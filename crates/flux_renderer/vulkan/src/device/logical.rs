@@ -7,8 +7,7 @@ use crate::device::selection::{
 use crate::error::RendererError;
 use crate::present::surface::VulkanSurface;
 use ash::vk;
-use flux_ecs::Commands;
-use flux_ecs::Single;
+use flux_ecs::{Commands, Res};
 use flux_renderer_api::settings::{AppInfo, RendererSettings};
 use log::info;
 use std::ffi::CStr;
@@ -28,7 +27,7 @@ pub struct Queue {
 ///
 /// Derefs to [`ash::Device`]. Destroys the device on drop, so it must
 /// outlive every object created from it.
-#[derive(flux_ecs::Component)]
+#[derive(flux_ecs::Resource)]
 pub struct RenderDevice {
     raw: ash::Device,
     pub physical: vk::PhysicalDevice,
@@ -237,20 +236,20 @@ fn unique_queue_families(queues: QueueFamilyIndices) -> Vec<u32> {
 }
 
 /// Selects the best physical device for the window surface and creates the
-/// [`RenderDevice`] singleton from it.
+/// [`RenderDevice`] resource from it.
 pub fn create_render_device(
-    instance: Single<&Instance>,
-    surface: Single<&VulkanSurface>,
+    instance: Res<Instance>,
+    surface: Res<VulkanSurface>,
     mut commands: Commands,
 ) -> Result<(), RendererError> {
     let physical_device = select_physical_device(&instance, Some(**surface))?;
-    commands.insert_singleton(RenderDevice::new(&instance, &physical_device)?);
+    commands.insert_resource(RenderDevice::new(&instance, &physical_device)?);
     Ok(())
 }
 
-/// Removes the [`RenderDevice`] singleton; destruction happens in its `Drop`.
+/// Removes the [`RenderDevice`] resource; destruction happens in its `Drop`.
 pub fn destroy_render_device(mut commands: Commands) {
-    commands.remove_singleton::<RenderDevice>();
+    commands.remove_resource::<RenderDevice>();
 }
 
 #[cfg(test)]

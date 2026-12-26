@@ -1,0 +1,25 @@
+error[E0277]: `fn(u32) {system}` cannot be added to a schedule
+ --> tests/compile_fail/not_a_parameter.rs:6:25
+  |
+6 |     Schedule::new().add(system);
+  |                     --- ^^^^^^ the trait `IntoSystem<_, _>` is not implemented for fn item `fn(u32) {system}`
+  |                     |
+  |                     required by a bound introduced by this call
+  |
+  = note: add a system, or a tuple of systems; a system is a function whose arguments are all system parameters and that returns nothing or a `Result<(), E>`
+  = help: the following other types implement trait `IntoSystems<Marker>`:
+            `(A,)` implements `IntoSystems<(flux_ecs::schedule::config::TupleMarker, Ma)>`
+            `(A, B)` implements `IntoSystems<(flux_ecs::schedule::config::TupleMarker, Ma, Mb)>`
+            `(A, B, C)` implements `IntoSystems<(flux_ecs::schedule::config::TupleMarker, Ma, Mb, Mc)>`
+            `(A, B, C, D)` implements `IntoSystems<(flux_ecs::schedule::config::TupleMarker, Ma, Mb, Mc, Md)>`
+            `(A, B, C, D, E)` implements `IntoSystems<(flux_ecs::schedule::config::TupleMarker, Ma, Mb, Mc, Md, Me)>`
+            `(A, B, C, D, E, F)` implements `IntoSystems<(flux_ecs::schedule::config::TupleMarker, Ma, Mb, Mc, Md, Me, Mf)>`
+            `(A, B, C, D, E, F, G)` implements `IntoSystems<(flux_ecs::schedule::config::TupleMarker, Ma, Mb, Mc, Md, Me, Mf, Mg)>`
+            `(A, B, C, D, E, F, G, H)` implements `IntoSystems<(flux_ecs::schedule::config::TupleMarker, Ma, Mb, Mc, Md, Me, Mf, Mg, Mh)>`
+          and $N others
+  = note: required for `fn(u32) {system}` to implement `IntoSystems<(flux_ecs::schedule::config::SystemMarker, _, _)>`
+note: required by a bound in `Schedule::add`
+ --> src/schedule.rs
+  |
+  |     pub fn add<M>(&mut self, systems: impl IntoSystems<M>) -> &mut Self {
+  |                                            ^^^^^^^^^^^^^^ required by this bound in `Schedule::add`

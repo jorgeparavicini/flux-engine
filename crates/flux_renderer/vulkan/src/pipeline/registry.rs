@@ -153,7 +153,7 @@ impl Built {
 ///
 /// Lives as long as the device and is destroyed at shutdown after the
 /// device idles, so `Drop` destroys immediately.
-#[derive(flux_ecs::Component)]
+#[derive(flux_ecs::Resource)]
 pub struct GraphicsPipelines {
     device: ash::Device,
     ids: HashMap<GraphicsPipelineDesc, PipelineId>,
