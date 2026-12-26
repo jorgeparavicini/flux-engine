@@ -509,7 +509,9 @@ impl<'w, D: QueryData, F: QueryFilter> Iterator for QueryIter<'w, '_, D, F> {
             let item = |row| unsafe { columns.visit_at(row, None) };
             if Columns::<D, F>::SELECTS_BITS {
                 while let Some((first, mut bits)) = columns.next_bits(&mut rows) {
-                    if bits.count_ones() > MOST {
+                    // Counting bits takes a while on the oldest processors that
+                    // are supported, and without neighbours there are no runs.
+                    if bits & (bits >> 1) != 0 && bits.count_ones() > MOST {
                         // Few are left out, so there are runs of rows, which a
                         // loop goes through faster than picking each.
                         while bits != 0 {

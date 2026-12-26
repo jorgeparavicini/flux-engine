@@ -186,7 +186,11 @@ impl Entities {
     /// Where `entity`'s components are; `None` if it is dead or not placed.
     #[inline]
     pub fn location(&self, entity: Entity) -> Option<Location> {
-        self.slot(entity)?.state.location()
+        // Not through `slot`: a free one has no location, so that need not be
+        // checked first.
+        let slot = self.slots.get(entity.index());
+        let location = slot.state.location();
+        location.filter(|_| slot.generation == entity.generation)
     }
 
     /// A new entity, alive but without a location.
